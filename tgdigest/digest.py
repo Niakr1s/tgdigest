@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import re
 import sys
 from pathlib import Path
 
@@ -39,8 +38,8 @@ wants to know what happened. Rules:
 - Lead with the most important items; be factual — do not invent anything that is
   not in the posts.
 - Reference message ids sparingly in parentheses like (#123) so readers can locate
-  a post later; cite plain ids only — links to the original posts are added
-  automatically afterwards, so never write URLs yourself.
+  a post later; cite plain ids only — never write URLs yourself. Every cited id has
+  its own `### <id>` heading in the posts section appended after your digest.
 - Never include a list of the posts: every post of the period is appended
   programmatically after your digest anyway. Your output is thematic
   headings and bullets only.
@@ -159,8 +158,21 @@ def _row_reply_to(row):
     """posts.reply_to_msg_id of a queried row, or None when absent/not a reply.
 
     The target id is shown verbatim even when it isn't stored (orphans — replied-to post older
-    than the fetch window); renderers decide whether to linkify it."""
+    than the fetch window)."""
     return row["reply_to_msg_id"] if "reply_to_msg_id" in row.keys() else None
+
+
+def _display_reply(row):
+    """The reply target to *show* for a row, or None.
+
+    Forum thread roots chain to their own topic (`reply_to_msg_id == thread_id` — that link is how
+    topics get resolved, not a real post-to-post reply), so those render as ordinary posts with no
+    arrow. Real replies (including orphans whose target isn't stored) always show `→ #<target>`."""
+    reply = _row_reply_to(row)
+    if reply is None:
+        return None
+    thread = _row_thread_id(row)
+    return None if thread is not None and int(reply) == int(thread) else reply
 
 
 def forum_sections(rows, topic_titles=None):
@@ -202,9 +214,10 @@ def post_line(row, per_post_char_limit: int, senders=None) -> str:
     sid = _row_sender_id(row)
     label = author_label((senders or {}).get(sid), sid) if sid is not None else None
     if label:
-        # reply attribution rides on the author segment (`author → #target`); legacy rows without
-        # an author keep their bit-for-bit shape and drop it, same NULL-omission principle as sender_id
-        reply = _row_reply_to(row)
+        # reply attribution rides on the author segment (`author → #target`); topic-root chains are
+        # hidden (_display_reply), and legacy rows without an author keep their bit-for-bit shape,
+        # same NULL-omission principle as sender_id
+        reply = _display_reply(row)
         parts.append(f"{label} → #{reply}" if reply is not None else label)
     parts.append(_format_date(row["date"]))
     return f"[{' | '.join(parts)}]\n{text}"
@@ -225,61 +238,17 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, send
     return header + "\n\n".join(blocks)
 
 
-# Citations like (#123), [#123], or grouped "(#123, #456)" in LLM output. First alternative
-# grabs whole parenthesized id groups (one or more ids); the second grabs single bracketed/
-# parenthesized refs with a matching-pair check in _linkify_refs. Citations no longer gate any
-# section — every period post is appended — they only earn anchor links when their target has
-# an entry in this file's posts section (all in-period text ids do, by construction).
-_REF_RE = re.compile(r"\((#\d+(?:\s*,\s*#\d+)*)\)|([\(\[])#(\d+)([\)\]])")
-
-
-def _linkify_refs(body: str, valid_ids: set[int]) -> str:
-    """Deterministically turn id citations into in-file anchor links.
-
-    Links point at the post heading for that message (`### <id>` — a bare-digit heading
-    slugs to exactly `#<id>` in every GFM renderer, so the fragment can't drift), and
-    clicking a reference jumps to the post's text inside this same file: no external URLs,
-    and username-less channels get clickable refs too. The caller passes the ids that have
-    an entry in the appended posts section (every in-period text post), so every link is
-    guaranteed to resolve; anything else (invented, out-of-period, media-only) stays
-    verbatim-bare, even inside groups. Single re.sub pass, so generated links are never rescanned.
-    """
-
-    def link(mid: int) -> str:
-        return f"[#{mid}](#{mid})" if mid in valid_ids else f"#{mid}"
-
-    def repl(m: re.Match) -> str:
-        group = m.group(1)
-        if group:  # "(#123, #456)" — link every known id, keep the grouping punctuation
-            ids = [int(tok.strip().lstrip("#")) for tok in group.split(",")]
-            return "(" + ", ".join(link(i) for i in ids) + ")"
-        open_d, close_d = m.group(2), m.group(4)
-        if (open_d, close_d) not in (("(", ")"), ("[", "]")):  # mismatched junk like "(#1]"
-            return m.group(0)
-        mid = int(m.group(3))
-        if mid not in valid_ids:
-            return m.group(0)  # unknown id — keep the citation exactly as written
-        linked = link(mid)
-        # (#123) keeps its parentheses around the link; [#123] becomes the link itself.
-        return f"({linked})" if open_d == "(" else linked
-
-    return _REF_RE.sub(repl, body)
-
-
-def _markdown_block(r, senders, linked_ids) -> str:
-    """One `-M`-style post entry: bare `### <id>` heading (the anchor citations link to), an
-    italic author·timestamp line — reply targets render as `→ #<target>`, linkified when the
-    replied post is part of the same rendered set, bare otherwise; author omitted entirely for
-    legacy NULL-sender rows — then the verbatim text. No truncation (per_post_char_limit is a
-    prompt knob)."""
+def _markdown_block(r, senders) -> str:
+    """One `-M`-style post entry: bare `### <id>` heading (post structure — digests keep them as
+    plain anchors readers can search/jump to by id), an italic author·timestamp line with real
+    replies rendered as `→ #<target>` (bare text, never a markdown link; topic-root chains hidden
+    via _display_reply); author omitted entirely for legacy NULL-sender rows — then the verbatim
+    text. No truncation (per_post_char_limit is a prompt knob)."""
     mid = int(r["message_id"])
     sid = _row_sender_id(r)
     lab = author_label((senders or {}).get(sid), sid) if sid is not None else None
-    reply = _row_reply_to(r)
-    who = lab
-    if lab and reply is not None:
-        target = f"[#{reply}](#{reply})" if reply in linked_ids else f"#{reply}"
-        who = f"{lab} → {target}"
+    reply = _display_reply(r)
+    who = f"{lab} → #{reply}" if (lab and reply is not None) else lab
     stamp = f"{who} · {_format_date(r['date'])}" if who else _format_date(r["date"])
     return f"### {mid}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}"
 
@@ -290,12 +259,11 @@ def posts_markdown(rows, senders=None, sections=None) -> str:
 
     Flat (plain channel / topic-scoped): entries oldest-first. Forum-shaped whole-channel runs
     pass `sections` from forum_sections() and get H2 topic headings above their entries (NULL
-    bucket first, topics by earliest post) — the same grouping the prompt uses. Reply-target
-    anchors resolve against the rendered row set itself."""
-    linked_ids = {int(r["message_id"]) for r in rows}
+    bucket first, topics by earliest post) — the same grouping the prompt uses. Reply targets are
+    always bare `#<id>` text; nothing is linkified."""
     if not sections:
-        return "\n\n".join(_markdown_block(r, senders, linked_ids) for r in rows)
-    parts = [f"## Topic: {lab}\n\n" + "\n\n".join(_markdown_block(r, senders, linked_ids) for r in grp) for lab, grp in sections]
+        return "\n\n".join(_markdown_block(r, senders) for r in rows)
+    parts = [f"## Topic: {lab}\n\n" + "\n\n".join(_markdown_block(r, senders) for r in grp) for lab, grp in sections]
     return "\n\n".join(parts)
 
 
@@ -314,18 +282,18 @@ def summarize_channel(
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
     "general" posts stay out), and the file gains a `_t<topicid>` infix so two topics of the
-    same channel never collide. Message ids are unique group-wide, so citation links resolve
-    inside topic digests too.
+    same channel never collide. Message ids are unique group-wide, so bare citation refs
+    (`(#123)`) locate entries inside topic digests too.
 
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
     grouped by topic — NULL bucket first, then topics ordered by earliest post — and tell the
     model to keep threads distinct; plain channels get the flat chronological prompt unchanged.
 
     The file always ends with a `## Posts (<N>)` section: every text post of the period rendered
-    in `view -M` shape (same shared renderer, same topic grouping), so citation anchors resolve
-    against it and re-runs are deterministic — contents depend only on period + DB state, never
-    on which ids the model cited. Returns the written path, or None when there was nothing to
-    summarize.
+    in `view -M` shape (same shared renderer, same topic grouping), each under its own `### <id>`
+    heading. Nothing is linkified programmatically — citations stay bare and re-runs are fully
+    deterministic: contents depend only on period + DB state, never on which ids the model cited.
+    Returns the written path, or None when there was nothing to summarize.
     """
     label = f"@{username}" if username else f"tg{tg_id}"
     display_title = title or label
@@ -369,9 +337,9 @@ def summarize_channel(
         SUMMARIZE_SYSTEM_PROMPT,
         _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
     )
-    # every in-period text post gets an entry in the appended posts section below, so each of its
-    # heading is a guaranteed anchor target; out-of-period/invented/media-only refs stay bare
-    body = _linkify_refs(body, {int(r["message_id"]) for r in rows_with_text})
+    # summary body passes through as the model wrote it — no post-processing. Citations are bare
+    # `#<id>` refs by convention; every in-period text post has a `### <id>` heading in the
+    # appended posts section below for readers to jump to, but nothing is linkified programmatically
 
     # -- write output file ------------------------------------------------------
     run_now = dt.datetime.now(dt.timezone.utc)

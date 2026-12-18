@@ -266,10 +266,11 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     Plain mode shares digest formatting ([#id | author | local timestamp] — author omitted on
     legacy NULL-sender rows, blank line between posts). Markdown mode adds structure for
     glow/less: an H1 channel header and a bare `### <id>` heading per post with an italic
-    author·timestamp line (replies render as `author → [#target](#target)` when the replied
-    post is in this same output) — the very shape digests append as their posts section, via
-    the shared digest.posts_markdown renderer; post text is passed through verbatim (channels
-    already contain Markdown — rendering it is the point), never escaped.
+    author·timestamp line (real replies render as `author → #<target>`, bare text — topic-root
+    chains are hidden, see digest._display_reply) — the very shape digests append as their posts
+    section, via the shared digest.posts_markdown renderer; post text is passed through verbatim
+    (channels already contain Markdown — rendering it is the point), never escaped. Nothing here
+    linkifies ids: anchors are gone on purpose, headings stay plain structure.
 
     Whole-channel views of forum-shaped data are grouped by topic stamp: a "No topic" section
     first, then one section per topic ordered by earliest post (`--- Topic: <label> ---` in
@@ -338,9 +339,8 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
 
         if markdown:
             # Shared renderer with the digest's appended posts section (digest.posts_markdown):
-            # bare-`### <id>` headings (anchor targets), italic author·reply·timestamp lines,
-            # verbatim text; topic groups get H2 headings. Reply-target anchors resolve against
-            # this rendered set — orphans stay bare, mirroring prompt/plain rendering.
+            # bare-`### <id>` headings, italic author·reply·timestamp lines with replies as bare
+            # `→ #target` text; topic groups get H2 headings. Nothing is linkified.
             print(f"# {head}")
             print(posts_markdown(kept, senders, sections))  # headings delimit posts/topics; no --- separators
         else:
