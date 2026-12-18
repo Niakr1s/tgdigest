@@ -30,16 +30,14 @@ class LLMSettings:
     base_url: str = "http://localhost:8080/v1"
     model: str = "local-model"
     temperature: float = 0.2
-    max_tokens: int = 1600
+    max_tokens: int = 0          # 0 = unlimited (omitted from the request; server decides)
     timeout_seconds: float = 180.0
 
 
 @dataclass(frozen=True)
 class DigestSettings:
-    posts_per_chunk: int = 25
-    max_chunk_chars: int = 14_000
-    per_post_char_limit: int = 2_500
-    fetch_limit: int = 200
+    per_post_char_limit: int = 0  # 0 = off; >0 truncates unusually long posts before sending
+    fetch_limit: int = 200        # caps how many new posts a single digest prompt can cover
 
 
 @dataclass(frozen=True)
@@ -188,8 +186,6 @@ def load_settings(path: str | Path | None = None) -> Settings:
             ),
         ),
         digest=DigestSettings(
-            posts_per_chunk=_get_int(dig, "posts_per_chunk", DigestSettings.posts_per_chunk, "digest"),
-            max_chunk_chars=_get_int(dig, "max_chunk_chars", DigestSettings.max_chunk_chars, "digest"),
             per_post_char_limit=_get_int(
                 dig, "per_post_char_limit", DigestSettings.per_post_char_limit, "digest"
             ),

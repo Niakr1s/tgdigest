@@ -22,12 +22,14 @@ your own account credentials, which can read any channel your account can access
 3. **A running llama.cpp server** (any OpenAI-compatible local server works, e.g. Ollama):
 
    ```bash
-   llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080 -c 16384
+   llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080
    ```
 
-   `-c 16384` (context size) is recommended; the default chunking assumes prompts of
-   roughly 3–5k tokens per call. With a larger context you can raise
-   `[digest].posts_per_chunk` / `max_chunk_chars`.
+   Each digest is a **single prompt per channel** containing all of its new posts
+   (capped by `[digest].fetch_limit`), so your server just needs enough context to fit
+   them — a few hundred typical posts take tens of thousands of tokens. tgdigest never
+   truncates responses: `max_tokens` defaults to 0 (= unlimited). If the server itself
+   hits its context limit you'll see an explicit warning on stderr.
 
 ## Install
 
@@ -110,8 +112,10 @@ model) and the LLM-written digest body.
 - **Channel not found**: you must be able to access the channel from your account
   (be a member of private ones); numeric ids only resolve for channels your session
   has seen before, prefer `@username` / t.me links.
-- Long posts are truncated per `[digest].per_post_char_limit`; many new posts trigger
-  automatic map-reduce chunking with a merge pass.
+- Digests are single-pass: one prompt per channel with all its new posts. `fetch_limit`
+  caps the batch size; `[digest].per_post_char_limit` (0 = off) can truncate unusually
+  long individual posts before sending. If you see "response was cut off by the server",
+  raise your llama.cpp context size or lower `fetch_limit`.
 
 ## Project layout
 
