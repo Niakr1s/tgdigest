@@ -281,9 +281,13 @@ def summarize_channel(
     """Write a Markdown digest of one channel's posts within `period`.
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
-    "general" posts stay out), and the file gains a `_t<topicid>` infix so two topics of the
+    "general" posts stay out), and the file gains a `_t<topic>` infix so two topics of the
     same channel never collide. Message ids are unique group-wide, so bare citation refs
     (`(#123)`) locate entries inside topic digests too.
+
+    The file name follows the alias contract: `<channel_alias>[_t<topic_alias>]_<period>.md`,
+    where each part falls back to what it always used — bare username/tg<id> for channels without
+    an alias, numeric topic id for topics without one (both resolved from DB state at write time).
 
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
     grouped by topic — NULL bucket first, then topics ordered by earliest post — and tell the
@@ -345,8 +349,16 @@ def summarize_channel(
     run_now = dt.datetime.now(dt.timezone.utc)
     out_dir = settings.paths.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    base = username or f"tg{tg_id}"
-    path = out_dir / f"{base}{f'_t{thread_id}' if thread_id is not None else ''}_{period.label}.md"
+    # File naming follows the alias contract (rule 9): the channel part is its stored alias when
+    # one exists (username'd channels carry their username as alias), falling back to @username /
+    # tg<id> exactly as before; a topic infix prefers the topic's alias over its numeric id. Both
+    # resolve from DB state at write time, so contents stay deterministic per period + database.
+    base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
+    topic_infix = ""
+    if thread_id is not None:
+        talias = store.topic_alias(tg_id, thread_id)
+        topic_infix = f"_t{talias}" if talias else f"_t{thread_id}"
+    path = out_dir / f"{base}{topic_infix}_{period.label}.md"
 
     if username:
         channel_line = f"- Channel: [@{username}](https://t.me/{username}) (Telegram id {tg_id})"

@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS channels (
     tg_id           INTEGER PRIMARY KEY,          -- Telegram channel/chat id
     username        TEXT,                         -- bare username, NULL for private chats
     title           TEXT,
+    alias           TEXT,                         -- short lowercase spec name; = username when one exists, else LLM-generated
     added_at        TEXT NOT NULL DEFAULT (datetime('now')),
     last_fetched_at TEXT                          -- ISO-8601 UTC of the most recent successful fetch
 );
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS topics (
     tg_id       INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
     topic_id    INTEGER NOT NULL,           -- the anchor iter_messages(reply_to=...) accepts
     title       TEXT,
+    alias       TEXT,                       -- short lowercase spec name, unique within its channel; LLM-generated
     top_message INTEGER,
     closed      INTEGER NOT NULL DEFAULT 0,
     fetched_at  TEXT,                       -- ISO-8601 UTC of the last live enumeration
@@ -66,6 +68,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(channels)")}
     if "last_fetched_at" not in cols:
         conn.execute("ALTER TABLE channels ADD COLUMN last_fetched_at TEXT")
+    if "alias" not in cols:
+        conn.execute("ALTER TABLE channels ADD COLUMN alias TEXT")
     post_cols = {row["name"] for row in conn.execute("PRAGMA table_info(posts)")}
     if "reply_to_msg_id" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN reply_to_msg_id INTEGER")
@@ -73,9 +77,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE posts ADD COLUMN thread_id INTEGER")
     if "sender_id" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN sender_id INTEGER")
+    topic_cols = {row["name"] for row in conn.execute("PRAGMA table_info(topics)")}
+    if "alias" not in topic_cols:
+        conn.execute("ALTER TABLE topics ADD COLUMN alias TEXT")
     # Thread index lives here (not in SCHEMA): on legacy databases the column is added by the
     # ALTERs above, so an index created earlier would reference a missing column. Idempotent.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(channel_tg_id, thread_id)")
+    # Alias uniqueness lives here for the same reason (columns may not exist yet on legacy DBs).
+    # Partial unique indexes: NULL aliases never collide (SQLite treats them as distinct), and a
+    # channel alias is globally unique so `-c <alias>` resolves to exactly one channel, while a
+    # topic alias only needs uniqueness within its own group.
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_alias ON channels(alias) WHERE alias IS NOT NULL")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_alias ON topics(tg_id, alias) WHERE alias IS NOT NULL")
 
 
 def open_db(path: str | Path) -> sqlite3.Connection:
@@ -137,6 +150,7 @@ class Store:
             SELECT c.tg_id,
                    c.username,
                    c.title,
+                   c.alias,
                    COUNT(p.id)  AS post_count,
                    MAX(p.date)  AS latest_post,
                    c.last_fetched_at
@@ -146,6 +160,16 @@ class Store:
             ORDER BY COALESCE(c.title, c.username), c.tg_id
             """
         ).fetchall()
+
+    def channel_alias(self, tg_id: int) -> str | None:
+        row = self._conn.execute("SELECT alias FROM channels WHERE tg_id = ?", (tg_id,)).fetchone()
+        return row["alias"] if row else None
+
+    def set_channel_alias(self, tg_id: int, alias: str | None) -> None:
+        """Assign/clear a channel's spec alias. The partial unique index rejects duplicates —
+        callers evict/validate first (see aliases.py); an IntegrityError means a bug upstream."""
+        self._conn.execute("UPDATE channels SET alias = ? WHERE tg_id = ?", (alias, tg_id))
+        self._conn.commit()
 
     def remove_channel(self, tg_id: int) -> bool:
         """Delete a channel row; its posts go with it via FK cascade (foreign_keys = ON).
@@ -212,18 +236,30 @@ class Store:
         posts are deliberately *not* cleaned up here: a deleted/renamed topic keeps its posts'
         historical stamp, which simply matches no live topic anymore. thread_id has no FK to
         this table by design (topics come and go; stored posts must not be orphaned by that).
+
+        Topic aliases are carried over across the replace: they were generated once (LLM or
+        --fill) and enumeration must never erase them — a vanished topic takes its alias with it,
+        which is exactly right since the alias only ever resolves inside this channel.
         """
+        old_aliases = {
+            int(r["topic_id"]): r["alias"]
+            for r in self._conn.execute("SELECT topic_id, alias FROM topics WHERE tg_id = ?", (tg_id,))
+            if r["alias"] is not None
+        }
         self._conn.execute("DELETE FROM topics WHERE tg_id = ?", (tg_id,))
         self._conn.executemany(
-            "INSERT INTO topics (tg_id, topic_id, title, top_message, closed, fetched_at) VALUES (?, ?, ?, ?, ?, ?)",
-            [(tg_id, tid, title, top, 1 if closed else 0, fetched_at) for tid, title, top, closed, fetched_at in topics],
+            "INSERT INTO topics (tg_id, topic_id, title, alias, top_message, closed, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (tg_id, tid, title, old_aliases.get(tid), top, 1 if closed else 0, fetched_at)
+                for tid, title, top, closed, fetched_at in topics
+            ],
         )
         self._conn.commit()
 
     def list_topics(self, tg_id: int) -> list[sqlite3.Row]:
-        """Cached topic rows (topic_id, title, top_message, closed, fetched_at), by id."""
+        """Cached topic rows (topic_id, title, alias, top_message, closed, fetched_at), by id."""
         return self._conn.execute(
-            "SELECT topic_id, title, top_message, closed, fetched_at FROM topics WHERE tg_id = ? ORDER BY topic_id",
+            "SELECT topic_id, title, alias, top_message, closed, fetched_at FROM topics WHERE tg_id = ? ORDER BY topic_id",
             (tg_id,),
         ).fetchall()
 
@@ -232,6 +268,26 @@ class Store:
             "SELECT title FROM topics WHERE tg_id = ? AND topic_id = ?", (tg_id, topic_id),
         ).fetchone()
         return row["title"] if row else None
+
+    def topic_alias(self, tg_id: int, topic_id: int) -> str | None:
+        row = self._conn.execute(
+            "SELECT alias FROM topics WHERE tg_id = ? AND topic_id = ?", (tg_id, topic_id),
+        ).fetchone()
+        return row["alias"] if row else None
+
+    def topic_id_for_alias(self, tg_id: int, alias: str) -> int | None:
+        """Reverse lookup for `CHANNEL/TOPIC_ALIAS` specs — the numeric anchor inside one channel."""
+        row = self._conn.execute(
+            "SELECT topic_id FROM topics WHERE tg_id = ? AND alias = ?", (tg_id, alias),
+        ).fetchone()
+        return int(row["topic_id"]) if row else None
+
+    def set_topic_alias(self, tg_id: int, topic_id: int, alias: str | None) -> None:
+        """Assign/clear a cached topic's spec alias (unique within the channel via partial index)."""
+        self._conn.execute(
+            "UPDATE topics SET alias = ? WHERE tg_id = ? AND topic_id = ?", (alias, tg_id, topic_id),
+        )
+        self._conn.commit()
 
     def topic_post_counts(self, tg_id: int) -> dict[int, int]:
         """Stored-post count per thread stamp for one channel ({topic_id: n})."""

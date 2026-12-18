@@ -1,0 +1,248 @@
+"""Channel & topic spec aliases: short, lowercase, human-friendly names for `-c` specs.
+
+Numeric peer ids (`-c 2068969949`) are unfriendly in commands; an alias is a stable token —
+[a-z0-9_], 2–40 chars — accepted everywhere a username or id is (and forum topics as
+`CHANNEL/TOPIC_ALIAS`). The rules live in AGENTS.md rule 15:
+
+- A channel with a Telegram username always carries its username as alias — authoritative and
+  deterministic, no LLM involved. Generated aliases yield to it: when a username'd channel holds
+  an alias another (username-less) channel generated for itself, the squatter is evicted to NULL
+  and regenerated on the next fill pass — username == alias always wins.
+- Everything else (username-less channels, forum topics) gets a concise English name from its
+  title via one batched LLM call. Candidates are validated in code ([a-z0-9_], 2–40) — never
+  trusted raw — and rejected when they duplicate a stored username, title or existing alias; a
+  rejection leaves the entity NULL with a stderr warning, retryable by re-running `--fill`.
+- Uniqueness: channel aliases are globally unique (a partial unique index enforces it), topic
+  aliases only within their own channel. Existing aliases are kept as-is — fill adds missing ones
+  and repairs username-priority violations; it never renames what already works.
+- Automatic filling (the fetch/update hook) is best-effort: an unreachable LLM warns on stderr
+  and never sinks the download. Steady state costs zero extra calls since only NULLs are queued.
+
+The LLM call reuses digest._chat (lazy import, so tests can stub it); no new config keys, and
+the proxy rule is untouched — this is llama.cpp traffic, direct like every other LLM call.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import sys
+from dataclasses import dataclass
+
+from .config import Settings
+from .db import Store
+
+# The canonical alias shape: lowercase letters/digits/underscores, 2–40 chars. Underscores are
+# kept (Telegram usernames may contain them and `foo_bar` stays readable), everything else is
+# refused — no transliteration mangles, no punctuation surprises in filenames or specs.
+ALIAS_RE = re.compile(r"[a-z0-9_]{2,40}")
+
+
+@dataclass
+class FillReport:
+    """Outcome of one fill_missing() run."""
+
+    channels_filled: int = 0           # channel aliases assigned this run (username-derived or generated)
+    topics_filled: int = 0             # topic aliases assigned this run
+    evicted: int = 0                   # generated aliases cleared to make room for a username owner
+    invalid: int = 0                   # entities whose LLM candidate failed validation/collision checks
+    llm_error: str | None = None       # set when generation was attempted but the LLM call failed
+
+
+def valid_alias(candidate: object) -> bool:
+    """True when `candidate` is a usable alias token (lowercase [a-z0-9_], 2–40 chars)."""
+    return isinstance(candidate, str) and ALIAS_RE.fullmatch(candidate) is not None
+
+
+def username_alias(username: str | None) -> str | None:
+    """The deterministic alias a channel with this username should carry — the lowercase username.
+
+    Usernames are Telegram-constrained to letters/digits/underscores (case-insensitive), so the
+    sanitized form differs from the stored handle only by case. Anything unexpected is refused
+    rather than mangled: the entity simply stays without an alias.
+    """
+    if not username:
+        return None
+    candidate = str(username).strip().lower()
+    return candidate if ALIAS_RE.fullmatch(candidate) else None
+
+
+ALIAS_SYSTEM_PROMPT = """\
+You name Telegram channels and forum topics for a digest tool's command-line specs.
+Each input line is "<key>\t<title>"; titles may be in any language (often Russian).
+For every line, propose one short English alias following these rules strictly:
+- lowercase letters, digits and underscores only ([a-z0-9_]); 2 to 40 characters;
+- concise: prefer 1–3 words joined by underscores, e.g. subscriptions, dev_news, socks_factory;
+- translate the title's meaning into English — do not transliterate it;
+- never use spaces, #, @ or any character outside [a-z0-9_].
+Answer format: exactly one line per input key, as "<key>=<alias>". No explanations, no extra lines."""
+
+
+def _warn(message: str) -> None:
+    print(f"warning: {message}", file=sys.stderr)
+
+
+def fill_missing(
+    store: Store,
+    settings: Settings | None = None,
+    tg_ids: list[int] | tuple[int, ...] | set[int] | None = None,
+) -> FillReport:
+    """Assign missing aliases; returns a report. Never raises — LLM failures land in `llm_error`.
+
+    Two passes:
+
+    1. Deterministic (pure-DB, whole database even when scoped): every username'd channel is
+       forced to alias == its lowercase username, evicting any generated squatter first — the
+       username == alias priority. This runs everywhere because it repairs a global invariant;
+       in steady state it touches nothing.
+    2. LLM-generated (scoped to `tg_ids` when given): queued entities without aliases —
+       username-less channels with a title, and topics with a title — go into ONE batched call.
+       With `settings=None` this pass is skipped entirely (deterministic-only fill). Candidates
+       are checked against the reserved set (all stored usernames, channel/topic titles, existing
+       channel aliases) plus per-channel topic uniqueness; rejections leave entities NULL with a
+       stderr warning. Entities without a title are skipped — there is nothing to name them after.
+    """
+    report = FillReport()
+    rows = store.list_channels()
+    scoped = {int(t) for t in tg_ids} if tg_ids is not None else None
+
+    # -- pass 1: username == alias (authoritative; whole-DB invariant repair) ----------------
+    by_alias = {r["alias"]: r for r in rows if r["alias"]}
+    for row in sorted(rows, key=lambda r: int(r["tg_id"])):
+        want = username_alias(row["username"])
+        if not want or row["alias"] == want:
+            continue  # no username (pass 2 territory) or already correct
+        holder = by_alias.get(want)
+        if holder is not None and int(holder["tg_id"]) != int(row["tg_id"]):
+            if holder["username"]:
+                # Two username'd channels claiming one string cannot happen on Telegram's side;
+                # warn instead of fighting it — the uniqueness index would explode otherwise.
+                _warn(
+                    f"alias {want!r} is held by @{holder['username']} and @{row['username']} wants it too "
+                    f"— skipping (expected unique usernames)"
+                )
+                continue
+            store.set_channel_alias(int(holder["tg_id"]), None)  # evict the generated squatter
+            del by_alias[want]
+            report.evicted += 1
+        try:
+            store.set_channel_alias(int(row["tg_id"]), want)
+        except sqlite3.IntegrityError as exc:  # unique index violation = logic bug upstream; never crash a fill run
+            _warn(f"could not assign alias {want!r} to tg{row['tg_id']} ({exc})")
+            continue
+        by_alias[want] = row
+        report.channels_filled += 1
+
+    # -- reserved set + pending queues --------------------------------------------------------
+    # Re-read after pass 1 (it may have rewritten aliases this run) so reservation/queueing see
+    # current state. One pass over all stored channels: usernames, titles and topic titles join
+    # the reserved set globally (a generated alias may never duplicate *any* of them), while the
+    # generation queue and per-channel alias bookkeeping are scoped to `tg_ids` when given.
+    rows = store.list_channels()
+    reserved: set[str] = set()
+    chan_pending: list[tuple[int, str, str]] = []   # (tg_id, key, title)
+    topic_pending: list[tuple[int, int, str, str]] = []  # (tg_id, topic_id, key, title)
+    tp_taken: dict[int, set[str]] = {}              # per-channel topic aliases already stored
+    chan_disp: dict[int, str] = {}                  # context label for the prompt's topic lines
+    for r in rows:
+        tg = int(r["tg_id"])
+        title = (r["title"] or "").strip()
+        if title:
+            reserved.add(title.lower())
+            chan_disp[tg] = title
+        elif r["username"]:
+            chan_disp[tg] = f"@{r['username']}"
+        else:
+            chan_disp[tg] = f"id {tg}"
+        if r["username"]:
+            reserved.add(str(r["username"]).lower())  # usernames are spoken for even before pass 1 lands them as aliases
+        if r["alias"]:
+            reserved.add(str(r["alias"]))  # kept aliases are spoken for too — generation never squats on them
+        trows = store.list_topics(tg)
+        for t in trows:
+            ttitle = (t["title"] or "").strip()
+            if ttitle:
+                reserved.add(ttitle.lower())
+            if t["alias"] is not None:
+                tp_taken.setdefault(tg, set()).add(str(t["alias"]))
+        if scoped is not None and tg not in scoped:
+            continue
+        if not r["username"] and not r["alias"]:
+            if title:  # nothing to name without a title — skipped, re-queued once one exists
+                chan_pending.append((tg, f"ch-{tg}", title))
+        for t in trows:
+            if t["alias"] is None:
+                ttitle = (t["title"] or "").strip()
+                if ttitle:  # untitled topics cannot be named — skipped until a title is cached
+                    topic_pending.append((tg, int(t["topic_id"]), f"tp-{tg}-{int(t['topic_id'])}", ttitle))
+
+    if settings is None or not (chan_pending or topic_pending):
+        return report  # deterministic-only fill requested, or everything already has an alias — zero LLM calls
+
+    from .digest import _chat  # lazy: keeps the heavy dep out of import time and stays stubbable
+
+    prompt_lines = [f"{key}\t{title}" for _tg, key, title in chan_pending]
+    prompt_lines += [
+        f"{key}\t{title} (forum topic of {chan_disp[tg]})"
+        for tg, _tid, key, title in topic_pending
+    ]
+
+    try:
+        raw = _chat(settings, ALIAS_SYSTEM_PROMPT, "\n".join(prompt_lines))
+    except Exception as exc:  # noqa: BLE001 — best-effort contract: never raise out of a fill run
+        report.llm_error = f"{type(exc).__name__}: {exc}"
+        return report
+
+    offered: dict[str, str] = {}
+    for line in raw.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            offered[key.strip()] = value.strip().lower()
+
+    def _reject(label: str, reason: str) -> None:
+        report.invalid += 1
+        _warn(f"no alias for {label} ({reason}) — retry with `tgdigest aliases --fill`")
+
+    # Channels first: they draw from the globally reserved pool and reserve their accepted names
+    # before topics are checked, so a generated topic can never squat on a fresh channel name.
+    ch_pool = set(reserved)
+    for tg, key, title in chan_pending:
+        cand = offered.get(key)
+        label = f"channel {chan_disp[tg]}"
+        if not cand:
+            _reject(label, "the model returned nothing for it")
+        elif not ALIAS_RE.fullmatch(cand):
+            _reject(label, f"{cand!r} is not [a-z0-9_] of 2–40 chars")
+        elif cand in ch_pool:
+            _reject(label, f"{cand!r} duplicates a username, title or existing alias")
+        else:
+            try:
+                store.set_channel_alias(tg, cand)
+            except sqlite3.IntegrityError as exc:  # pool check makes this impossible single-process; guard anyway
+                _reject(label, f"assignment failed ({exc})")
+            else:
+                ch_pool.add(cand)
+                report.channels_filled += 1
+
+    for tg, tid, key, title in topic_pending:
+        cand = offered.get(key)
+        # Per-channel uniqueness + every global rule: ch_pool already holds the reserved set plus
+        # channel aliases accepted earlier *in this same run* — a topic may never squat on those.
+        pool = tp_taken.setdefault(tg, set()) | ch_pool
+        label = f"topic #{tid} of {chan_disp[tg]}"
+        if not cand:
+            _reject(label, "the model returned nothing for it")
+        elif not ALIAS_RE.fullmatch(cand):
+            _reject(label, f"{cand!r} is not [a-z0-9_] of 2–40 chars")
+        elif cand in pool:
+            _reject(label, f"{cand!r} duplicates a username, title or existing alias")
+        else:
+            try:
+                store.set_topic_alias(tg, tid, cand)
+            except sqlite3.IntegrityError as exc:  # two topics of one channel claiming the same name
+                _reject(label, f"assignment failed ({exc})")
+            else:
+                tp_taken[tg].add(cand)
+                report.topics_filled += 1
+
+    return report

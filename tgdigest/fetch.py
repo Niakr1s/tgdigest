@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import sys
 from dataclasses import dataclass
 
+from .aliases import fill_missing
 from .config import ConfigError, Settings
 from .db import Store
 
@@ -32,28 +34,37 @@ class FetchResult:
     forum_topics: int = 0        # topics cached for this run (0 when the chat is not a forum)
     thread_stamped: int = 0      # posts mapped to a topic during this run
     senders_cached: int = 0      # sender identities newly added to the users cache this run
+    aliases_filled: int = 0      # channel+topic spec aliases assigned during/after this run
 
 
 _URL_PREFIXES = ("http://", "https://")
 
+# Topic slot of a `CHANNEL/...` spec: numeric topic id, or an alias token ([a-z0-9_], the same
+# charset aliases are validated with). Anything else is garbage → clean ConfigError.
+_TOPIC_SLOT_RE = re.compile(r"[a-z0-9_]{2,40}")
 
-def parse_channel_topic(spec: str) -> tuple[int | str, int | None]:
-    """Split a view/summarize target into (channel_spec, topic_id).
 
-    Accepts every plain channel form plus `CHANNEL/TOPIC_ID` for forum groups with topics
-    ("subchats"), e.g. `2068969949/10942`. t.me links keep their legacy path-stripping
-    behavior — topics are never taken from URLs, so there is no collision with message
-    links. The topic part must be a bare numeric topic id; anything else is a clean error.
+def parse_channel_topic(spec: str) -> tuple[int | str, int | str | None]:
+    """Split a view/summarize target into (channel_spec, topic_slot).
+
+    Accepts every plain channel form plus `CHANNEL/TOPIC` for forum groups with topics
+    ("subchats"), e.g. `2068969949/10942` or `socksfactory/subscriptions`: the slot is either a
+    numeric topic id (returned as int, unchanged behavior) or an alias token (returned as the
+    lowercase string; callers resolve it to its numeric anchor via Store.topic_id_for_alias).
+    t.me links keep their legacy path-stripping behavior — topics are never taken from URLs, so
+    there is no collision with message links. Other garbage in the slot is a clean error.
     """
     s = str(spec).strip()
     if not s.lower().startswith(_URL_PREFIXES) and "/" in s:
         chan_part, _, topic_part = s.partition("/")
-        if not chan_part or not topic_part.isdigit():
+        tp = topic_part.strip().lower()
+        if not chan_part or (not topic_part.isdigit() and not _TOPIC_SLOT_RE.fullmatch(tp)):
             raise ConfigError(
-                f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID with a numeric "
-                f"topic id (list a group's topics with `tgdigest topics -c CHANNEL`)"
+                f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID or "
+                f"CHANNEL/TOPIC_ALIAS, where the topic part is a numeric id or an alias of "
+                f"[a-z0-9_] (2–40 chars); list a group's topics with `tgdigest topics -c CHANNEL`"
             )
-        return chan_part, int(topic_part)
+        return chan_part, int(topic_part) if topic_part.isdigit() else tp
     return s, None
 
 
@@ -425,6 +436,28 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     return new, topics_cached, stamped, senders_cached
 
 
+def _fill_aliases(store: Store, settings: Settings, tg_id: int) -> int:
+    """Best-effort alias fill after a successful download of one channel.
+
+    Deterministic username aliases need no LLM and always land; title-based ones (username-less
+    channels, freshly enumerated topics) go through one batched call when anything is missing.
+    Sibling of the sender-resolution contract: an unreachable LLM only warns — it never sinks a
+    download, and untouched NULLs simply retry on the next run or `tgdigest aliases --fill`.
+    """
+    try:
+        report = fill_missing(store, settings, [tg_id])
+    except Exception as exc:  # noqa: BLE001 — fill_missing is built not to raise; belt-and-braces anyway
+        print(f"warning: alias fill failed ({exc}) — run `tgdigest aliases --fill` later", file=sys.stderr)
+        return 0
+    if report.llm_error:
+        print(
+            f"warning: aliases could not be generated ({report.llm_error}) — posts are stored fine; "
+            "retry later with `tgdigest aliases --fill`",
+            file=sys.stderr,
+        )
+    return report.channels_filled + report.topics_filled
+
+
 async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
     """Window import: the newest `fetch_limit` posts of one channel (0 = unlimited),
     regardless of what is already stored."""
@@ -436,7 +469,8 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
 
     limit = settings.digest.fetch_limit  # 0 means unlimited window
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
+    aliases_filled = _fill_aliases(store, settings, tg_id)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled)
 
 
 async def update_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -459,7 +493,8 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
         )
 
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
+    aliases_filled = _fill_aliases(store, settings, tg_id)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled)
 
 
 async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):
@@ -493,6 +528,8 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
             line += f" · forum: {result.forum_topics} topic(s), {result.thread_stamped} post(s) stamped"
         if result.senders_cached:
             line += f" · senders: {result.senders_cached} resolved"
+        if result.aliases_filled:
+            line += f" · aliases: {result.aliases_filled}"
         print(line, flush=True)
     return results, failures
 

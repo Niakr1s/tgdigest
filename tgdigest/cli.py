@@ -1,4 +1,4 @@
-"""Command line interface: tgdigest login | fetch | update | topics | view | summarize | channels."""
+"""Command line interface: tgdigest login | fetch | update | topics | view | summarize | aliases | channels."""
 
 from __future__ import annotations
 
@@ -33,9 +33,9 @@ def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False, parents=[cfg])
     common.add_argument(
         "-c", "--channel", action="append", metavar="SPEC",
-        help="target channel (@username, t.me link or numeric id), repeatable; "
+        help="target channel (@username, t.me link, numeric id or stored alias), repeatable; "
              "default: all channels stored in the database. summarize also accepts "
-             "CHANNEL/TOPIC_ID to digest a single forum topic",
+             "CHANNEL/TOPIC_ID or CHANNEL/TOPIC_ALIAS to digest a single forum topic",
     )
 
     sub.add_parser("login", parents=[cfg], help="create or refresh the Telegram session")
@@ -57,7 +57,7 @@ def _build_parser() -> argparse.ArgumentParser:
     topics = sub.add_parser(
         "topics", parents=[cfg],
         help="list a forum group's topics (subchats) live and cache their titles; "
-             "use an id as in `summarize/view -c CHANNEL/TOPIC_ID`",
+             "use an id or alias as in `summarize/view -c CHANNEL/TOPIC_ID` / `-c CHANNEL/TOPIC_ALIAS`",
     )
     topics.add_argument(
         "-c", "--channel", action="append", required=True, metavar="SPEC",
@@ -71,8 +71,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     view.add_argument(
         "-c", "--channel", action="append", required=True, metavar="SPEC",
-        help="channel to view (@username, t.me link, numeric id or CHANNEL/TOPIC_ID for one "
-             "forum topic), repeatable; at least one required",
+        help="channel to view (@username, t.me link, numeric id, stored alias, or CHANNEL/TOPIC_ID "
+             "/CHANNEL/TOPIC_ALIAS for one forum topic), repeatable; at least one required",
     )
     view.add_argument(
         "-M", "--markdown", action="store_true",
@@ -94,6 +94,24 @@ def _build_parser() -> argparse.ArgumentParser:
     summarize.add_argument(
         "--fetch", action="store_true",
         help="force-refresh target channels from Telegram even when they already look fresh",
+    )
+
+    al = sub.add_parser(
+        "aliases", parents=[cfg],
+        help="list stored channels/topics with their spec aliases; --fill generates the missing ones "
+             "with the local LLM (username'd channels always get their username as alias)",
+    )
+    al.add_argument(
+        "--fill", action="store_true",
+        help="generate missing aliases via one batched LLM call, then list. Deterministic parts "
+             "(channel = its username) need no LLM; generated names are validated in code and must "
+             "not duplicate stored usernames/titles/aliases. Unreachable LLM is a clean error — "
+             "what was already filled stays filled",
+    )
+    al.add_argument(
+        "-c", "--channel", action="append", metavar="SPEC", dest="specs",
+        help="scope to specific channel(s) (@username, t.me link, numeric id or stored alias), "
+             "repeatable; default: everything stored. Channel-level only — no /TOPIC suffixes",
     )
 
     ch = sub.add_parser(
@@ -119,12 +137,12 @@ def _remove_channels(store: Store, specs: list[str]) -> None:
     """Delete channels and their posts (FK cascade). All specs are validated first —
     an unknown spec raises before anything is removed, so removals are atomic."""
     reject_topic_suffixes(specs, "channels --remove")  # removal always works on whole channels
-    by_id, by_user = _snapshot(store)
-    targets: dict[int, object] = {}  # tg_id -> row (dedupes @foo / foo / numeric id alike)
+    by_id, by_user, by_alias = _snapshot(store)
+    targets: dict[int, object] = {}  # tg_id -> row (dedupes @foo / foo / numeric id / alias alike)
     unknown: list[str] = []
     for raw in specs:
         spec = normalize_channel_spec(raw)  # ConfigError on garbage specs propagates (exit 2)
-        row = _resolve_row(spec, by_id, by_user)
+        row = _resolve_row(spec, by_id, by_user, by_alias)
         if row is None:
             unknown.append(str(raw).strip())
         else:
@@ -161,6 +179,100 @@ def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> 
     return 0
 
 
+def _cmd_aliases(settings: Settings, store: Store, specs: list[str] | None = None, *, fill: bool = False) -> int:
+    """`aliases`: pure-DB listing of stored channels/topics and their spec aliases.
+
+    `--fill` generates the missing ones first — deterministic username aliases (no LLM needed)
+    plus one batched LLM call for title-derived names. Every spec is validated before anything
+    happens (unknown → exit 2, nothing filled), like `channels --remove`. An unreachable LLM is
+    a clean error with exit 2; whatever was already filled stays filled and the listing still
+    shows the current state.
+    """
+    from .aliases import fill_missing
+
+    scoped: list[int] | None = None
+    if specs:
+        reject_topic_suffixes(specs, "aliases")  # channel-level command; topics are listed, not targeted
+        by_id, by_user, by_alias = _snapshot(store)
+        ids: list[int] = []
+        unknown: list[str] = []
+        for raw in specs:
+            row = _resolve_row(normalize_channel_spec(raw), by_id, by_user, by_alias)
+            if row is None:
+                unknown.append(str(raw).strip())
+            else:
+                ids.append(int(row["tg_id"]))
+        if unknown:  # validate all first — a partial scope fills nothing at all
+            raise ConfigError(
+                f"no such stored channel(s): {', '.join(sorted(set(unknown)))} — "
+                "(see `tgdigest channels` for what is stored)"
+            )
+        scoped = ids
+
+    llm_error: str | None = None
+    if fill:
+        report = fill_missing(store, settings, scoped)
+        parts = []
+        if report.channels_filled:
+            parts.append(f"{report.channels_filled} channel alias(es)")
+        if report.topics_filled:
+            parts.append(f"{report.topics_filled} topic alias(es)")
+        if report.evicted:
+            parts.append(f"{report.evicted} evicted for their username owner")
+        if report.invalid:
+            parts.append(f"{report.invalid} invalid (warnings above — re-run to retry)")
+        if parts:
+            print("Filled: " + ", ".join(parts))
+        elif not report.llm_error:
+            print("Nothing to fill — every stored entity already has an alias.")
+        llm_error = report.llm_error
+
+    # read AFTER any fill so the listing shows the new state (pass 1 may have repaired aliases too)
+    rows = store.list_channels()
+    _print_alias_listing(store, rows if scoped is None else [r for r in rows if int(r["tg_id"]) in set(scoped)])
+    if llm_error:
+        print(f"error: LLM unavailable for the generated part of this fill — {llm_error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _print_alias_listing(store: Store, rows: list) -> None:
+    """Pure-DB alias listing: one row per channel (identity + alias + title), then each forum
+    group's topics with the `CHANNEL/TOPIC_ALIAS` suffix they can be targeted with."""
+    if not rows:
+        print("No channels stored yet. Add one with e.g.:  tgdigest fetch --channel some_channel")
+        return
+
+    def ident(r) -> str:
+        return f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}"
+
+    name_w = max(len(ident(r)) for r in rows) + 2
+    alias_w = max(max((len(str(r["alias"] or "—")) for r in rows), default=5), 5) + 2
+    print(f"{'CHANNEL':<{name_w}} {'ALIAS':<{alias_w}} TITLE")
+    missing = 0
+    for r in rows:
+        alias = str(r["alias"]) if r["alias"] else "—"
+        if not r["alias"]:
+            missing += 1
+        print(f"{ident(r):<{name_w}} {alias:<{alias_w}} {(r['title'] or '')[:48]}")
+
+    for r in rows:
+        tg = int(r["tg_id"])
+        trows = store.list_topics(tg)
+        if not trows:
+            continue
+        print(f"\n{ident(r)} — topics (target one with -c CHANNEL/TOPIC_ALIAS):")
+        tw = max(max(len(str(t["alias"] or "—")) for t in trows), 5) + 2
+        for t in trows:
+            alias = str(t["alias"]) if t["alias"] else "—"
+            if not t["alias"]:
+                missing += 1
+            print(f"  {alias:<{tw}}{(t['title'] or '')[:60]}  #{t['topic_id']}")
+
+    if missing:
+        print(f"\n{missing} entit(y/ies) without an alias — generate with `tgdigest aliases --fill`.")
+
+
 def _with_limit(settings: Settings, limit: int | None) -> Settings:
     if limit is None:
         return settings
@@ -169,20 +281,6 @@ def _with_limit(settings: Settings, limit: int | None) -> Settings:
     from dataclasses import replace
 
     return replace(settings, digest=replace(settings.digest, fetch_limit=limit))
-
-
-def _validate_update_targets(store: Store, specs: list[str]) -> None:
-    """Every explicit `update` spec must name a stored channel — checked before any network work."""
-    by_id, by_user = _snapshot(store)
-    unknown = []
-    for raw in specs:
-        if _resolve_row(normalize_channel_spec(raw), by_id, by_user) is None:
-            unknown.append(str(raw).strip())
-    if unknown:
-        raise ConfigError(
-            f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
-            "Import one first with `tgdigest fetch -c <spec>` (update only catches up stored channels)"
-        )
 
 
 async def _list_topics_async(settings: Settings, store: Store, specs: list[int | str]) -> int:
@@ -214,16 +312,23 @@ async def _list_topics_async(settings: Settings, store: Store, specs: list[int |
                 continue
 
             counts = store.topic_post_counts(int(entity.id))
+            # cached topic aliases (if any) make the listing actionable without a separate lookup
+            talias = {int(t["topic_id"]): t["alias"] for t in store.list_topics(int(entity.id))}
             width = max((len(str(t.id)) for t in topics), default=1) + 2
+            alias_w = max(max(len(str(a or "—")) for a in talias.values()), 5) + 2
             print(f"{name} ({entity.id}) — {len(topics)} topic(s):")
             for t in sorted(topics, key=lambda t: int(t.id)):
                 closed = " [closed]" if getattr(t, "closed", False) else ""
                 n = counts.get(int(t.id), 0)
-                print(f"  {str(t.id):<{width}}{(t.title or '')[:60]}{closed} — {n} stored post(s)")
+                a = talias.get(int(t.id)) or "—"
+                print(f"  {str(t.id):<{width}}{a:<{alias_w}}{(t.title or '')[:60]}{closed} — {n} stored post(s)")
             if topics:
-                # example points at a real target: busiest topic first (ties -> lowest id), not enumeration order
+                # example points at a real target: busiest topic first (ties -> lowest id), not enumeration order.
+                # Prefer the alias forms (rule 15); fall back to ids for entities without one yet.
+                chan_tok = store.channel_alias(int(entity.id)) or getattr(entity, "username", None) or str(entity.id)
                 example = min(topics, key=lambda t: (-counts.get(int(t.id), 0), int(t.id)))
-                print(f"  digest one with: summarize/view -c CHANNEL/TOPIC_ID, e.g. -c {entity.id}/{example.id}")
+                topic_tok = talias.get(int(example.id)) or str(example.id)
+                print(f"  digest one with: summarize/view -c CHANNEL/TOPIC_ALIAS, e.g. -c {chan_tok}/{topic_tok}")
     finally:
         await client.disconnect()
     return 1 if failures else 0
@@ -233,19 +338,7 @@ def _cmd_topics(settings: Settings, store: Store, specs: list[str]) -> int:
     """`topics -c SPEC...`: live topic listing + DB cache. Stored channels only (like update) —
     an unknown spec is a clean error before any network work."""
     reject_topic_suffixes(specs, "topics")  # topics lists a whole group; no /TOPIC_ID here
-    normalized = [normalize_channel_spec(s) for s in specs]
-
-    by_id, by_user = _snapshot(store)
-    unknown = []
-    queued: set[int] = set()
-    targets: list[int | str] = []
-    for spec in normalized:
-        row = _resolve_row(spec, by_id, by_user)
-        if row is None:
-            unknown.append(str(spec))
-        elif int(row["tg_id"]) not in queued:  # @foo / foo / id of one channel list once
-            queued.add(int(row["tg_id"]))
-            targets.append(spec)
+    targets, unknown = _stored_targets(store, specs)  # alias specs become stored usernames/ids for live resolution
     if unknown:
         raise ConfigError(
             f"not in the database: {', '.join(sorted(set(unknown)))} — nothing listed. "
@@ -258,10 +351,11 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     """Print stored posts to stdout — pure-DB, never touches the network.
 
     All specs are validated first (unknown spec → ConfigError before any output),
-    like `update` and `channels --remove`. Specs may carry a `/TOPIC_ID` suffix to
-    scope the view to one forum topic; targets dedupe on (channel, topic). Media-only
-    posts are skipped (stored but never shown, like in digests) and counted in the
-    header so nothing hides silently.
+    like `update` and `channels --remove`. Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS`
+    suffix to scope the view to one forum topic; targets dedupe on (channel, resolved topic id).
+    Media-only posts are skipped (stored but never shown, like in digests) and counted in the
+    header so nothing hides silently. Channel specs additionally accept stored aliases (rule 15),
+    resolved after username/numeric forms — every existing spec form keeps working unchanged.
 
     Plain mode shares digest formatting ([#id | author | local timestamp] — author omitted on
     legacy NULL-sender rows, blank line between posts). Markdown mode adds structure for
@@ -279,23 +373,40 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     """
     from .digest import _row_sender_id, channel_sender_row, forum_sections, post_line, posts_markdown
 
-    by_id, by_user = _snapshot(store)
-    # keyed by (tg_id, topic) so `-c chan/5 -c chan/109` shows two scopes of one group;
-    # values are channel rows, insertion order preserved for output order
+    by_id, by_user, by_alias = _snapshot(store)
+    # keyed by (tg_id, topic id) so `-c chan/5 -c chan/109` shows two scopes of one group;
+    # values are channel rows, insertion order preserved for output order. Topic slots may arrive
+    # as numeric ids or aliases — aliases resolve to their numeric anchor here (unknown alias is
+    # a clean error like an unknown channel, raised before any output).
     targets: dict[tuple[int, int | None], object] = {}
     unknown: list[str] = []
+    bad_topics: list[str] = []
     for raw in specs:
-        chan_part, tid = parse_channel_topic(raw)  # ConfigError on garbage specs propagates (exit 2)
+        chan_part, tslot = parse_channel_topic(raw)  # ConfigError on garbage specs propagates (exit 2)
         spec = normalize_channel_spec(chan_part)
-        row = _resolve_row(spec, by_id, by_user)
+        row = _resolve_row(spec, by_id, by_user, by_alias)
         if row is None:
             unknown.append(str(raw).strip())
-        else:
-            targets.setdefault((int(row["tg_id"]), tid), row)
-    if unknown:
+            continue
+        tg = int(row["tg_id"])
+        tid: int | None = None
+        if tslot is not None:
+            if isinstance(tslot, int):
+                tid = tslot  # numeric topic ids need no existence check (empty scope just prints a note)
+            else:
+                tid = store.topic_id_for_alias(tg, tslot)
+                if tid is None:
+                    bad_topics.append(f"{raw.strip()} — no topic with alias {tslot!r} in that channel")
+                    continue
+        targets.setdefault((tg, tid), row)
+    if unknown or bad_topics:
+        problems = []
+        if unknown:
+            problems.append(f"not in the database: {', '.join(sorted(set(unknown)))}")
+        problems.extend(bad_topics)
         raise ConfigError(
-            f"not in the database: {', '.join(sorted(set(unknown)))} — nothing shown. "
-            "Import one first with `tgdigest fetch -c <spec>`"
+            f"{'; '.join(problems)} — nothing shown. "
+            "Import one first with `tgdigest fetch -c <spec>`; topic aliases come from `tgdigest topics -c CHANNEL`"
         )
 
     for (tg_id, tid), row in targets.items():
@@ -381,19 +492,57 @@ async def _fetch_phase(settings: Settings, store: Store, specs: list[str] | None
         await client.disconnect()
 
 
-def _snapshot(store: Store) -> tuple[dict[int, object], dict[str, object]]:
+def _snapshot(store: Store) -> tuple[dict[int, object], dict[str, object], dict[str, object]]:
     rows = store.list_channels()
-    return ({r["tg_id"]: r for r in rows}, {(r["username"] or "").lower(): r for r in rows})
+    return (
+        {r["tg_id"]: r for r in rows},
+        {(r["username"] or "").lower(): r for r in rows},
+        {(r["alias"] or "").lower(): r for r in rows if r["alias"]},
+    )
 
 
-def _resolve_row(spec, by_id: dict, by_user: dict):
-    """Find a stored channel row for a normalized spec (username str or numeric id)."""
+def _resolve_row(spec, by_id: dict, by_user: dict, by_alias: dict):
+    """Find a stored channel row for a normalized spec (username str or numeric id).
+
+    Resolution order keeps every existing form bit-for-bit — int specs match peer ids, string
+    specs match usernames first — and adds the alias map as the final fallback, so `-c <alias>`
+    works wherever `@username` does. Aliases are stored lowercase; specs are lowercased here too.
+    """
     if isinstance(spec, int):
         return by_id.get(spec)
     s = str(spec).strip().lstrip("@").lower()
     if s in by_user:
         return by_user[s]
-    return by_id.get(int(s)) if s.isdigit() else None
+    if s.isdigit():
+        row = by_id.get(int(s))
+        if row is not None:
+            return row
+    return by_alias.get(s)
+
+
+def _stored_targets(store: Store, specs: list[str]) -> tuple[list[int | str], list[str]]:
+    """Resolve channel specs against stored rows for network use.
+
+    Returns (targets, unknown_raw_specs). Targets are usernames or peer ids — never alias
+    strings, which Telethon cannot resolve live; deduped per channel. Garbage specs raise
+    ConfigError from normalize_channel_spec before anything is returned. Shared by `update` and
+    `topics`, both of which only ever work on stored channels.
+    """
+    by_id, by_user, by_alias = _snapshot(store)
+    targets: list[int | str] = []
+    unknown: list[str] = []
+    seen: set[int] = set()
+    for raw in specs:
+        spec = normalize_channel_spec(raw)  # ConfigError on garbage specs propagates (exit 2)
+        row = _resolve_row(spec, by_id, by_user, by_alias)
+        if row is None:
+            unknown.append(str(raw).strip())
+            continue
+        tg = int(row["tg_id"])
+        if tg not in seen:
+            seen.add(tg)
+            targets.append(row["username"] or tg)
+    return targets, unknown
 
 
 def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
@@ -404,23 +553,25 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     guarantees that period's posts are all stored). Channels that still need refresh
     but couldn't be refreshed are skipped — summarizing partial data would be misleading.
 
-    Specs may carry a `/TOPIC_ID` suffix to digest a single forum topic (thread-filtered);
-    targets dedupe on (channel, topic), so the same group can be digested whole and per-topic
-    in one run. Refreshing is always channel-level — one catch-up covers every spec of that
-    group. Whole-channel digests of forum-shaped data get a topic-grouped prompt (see
-    summarize_channel); there is deliberately no `chan/general` pseudo-spec: NULL-thread posts
-    only appear here, as the leading "No topic" section.
+    Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS` suffix to digest a single forum topic
+    (thread-filtered); targets dedupe on (channel, resolved topic id), so the same group can be
+    digested whole and per-topic in one run. Channel specs accept stored aliases too (rule 15) —
+    resolved after username/numeric forms. Refreshing is always channel-level — one catch-up
+    covers every spec of that group. Whole-channel digests of forum-shaped data get a
+    topic-grouped prompt (see summarize_channel); there is deliberately no `chan/general`
+    pseudo-spec: NULL-thread posts only appear here, as the leading "No topic" section.
     """
     from .digest import summarize_channel
     from .periods import is_stale
 
     period = resolve_period(args)
     force = bool(getattr(args, "fetch", False))
-    # split specs into (channel part, topic id | None); garbage specs raise ConfigError → exit 2
-    parsed: list[tuple[int | str, int | None]] = [parse_channel_topic(s) for s in (getattr(args, "channel", None) or [])]
+    # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
+    # The slot is a numeric topic id (int), an alias token (str), or None for whole-channel runs.
+    parsed: list[tuple[int | str, int | str | None]] = [parse_channel_topic(s) for s in (getattr(args, "channel", None) or [])]
     explicit_specs = [normalize_channel_spec(chan) for chan, _tid in parsed]
 
-    by_id, by_user = _snapshot(store)
+    by_id, by_user, by_alias = _snapshot(store)
 
     # Which channels need a Telegram round-trip before their data can be trusted?
     to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
@@ -428,14 +579,16 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     if explicit_specs:
         queued: set[int] = set()  # one catch-up per channel covers all of its topic specs
         for spec in explicit_specs:
-            row = _resolve_row(spec, by_id, by_user)
+            row = _resolve_row(spec, by_id, by_user, by_alias)
             tg_id = int(row["tg_id"]) if row is not None else None
             # Unknown channels are never auto-imported — the digest loop reports them with a hint.
             if row is None or tg_id in queued:
                 continue
             queued.add(tg_id)
             if force or is_stale(row["last_fetched_at"], period.end_local):
-                to_fetch.append(spec)  # forced refresh or stale data → uncapped catch-up first
+                # Hand the fetch phase something Telethon can resolve live (username/peer id),
+                # never an alias string — aliases are a database-side spec surface only.
+                to_fetch.append(row["username"] or tg_id)  # forced refresh or stale data → uncapped catch-up first
                 refresh_targets.add(tg_id)
     else:
         for r in by_id.values():
@@ -457,8 +610,10 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 file=sys.stderr,
             )
 
-    # Re-read the DB after any refresh and resolve final targets: (tg_id, topic) -> channel row.
-    by_id2, by_user2 = _snapshot(store)
+    # Re-read the DB after any refresh and resolve final targets: (tg_id, resolved topic id) -> row.
+    # Topic aliases are resolved here (not at parse time) so topics enumerated — and aliased — by
+    # this very run's catch-up are reachable in the same invocation.
+    by_id2, by_user2, by_alias2 = _snapshot(store)
     targets: list[tuple[int, int | None, object]] = []  # order preserved; deduped by scope
     seen_scopes: set[tuple[int, int | None]] = set()
     digested = 0
@@ -470,8 +625,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             targets.append((*key, row))
 
     if explicit_specs:
-        for (chan_spec, tid), spec in zip(parsed, explicit_specs):
-            row = _resolve_row(spec, by_id2, by_user2)
+        for (chan_spec, tslot), spec in zip(parsed, explicit_specs):
+            row = _resolve_row(spec, by_id2, by_user2, by_alias2)
             if row is None:
                 failures += 1  # unknown target counts as a failure → exit 1 like any other skip
                 spec_label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
@@ -481,7 +636,22 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                     file=sys.stderr,
                 )
                 continue
-            add_target((int(row["tg_id"]), tid), row)
+            tg = int(row["tg_id"])
+            tid: int | None = None
+            if tslot is not None:
+                if isinstance(tslot, int):
+                    tid = tslot  # numeric ids pass through unvalidated (as before) — empty scope prints a note
+                else:
+                    tid = store.topic_id_for_alias(tg, tslot)
+                    if tid is None:
+                        failures += 1
+                        print(
+                            f"ERROR {chan_spec}: no topic with alias {tslot!r} in that channel — skipping "
+                            f"(list topics and their aliases with `tgdigest topics -c {chan_spec}`)",
+                            file=sys.stderr,
+                        )
+                        continue
+            add_target((tg, tid), row)
     else:
         for row in by_id2.values():
             add_target((int(row["tg_id"]), None), row)
@@ -533,6 +703,11 @@ def _run(args: argparse.Namespace) -> int:
             specs = getattr(args, "channel", None) or []
             return _cmd_topics(settings, store, specs)
 
+        if args.command == "aliases":
+            return _cmd_aliases(
+                settings, store, getattr(args, "specs", None), fill=getattr(args, "fill", False)
+            )
+
         if args.command == "fetch":
             reject_topic_suffixes(getattr(args, "channel", None) or [], "fetch")  # window import is whole-channel
             settings = _with_limit(settings, getattr(args, "limit", None))
@@ -550,7 +725,15 @@ def _run(args: argparse.Namespace) -> int:
                 print("No channels stored yet — nothing to update. Add one with:  tgdigest fetch -c @username")
                 return 0
             if specs:
-                _validate_update_targets(store, specs)  # ConfigError → exit 2 before any network work
+                # Every spec must name a stored channel — checked before any network work; alias
+                # specs become their stored username/id so live resolution sees familiar forms.
+                targets, unknown = _stored_targets(store, specs)
+                if unknown:
+                    raise ConfigError(
+                        f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
+                        "Import one first with `tgdigest fetch -c <spec>` (update only catches up stored channels)"
+                    )
+                specs = targets
             _, failures = asyncio.run(_fetch_phase(settings, store, specs, mode="catchup"))
             print(f"Done: {failures} error(s).")
             return 1 if failures else 0
