@@ -29,7 +29,7 @@ pure-DB, never fetches),
 - `tgdigest/periods.py` — pure period resolution (days, ISO weeks, completeness rules), local timezone. No I/O; keep it that way (all logic takes an injectable `now`).
 - `tgdigest/db.py` — SQLite schema + additive migrations (`_migrate` runs on every open; new columns must be added there, never by editing SCHEMA alone for existing DBs).
 - `tgdigest/fetch.py` — Telethon client with two download modes: window import (`fetch_channel`: newest `fetch_limit` posts, no bookmark) and uncapped catch-up (`update_channel`: everything above the stored `min_id` bookmark). Freshness tracking via `last_fetched_at`.
-- `tgdigest/digest.py` — LLM call + Markdown output. One pass per channel per period.
+- `tgdigest/digest.py` — LLM call + Markdown output: header, summary body with deterministic `(#id)`→link post-processing, and a DB-derived `## Posts` appendix (full text, untruncated). One pass per channel per period.
 - `tgdigest/cli.py` — argparse wiring, `_run_summarize` orchestration (refresh-if-stale → digest).
 - `tgdigest/config.py` — TOML + env config; proxy parsing. Telegram-only concerns.
 
@@ -45,7 +45,7 @@ These were deliberate design decisions; changing any of them is a product decisi
 6. **Period flags are required and mutually exclusive.** `summarize` must refuse to guess a default period.
 7. **Textless posts stay in SQLite but never reach the LLM prompt.** Media-only posts are stored (they count in headers) but filtered before prompting.
 8. **Two download modes with distinct contracts — don't blur them.** `fetch` = *window*: always the newest N posts (`--limit`, else `[digest].fetch_limit`; 0 = unlimited) regardless of stored state; it's how channels get added, and re-runs are idempotent upserts. `update` = *catch-up*: everything newer than a channel's bookmark, uncapped, **stored channels only** — an unknown spec is a clean error pointing at `fetch -c`, never an implicit full-history pull. Summarize is pure-DB by default and its auto-refresh uses catch-up semantics (never window), triggered when `last_fetched_at` predates the period end (`is_stale`). The completeness invariant: ids are monotonic, so one successful *catch-up* at/after a period's end ⇒ that period complete — scoped by import depth (a channel's history starts at its first fetch window; full backfill = `fetch --limit 0` or remove + re-fetch). Don't weaken any of this (no fetching "just in case", no capping catch-ups).
-9. **Deterministic, idempotent output.** `out/<channel>_YYYY-MM-DD.md` / `_YYYY-Www.md`, overwritten on re-run; the post set depends only on period + DB contents. Empty period → message, no file, exit 0.
+9. **Deterministic, idempotent output.** `out/<channel>_YYYY-MM-DD.md` / `_YYYY-Www.md`, overwritten on re-run; the post set depends only on period + DB contents — including the `## Posts` appendix (full text of every text post, oldest first) and the `(#id)`/`[#id]`/`(#id, #id)`→t.me-link conversion, which is regex post-processing restricted to ids present in the period (never ask the LLM to write URLs; username-less channels keep bare ids). Empty period → message, no file, exit 0.
 10. **Errors are clean, never tracebacks.** Config/network/period problems surface as `error: ...` on stderr with exit code 2 (`ConfigError`, `ConnectionFailedError`, `PeriodError`). Per-channel failures during summarize skip that channel and continue others (exit 1 if anything failed).
 11. **Secrets never get committed**: `config.toml`, `tgdigest.session*`, `tgdigest.db*`, `out/` are gitignored — keep it that way; don't print the live config's contents in output or logs.
 12. **Channel removal is atomic and cascade-backed**: `channels --remove SPEC` validates *all* specs before deleting anything (one unknown spec → exit 2, zero removals); deletion relies on the posts FK cascade (`Store.remove_channel`). Never delete files in `out/` as part of removal — written digests are user artifacts.
@@ -63,7 +63,9 @@ No test suite lives in the repo yet. An end-to-end smoke harness exists outside 
 (`smoke.py` + minimal `config.toml` run from a scratch dir with the repo's venv) covering:
 period boundaries incl. year-edge weeks, week-completeness rejections, staleness rules,
 range-query boundaries (start inclusive / end exclusive), legacy-schema migration,
-single-pass digest + overwrite idempotency, textless-post skipping, proxy parsing,
+single-pass digest + overwrite idempotency, appendix + ref-linkify (known ids linked in
+both `(#id)` and `[#id]` forms, unknown ids bare, username-less channels unlinked),
+textless-post skipping, proxy parsing,
 unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), CLI
 end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`,
 channel removal atomicity), and download-mode semantics with a fake Telethon client

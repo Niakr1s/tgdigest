@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import sys
 from pathlib import Path
 
@@ -24,7 +25,11 @@ wants to know what happened. Rules:
 - Lead with the most important items; be factual — do not invent anything that is
   not in the posts.
 - Reference message ids sparingly in parentheses like (#123) so readers can locate
-  a post later.
+  a post later; cite plain ids only — links to the original posts are added
+  automatically afterwards, so never write URLs yourself.
+- Never include a list of the posts or an appendix section: the verbatim source
+  posts are appended programmatically after your digest. Your output is thematic
+  headings and bullets only.
 - Ignore pure advertising/noise beyond at most one summary line.
 - Output only Markdown body text: no top-level title, no preamble."""
 
@@ -111,6 +116,65 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int) -> s
     return header + body
 
 
+# Citations like (#123), [#123], or grouped "(#123, #456)" in LLM output. First alternative
+# grabs whole parenthesized id groups (one or more ids); the second grabs single bracketed/
+# parenthesized refs with a matching-pair check in _linkify_refs.
+_REF_RE = re.compile(r"\((#\d+(?:\s*,\s*#\d+)*)\)|([\(\[])#(\d+)([\)\]])")
+
+
+def _post_url(username: str | None, message_id: int) -> str | None:
+    """Canonical Telegram web URL for a post; None when the channel has no username."""
+    return f"https://t.me/{username}/{message_id}" if username else None
+
+
+def _linkify_refs(body: str, valid_ids: set[int], username: str | None) -> str:
+    """Deterministically turn id citations into Markdown links.
+
+    Post-processing rather than prompt instructions: the model never writes URLs it
+    could mangle or invent. Only ids present in this period's post set are linked —
+    anything else stays bare (even inside a group). Username-less channels have no
+    public URLs, so refs stay bare everywhere. Single re.sub pass, so generated links
+    are never rescanned.
+    """
+    if not username:
+        return body
+
+    def link(mid: int) -> str:
+        text = f"#{mid}"
+        return f"[{text}]({_post_url(username, mid)})" if mid in valid_ids else text
+
+    def repl(m: re.Match) -> str:
+        group = m.group(1)
+        if group:  # "(#123, #456)" — link every known id, keep the grouping punctuation
+            ids = [int(tok.strip().lstrip("#")) for tok in group.split(",")]
+            return "(" + ", ".join(link(i) for i in ids) + ")"
+        open_d, close_d = m.group(2), m.group(4)
+        if (open_d, close_d) not in (("(", ")"), ("[", "]")):  # mismatched junk like "(#1]"
+            return m.group(0)
+        mid = int(m.group(3))
+        if mid not in valid_ids:
+            return m.group(0)  # unknown id — keep the citation exactly as written
+        linked = link(mid)
+        # (#123) keeps its parentheses around the link; [#123] becomes the link itself.
+        return f"({linked})" if open_d == "(" else linked
+
+    return _REF_RE.sub(repl, body)
+
+
+def _posts_appendix(rows_with_text, username: str | None) -> str:
+    """Full text of every post in the period, oldest first — the digest's source appendix.
+
+    No truncation (per_post_char_limit is a prompt knob) and no media-only posts
+    (they never reach the LLM either); links only when the channel has a username.
+    """
+    blocks = []
+    for r in rows_with_text:
+        mid = int(r["message_id"])
+        stamp = f"**[#{mid}]({_post_url(username, mid)})**" if username else f"**[#{mid}]**"
+        blocks.append(f"{stamp} · {_format_date(r['date'])}\n\n{(r['text'] or '').strip()}")
+    return f"## Posts ({len(rows_with_text)})\n\n" + "\n\n".join(blocks)
+
+
 def summarize_channel(
     settings: Settings,
     store: Store,
@@ -144,6 +208,8 @@ def summarize_channel(
         SUMMARIZE_SYSTEM_PROMPT,
         _posts_user_content(display_title, rows_with_text, settings.digest.per_post_char_limit),
     )
+    valid_ids = {int(r["message_id"]) for r in rows_with_text}
+    body = _linkify_refs(body, valid_ids, username)
 
     # -- write output file ------------------------------------------------------
     run_now = dt.datetime.now(dt.timezone.utc)
@@ -165,7 +231,8 @@ def summarize_channel(
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} UTC · model `{settings.llm.model}`\n\n---\n\n"
     )
-    path.write_text(header + body.rstrip() + "\n", encoding="utf-8")
+    appendix = _posts_appendix(rows_with_text, username)
+    path.write_text(header + body.rstrip() + "\n\n---\n\n" + appendix + "\n", encoding="utf-8")
 
     print(f"[{display_title}] digest written to {path}")
     return path
