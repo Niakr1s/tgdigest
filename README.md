@@ -86,6 +86,11 @@ tgdigest summarize --day 2026-12-18            # any specific past day
 tgdigest summarize --last-week                 # most recent complete Mon–Sun week
 tgdigest summarize --week 2026-W50             # a specific completed ISO week (year required)
 
+# FORUM GROUPS — chats with "topics"/"subchats": list them, then target one topic instead of the mix
+tgdigest topics -c 2068969949                  # live listing + cached titles; stored channels only
+tgdigest summarize --yesterday -c 2068969949/10942   # digest a single forum topic
+tgdigest view -c 2068969949/10942                     # that topic's stored posts only
+
 # what's stored, and how fresh?
 tgdigest channels
 
@@ -97,12 +102,13 @@ tgdigest channels --remove some_channel     # repeatable; @username, t.me link o
 - **`view` just reads the database.** It prints stored text posts oldest-first, one blank line between them, full text with no truncation; media-only posts are skipped but counted in the header. `--markdown`/`-M` structures the output for renderers (`H1` channel header, bold post meta, `---` separators) — post text passes through verbatim, so any Markdown already in a post renders as-is. It never fetches and never calls the LLM, so it works offline and instantly; to see newer posts, run `update` first.
 - **Import depth:** the window size of your *first* fetch decides how far back history goes for a channel — `update` only ever moves forward from the bookmark. Want a channel's full history? `tgdigest fetch -c some_channel --limit 0` (unlimited window), or `channels --remove` + re-fetch with a bigger limit.
 - **No `-c` = every stored channel** (for fetch/update/summarize). Summarize period flags are mutually exclusive; exactly one must be given. An unknown channel in `update` is a clean error, exit 2 — nothing is updated.
+- **Forum groups ("topics"/"subchats") need no setup.** When `fetch`/`update` downloads a group whose chats have topics enabled, every post is automatically stamped with its topic (resolved from reply chains — no extra scans per topic). Digesting the whole group keeps the mixed digest and ends with a hint pointing at per-topic specs; there is no "general" pseudo-spec — posts that genuinely belong to no topic only appear in the whole-group digest. `topics -c CHANNEL` lists a stored group's topics live (and caches their titles); `summarize/view -c CHANNEL/TOPIC_ID` then scopes to one topic, writing/reading only that topic's posts (`out/<channel>_t<topicid>_<period>.md`). Topic ids are plain numbers from `topics`. Closed topics keep their history and stay digestible; non-forum channels are completely unaffected. `fetch`, `update` and `channels --remove` work on whole channels only — a `/TOPIC_ID` suffix there is a clean error, exit 2.
 - **Auto-refresh of stale channels:** before summarizing, any channel whose last sync is older than the end of the period (or never synced) gets an uncapped catch-up from Telegram first; fresh channels are summarized **offline**, straight from SQLite. Use `--fetch` to force a catch-up even when data looks fresh.
 - **Deterministic output:** the post set depends only on the period and what's in the database, so re-running overwrites the same file — `out/<channel>_2026-12-18.md`, or `out/<channel>_2026-W50.md` for weeks. Regenerate any past digest anytime.
 - **Every digest ends with a `## Cited Posts` appendix:** the posts the summary actually cites — each in full (untruncated, oldest first) under its own bare `### <id>` heading followed by an italic timestamp line. Uncited posts have no entry: the summary is the product, not a source dump. Citations are linked deterministically after generation via plain `#<id>` anchors (a bare-digit heading anchors to exactly `#<id>` in every Markdown renderer, so links can't break) — e.g. `([#35383](#35383))` — pointing at those entries *inside the same file*; out-of-period/invented/media-only refs stay verbatim-bare. No external URLs; username-less channels get clickable refs too. A summary that cites nothing writes header + body only. `view -M` uses the same entry shape (but shows every stored post — it has no summary to cite from).
 - **Weeks are strict:** only *complete* ISO weeks (Mon–Sun) can be summarized; an in-progress/future week is rejected with the date it completes on. Days too — `--day` in the future is refused. All boundaries are local-timezone midnights (system timezone; timestamps in digests are shown local).
 - **Empty periods** print a message and write no file (exit 0). Posts without text (media-only) never reach the LLM.
-- **Channel specs:** `@username`, a `t.me/...` link, or a numeric peer id — channels, public and private groups alike (any chat your account is in). Group ids without usernames work too: plain numeric peer ids resolve as channel *or* basic-group peers automatically, and the `-100…` external supergroup form is accepted (`fetch -c=-100123456789` — equals-sign because argparse reads a leading dash as an option). DMs/bot chats are not supported.
+- **Channel specs:** `@username`, a `t.me/...` link, or a numeric peer id — channels, public and private groups alike (any chat your account is in). Group ids without usernames work too: plain numeric peer ids resolve as channel *or* basic-group peers automatically, and the `-100…` external supergroup form is accepted (`fetch -c=-100123456789` — equals-sign because argparse reads a leading dash as an option). `view`/`summarize` additionally accept `CHANNEL/TOPIC_ID` for forum groups. DMs/bot chats are not supported.
 - **Removing channels:** `channels --remove` is atomic — every spec is validated first, so one unknown name removes *nothing* (clean error, exit 2). Removal deletes the channel's posts via SQLite cascade; digests already written in `out/` are kept as your artifacts. Re-adding a channel later starts fetching from scratch (window size per `fetch`).
 
 ## Notes & troubleshooting
@@ -120,10 +126,10 @@ tgdigest/
 ├── config.example.toml   # copy to config.toml
 ├── pyproject.toml
 └── tgdigest/
-    ├── cli.py            # CLI entry point (login / fetch / update / view / summarize / channels)
+    ├── cli.py            # CLI entry point (login / fetch / update / topics / view / summarize / channels)
     ├── config.py         # TOML + env-var configuration
-    ├── db.py             # SQLite schema, migrations, date-range queries
+    ├── db.py             # SQLite schema, migrations, date-range queries, forum-topic cache
     ├── periods.py        # local-timezone period resolution (days, ISO weeks, completeness rules)
-    ├── fetch.py          # Telethon downloader: window import (`fetch`) + uncapped catch-up (`update`)
+    ├── fetch.py          # Telethon downloader: window import (`fetch`) + uncapped catch-up (`update`), topic stamping
     └── digest.py         # LLM call, Markdown output per period
 ```

@@ -29,6 +29,44 @@ class FetchResult:
     username: str | None
     title: str | None
     new_posts: int
+    forum_topics: int = 0        # topics cached for this run (0 when the chat is not a forum)
+    thread_stamped: int = 0      # posts mapped to a topic during this run
+
+
+_URL_PREFIXES = ("http://", "https://")
+
+
+def parse_channel_topic(spec: str) -> tuple[int | str, int | None]:
+    """Split a view/summarize target into (channel_spec, topic_id).
+
+    Accepts every plain channel form plus `CHANNEL/TOPIC_ID` for forum groups with topics
+    ("subchats"), e.g. `2068969949/10942`. t.me links keep their legacy path-stripping
+    behavior — topics are never taken from URLs, so there is no collision with message
+    links. The topic part must be a bare numeric topic id; anything else is a clean error.
+    """
+    s = str(spec).strip()
+    if not s.lower().startswith(_URL_PREFIXES) and "/" in s:
+        chan_part, _, topic_part = s.partition("/")
+        if not chan_part or not topic_part.isdigit():
+            raise ConfigError(
+                f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID with a numeric "
+                f"topic id (list a group's topics with `tgdigest topics -c CHANNEL`)"
+            )
+        return chan_part, int(topic_part)
+    return s, None
+
+
+def reject_topic_suffixes(specs: list[str], command: str) -> None:
+    """Channel-level commands refuse `CHANNEL/TOPIC_ID`: downloads and removal always work on
+    whole channels — topic membership is stamped automatically while fetching."""
+    for raw in specs:
+        s = str(raw).strip()
+        if "/" in s and not s.lower().startswith(_URL_PREFIXES):
+            raise ConfigError(
+                f"{command} works on whole channels — {raw!r} carries a /topic suffix. "
+                f"Topics are stored automatically with their channel; per-topic digests use "
+                f"`summarize -c CHANNEL/TOPIC_ID`"
+            )
 
 
 def normalize_channel_spec(spec: int | str) -> int | str:
@@ -161,9 +199,130 @@ async def resolve_channel(client, spec: int | str):
     raise ConfigError(f"could not resolve {shown} — no such channel/chat is visible to your account")
 
 
-async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> int:
-    """Pull messages via iter_messages, upsert them, stamp fetch time. Returns new-post count."""
-    items: list[tuple[int, str, str, str | None]] = []
+async def enumerate_forum_topics(client, entity) -> list | None:
+    """Live-list a forum group's topics (paginated), or None when the chat is not a forum.
+
+    Only server RPC errors mean "not a forum"; network problems propagate so the fetch fails
+    loudly instead of silently skipping stamping. The anchor for topic-scoped reads is
+    ForumTopic.id — iter_messages(reply_to=<topic_id>) returns that topic's root + replies,
+    while top_message is rejected by the server (TOPIC_ID_INVALID).
+    """
+    from telethon import functions
+    from telethon.errors import RPCError
+
+    topics: list = []
+    seen_ids: set[int] = set()
+    offset_topic = 0
+    try:
+        for _ in range(200):  # generous page cap; a short page ends the loop normally
+            res = await client(functions.messages.GetForumTopicsRequest(
+                peer=entity, offset_date=None, offset_id=0, offset_topic=offset_topic, limit=100,
+            ))
+            page = list(res.topics)
+            fresh = [t for t in page if int(t.id) not in seen_ids]
+            seen_ids.update(int(t.id) for t in page)
+            topics.extend(fresh)
+            if len(page) < 100 or not fresh:
+                break  # short page, or the server repeated a page — stop rather than spin
+            # topics come newest-first by top-message date; continue from the oldest seen
+            offset_topic = int(page[-1].id)
+    except RPCError:
+        return None
+    return topics
+
+
+async def cache_forum_topics(client, entity, store: Store) -> list | None:
+    """Enumerate a group's topics and refresh their cached metadata (titles etc.).
+
+    Returns the topic objects, or None when the chat is not a forum (server RPC error).
+    Network problems propagate — callers decide whether that is fatal. Shared by fetch-time
+    thread stamping and the `topics` command so both paths cache identically.
+    """
+    topics = await enumerate_forum_topics(client, entity)
+    if topics is None:
+        return None
+    now = _iso_utc(dt.datetime.now(dt.timezone.utc))
+    store.replace_topics(
+        int(entity.id),
+        [(int(t.id), t.title, getattr(t, "top_message", None), bool(getattr(t, "closed", False)), now) for t in topics],
+    )
+    return topics
+
+
+async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[tuple]) -> tuple[int, int]:
+    """Attribute forum-topic membership to the posts just downloaded. No-op for non-forums.
+
+    Resolution is local: a post's thread follows its reply chain up until an ancestor points at
+    a topic id (every message in a topic chains there — verified against live data). Chain links
+    come from this batch first, then from stored rows (reply_to_msg_id/thread_id columns), so
+    incremental catch-ups resolve across runs too. Unresolvable posts stay NULL — the "no topic"
+    bucket that only whole-channel digests include. Returns (topics_cached, posts_stamped).
+    """
+    if not getattr(entity, "forum", False):
+        return 0, 0
+
+    topics = await cache_forum_topics(client, entity, store)
+    if topics is None:
+        print(
+            f"warning: id {tg_id} looks like a forum but its topics could not be listed — "
+            f"posts stored without thread stamps",
+            file=sys.stderr,
+        )
+        return 0, 0
+
+    topic_ids = {int(t.id) for t in topics}
+
+    batch_replies = {int(mid): rep for mid, _date, _text, _raw, rep in items if rep is not None}
+    # Cross-run fallback: chain links this run did not download itself. Queried lazily (and
+    # memoized) so arbitrarily deep chains resolve with as few round-trips to SQLite as possible.
+    links: dict[int, tuple[int | None, int | None]] = {}
+
+    def stored_link(mid: int) -> tuple[int | None, int | None] | None:
+        """(reply_to_msg_id, thread_id) of an ancestor not in this batch; None when not stored.
+        Memoized so repeated chain hops cost one SQLite query per distinct ancestor."""
+        if mid not in links:
+            links[mid] = store.post_links(tg_id, [mid]).get(mid)
+        return links[mid]
+
+    memo: dict[int | None, int | None] = {}
+
+    def thread_of(reply_to: int | None) -> int | None:
+        """Walk a reply chain up until an ancestor points at a topic id (or the trail dies)."""
+        if reply_to in memo:
+            return memo[reply_to]
+        result: int | None = None
+        cur = reply_to
+        seen: set[int] = set()
+        while cur is not None and len(seen) < 100:  # depth guard against corrupt/cyclic data
+            if cur in topic_ids:
+                result = cur
+                break
+            if cur in seen:
+                break
+            seen.add(cur)
+            if cur in batch_replies:
+                cur = batch_replies[cur]
+                continue
+            link = stored_link(cur)
+            if link is None:
+                break  # ancestor not stored (or deleted) — leave this post without a topic stamp
+            stored_reply, stored_thread = link
+            if stored_thread is not None:
+                result = stored_thread  # ancestor already attributed in an earlier run
+                break
+            cur = stored_reply
+        memo[reply_to] = result
+        return result
+
+    stamps = [(int(mid), rep, thread_of(rep)) for mid, _d, _t, _r, rep in items]
+    stamped = store.record_thread_info(tg_id, stamps)
+    return len(topics), stamped
+
+
+async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> tuple[int, int, int]:
+    """Pull messages via iter_messages, upsert them, stamp fetch time; forum posts get their
+    topic stamped. Returns (new_posts, topics_cached, posts_stamped)."""
+    items: list[tuple[int, str, str, str | None, int | None]] = []
     # Telethon compares message ids against min_id locally and does NOT accept None;
     # 0 is its "no lower bound" sentinel (message ids start at 1). limit=None means
     # unlimited (RequestIter normalizes it to infinity), which we rely on for the
@@ -171,14 +330,21 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     async for msg in client.iter_messages(entity, min_id=min_id or 0, limit=limit):
         if getattr(msg, "id", None) is None:  # defensive: skip non-message items
             continue
-        items.append((int(msg.id), _iso_utc(getattr(msg, "date", None)), _message_text(msg), _raw_json(msg)))
+        items.append((
+            int(msg.id),
+            _iso_utc(getattr(msg, "date", None)),
+            _message_text(msg),
+            _raw_json(msg),
+            getattr(msg, "reply_to_msg_id", None) or None,  # forum reply-chain link (or general chat: NULL)
+        ))
 
     items.sort(key=lambda t: t[0])
-    new = store.insert_posts(tg_id, items) if items else 0
+    new = store.insert_posts(tg_id, [(mid, date_iso, text, raw) for mid, date_iso, text, raw, _rep in items]) if items else 0
+    topics_cached, stamped = await _stamp_threads(client, entity, store, tg_id, items) if items else (0, 0)
     # Record fetch time even when nothing new arrived — summarize() uses this to
     # decide whether a channel's data can be trusted for a past period.
     store.touch_fetched(tg_id, _iso_utc(dt.datetime.now(dt.timezone.utc)))
-    return new
+    return new, topics_cached, stamped
 
 
 async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -191,8 +357,8 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
     store.add_channel(tg_id, username, title)
 
     limit = settings.digest.fetch_limit  # 0 means unlimited window
-    new = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new)
+    new, topics_cached, stamped = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped)
 
 
 async def update_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -214,8 +380,8 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
             f"`tgdigest fetch -c <spec>` (update only catches up channels you already have)"
         )
 
-    new = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new)
+    new, topics_cached, stamped = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped)
 
 
 async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):
@@ -244,7 +410,10 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
             continue
         results.append(result)
         name = f"@{result.username}" if result.username else f"id {result.tg_id}"
-        print(f"  {name}: +{result.new_posts} new post(s)", flush=True)
+        line = f"  {name}: +{result.new_posts} new post(s)"
+        if result.forum_topics or result.thread_stamped:
+            line += f" · forum: {result.forum_topics} topic(s), {result.thread_stamped} post(s) stamped"
+        print(line, flush=True)
     return results, failures
 
 

@@ -1,4 +1,4 @@
-"""Command line interface: tgdigest login | fetch | update | view | summarize | channels."""
+"""Command line interface: tgdigest login | fetch | update | topics | view | summarize | channels."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ import sys
 from . import __version__
 from .config import ConfigError, Settings, load_settings
 from .db import Store
-from .fetch import ConnectionFailedError, normalize_channel_spec
+from .fetch import (
+    ConnectionFailedError,
+    normalize_channel_spec,
+    parse_channel_topic,
+    reject_topic_suffixes,
+)
 from .periods import PeriodError, resolve_period
 
 
@@ -29,7 +34,8 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "-c", "--channel", action="append", metavar="SPEC",
         help="target channel (@username, t.me link or numeric id), repeatable; "
-             "default: all channels stored in the database",
+             "default: all channels stored in the database. summarize also accepts "
+             "CHANNEL/TOPIC_ID to digest a single forum topic",
     )
 
     sub.add_parser("login", parents=[cfg], help="create or refresh the Telegram session")
@@ -48,6 +54,16 @@ def _build_parser() -> argparse.ArgumentParser:
              "Channels not in the database fail with a hint (use `fetch -c` to import them first)",
     )
 
+    topics = sub.add_parser(
+        "topics", parents=[cfg],
+        help="list a forum group's topics (subchats) live and cache their titles; "
+             "use an id as in `summarize/view -c CHANNEL/TOPIC_ID`",
+    )
+    topics.add_argument(
+        "-c", "--channel", action="append", required=True, metavar="SPEC",
+        help="forum group to list (@username, t.me link or numeric id), repeatable; at least one required",
+    )
+
     view = sub.add_parser(
         "view", parents=[cfg],
         help="print a channel's stored text posts to stdout, oldest first "
@@ -55,7 +71,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     view.add_argument(
         "-c", "--channel", action="append", required=True, metavar="SPEC",
-        help="channel to view (@username, t.me link or numeric id), repeatable; at least one required",
+        help="channel to view (@username, t.me link, numeric id or CHANNEL/TOPIC_ID for one "
+             "forum topic), repeatable; at least one required",
     )
     view.add_argument(
         "-M", "--markdown", action="store_true",
@@ -101,6 +118,7 @@ def _fmt_ts(value: str | None) -> str:
 def _remove_channels(store: Store, specs: list[str]) -> None:
     """Delete channels and their posts (FK cascade). All specs are validated first —
     an unknown spec raises before anything is removed, so removals are atomic."""
+    reject_topic_suffixes(specs, "channels --remove")  # removal always works on whole channels
     by_id, by_user = _snapshot(store)
     targets: dict[int, object] = {}  # tg_id -> row (dedupes @foo / foo / numeric id alike)
     unknown: list[str] = []
@@ -167,12 +185,83 @@ def _validate_update_targets(store: Store, specs: list[str]) -> None:
         )
 
 
+async def _list_topics_async(settings: Settings, store: Store, specs: list[int | str]) -> int:
+    """Live-list one forum group's topics per spec and refresh their cached titles.
+
+    Network errors for a single channel are reported but do not stop the others (like
+    `fetch`/`update`); non-forum chats print a clean note instead of an error dump.
+    Returns 0 when every listed channel is a forum, 1 otherwise.
+    """
+    from .fetch import cache_forum_topics, resolve_channel, start_client
+
+    client = await start_client(settings)
+    failures = 0
+    try:
+        for spec in specs:
+            try:
+                entity = await resolve_channel(client, spec)
+            except Exception as exc:  # noqa: BLE001 — keep listing other channels
+                label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
+                print(f"ERROR {label}: cannot be opened: {exc}", file=sys.stderr)
+                failures += 1
+                continue
+
+            name = getattr(entity, "title", None) or (f"@{entity.username}" if getattr(entity, "username", None) else str(entity.id))
+            topics = await cache_forum_topics(client, entity, store)
+            if topics is None:
+                print(f"{name} ({entity.id}): not a forum — no topics to list")
+                failures += 1
+                continue
+
+            counts = store.topic_post_counts(int(entity.id))
+            width = max((len(str(t.id)) for t in topics), default=1) + 2
+            print(f"{name} ({entity.id}) — {len(topics)} topic(s):")
+            for t in sorted(topics, key=lambda t: int(t.id)):
+                closed = " [closed]" if getattr(t, "closed", False) else ""
+                n = counts.get(int(t.id), 0)
+                print(f"  {str(t.id):<{width}}{(t.title or '')[:60]}{closed} — {n} stored post(s)")
+            if topics:
+                # example points at a real target: busiest topic first (ties -> lowest id), not enumeration order
+                example = min(topics, key=lambda t: (-counts.get(int(t.id), 0), int(t.id)))
+                print(f"  digest one with: summarize/view -c CHANNEL/TOPIC_ID, e.g. -c {entity.id}/{example.id}")
+    finally:
+        await client.disconnect()
+    return 1 if failures else 0
+
+
+def _cmd_topics(settings: Settings, store: Store, specs: list[str]) -> int:
+    """`topics -c SPEC...`: live topic listing + DB cache. Stored channels only (like update) —
+    an unknown spec is a clean error before any network work."""
+    reject_topic_suffixes(specs, "topics")  # topics lists a whole group; no /TOPIC_ID here
+    normalized = [normalize_channel_spec(s) for s in specs]
+
+    by_id, by_user = _snapshot(store)
+    unknown = []
+    queued: set[int] = set()
+    targets: list[int | str] = []
+    for spec in normalized:
+        row = _resolve_row(spec, by_id, by_user)
+        if row is None:
+            unknown.append(str(spec))
+        elif int(row["tg_id"]) not in queued:  # @foo / foo / id of one channel list once
+            queued.add(int(row["tg_id"]))
+            targets.append(spec)
+    if unknown:
+        raise ConfigError(
+            f"not in the database: {', '.join(sorted(set(unknown)))} — nothing listed. "
+            "Import one first with `tgdigest fetch -c <spec>` (topics only lists stored channels)"
+        )
+    return asyncio.run(_list_topics_async(settings, store, targets))
+
+
 def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     """Print stored posts to stdout — pure-DB, never touches the network.
 
     All specs are validated first (unknown spec → ConfigError before any output),
-    like `update` and `channels --remove`. Media-only posts are skipped (stored but
-    never shown, like in digests) and counted in the header so nothing hides silently.
+    like `update` and `channels --remove`. Specs may carry a `/TOPIC_ID` suffix to
+    scope the view to one forum topic; targets dedupe on (channel, topic). Media-only
+    posts are skipped (stored but never shown, like in digests) and counted in the
+    header so nothing hides silently.
 
     Plain mode shares digest formatting ([#id | local timestamp], blank line between
     posts). Markdown mode adds structure for glow/less: an H1 channel header and a bare
@@ -183,35 +272,42 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     from .digest import _format_date, post_line
 
     by_id, by_user = _snapshot(store)
-    targets: dict[int, object] = {}  # tg_id -> row (dedupes @foo / foo / numeric id alike), spec order
+    # keyed by (tg_id, topic) so `-c chan/5 -c chan/109` shows two scopes of one group;
+    # values are channel rows, insertion order preserved for output order
+    targets: dict[tuple[int, int | None], object] = {}
     unknown: list[str] = []
     for raw in specs:
-        spec = normalize_channel_spec(raw)  # ConfigError on garbage specs propagates (exit 2)
+        chan_part, tid = parse_channel_topic(raw)  # ConfigError on garbage specs propagates (exit 2)
+        spec = normalize_channel_spec(chan_part)
         row = _resolve_row(spec, by_id, by_user)
         if row is None:
             unknown.append(str(raw).strip())
         else:
-            targets[int(row["tg_id"])] = row
+            targets.setdefault((int(row["tg_id"]), tid), row)
     if unknown:
         raise ConfigError(
             f"not in the database: {', '.join(sorted(set(unknown)))} — nothing shown. "
             "Import one first with `tgdigest fetch -c <spec>`"
         )
 
-    for tg_id, row in targets.items():
+    for (tg_id, tid), row in targets.items():
         label = f"@{row['username']}" if row["username"] else f"tg{tg_id}"
         title = f" ({row['title']})" if row["title"] else ""
-        rows = store.channel_posts(tg_id)
+        scope = ""
+        if tid is not None:
+            tname = store.topic_title(tg_id, tid)
+            scope = f" · topic {tname}" if tname else f" · topic #{tid}"
+        rows = store.channel_posts(tg_id, thread_id=tid)
         kept = [r for r in rows if (r["text"] or "").strip()]
         skipped = len(rows) - len(kept)
 
         if not kept:
             note = "no posts stored" if not rows else f"no text posts stored ({skipped} media-only)"
-            print(f"{label}{title} — {note}")
+            print(f"{label}{title}{scope} — {note}")
             print()
             continue
 
-        head = f"{label}{title} — {len(kept)} post(s), oldest first"
+        head = f"{label}{title}{scope} — {len(kept)} post(s), oldest first"
         if skipped:
             head += f" · {skipped} media-only skipped"
 
@@ -281,13 +377,21 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     end of the period (message ids are monotonic, so one fetch after a period ends
     guarantees that period's posts are all stored). Channels that still need refresh
     but couldn't be refreshed are skipped — summarizing partial data would be misleading.
+
+    Specs may carry a `/TOPIC_ID` suffix to digest a single forum topic (thread-filtered);
+    targets dedupe on (channel, topic), so the same group can be digested whole and per-topic
+    in one run. Refreshing is always channel-level — one catch-up covers every spec of that
+    group. Whole-channel digests of stored forums end with a hint pointing at per-topic specs;
+    there is deliberately no `chan/general` pseudo-spec: NULL-thread posts only appear here.
     """
     from .digest import summarize_channel
     from .periods import is_stale
 
     period = resolve_period(args)
     force = bool(getattr(args, "fetch", False))
-    explicit_specs = [normalize_channel_spec(s) for s in (getattr(args, "channel", None) or [])]
+    # split specs into (channel part, topic id | None); garbage specs raise ConfigError → exit 2
+    parsed: list[tuple[int | str, int | None]] = [parse_channel_topic(s) for s in (getattr(args, "channel", None) or [])]
+    explicit_specs = [normalize_channel_spec(chan) for chan, _tid in parsed]
 
     by_id, by_user = _snapshot(store)
 
@@ -295,12 +399,17 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
     refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
     if explicit_specs:
+        queued: set[int] = set()  # one catch-up per channel covers all of its topic specs
         for spec in explicit_specs:
             row = _resolve_row(spec, by_id, by_user)
+            tg_id = int(row["tg_id"]) if row is not None else None
             # Unknown channels are never auto-imported — the digest loop reports them with a hint.
-            if row is not None and (force or is_stale(row["last_fetched_at"], period.end_local)):
+            if row is None or tg_id in queued:
+                continue
+            queued.add(tg_id)
+            if force or is_stale(row["last_fetched_at"], period.end_local):
                 to_fetch.append(spec)  # forced refresh or stale data → uncapped catch-up first
-                refresh_targets.add(int(row["tg_id"]))
+                refresh_targets.add(tg_id)
     else:
         for r in by_id.values():
             if force or is_stale(r["last_fetched_at"], period.end_local):
@@ -321,60 +430,68 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 file=sys.stderr,
             )
 
-    # Re-read the DB after any refresh and resolve final targets.
+    # Re-read the DB after any refresh and resolve final targets: (tg_id, topic) -> channel row.
     by_id2, by_user2 = _snapshot(store)
-
+    targets: list[tuple[int, int | None, object]] = []  # order preserved; deduped by scope
+    seen_scopes: set[tuple[int, int | None]] = set()
     digested = 0
     failures = 0
-    seen: set[int] = set()
+    whole_forum_targets: list[int] = []  # stored forums digested as a whole — hinted at the end
+
+    def add_target(key: tuple[int, int | None], row) -> None:
+        if key not in seen_scopes:
+            seen_scopes.add(key)
+            targets.append((*key, row))
 
     if explicit_specs:
-        for spec in explicit_specs:
+        for (chan_spec, tid), spec in zip(parsed, explicit_specs):
             row = _resolve_row(spec, by_id2, by_user2)
             if row is None:
-                failures += 1
+                failures += 1  # unknown target counts as a failure → exit 1 like any other skip
                 spec_label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
                 print(
                     f"ERROR {spec_label}: not in the database — skipping. "
-                    f"Import it first with `tgdigest fetch -c {spec}`",
+                    f"Import it first with `tgdigest fetch -c {chan_spec}`",
                     file=sys.stderr,
                 )
                 continue
-            tg_id = int(row["tg_id"])
-            if tg_id in seen:
-                continue
-            seen.add(tg_id)
-            if tg_id in refresh_targets and tg_id not in refreshed_ids:
-                failures += 1
-                print(
-                    f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
-                    f"but the refresh failed — skipping (re-run after fixing credentials/proxy)",
-                    file=sys.stderr,
-                )
-                continue
-            try:
-                if summarize_channel(settings, store, tg_id, row["username"], row["title"], period):
-                    digested += 1
-            except Exception as exc:  # noqa: BLE001 — keep going with other channels
-                failures += 1
-                print(f"ERROR digesting @{row['username'] or tg_id}: {exc}", file=sys.stderr)
+            add_target((int(row["tg_id"]), tid), row)
     else:
         for row in by_id2.values():
-            tg_id = int(row["tg_id"])
-            if tg_id in refresh_targets and tg_id not in refreshed_ids:
-                failures += 1
-                print(
-                    f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
-                    "but the refresh failed — skipping",
-                    file=sys.stderr,
-                )
-                continue
-            try:
-                if summarize_channel(settings, store, tg_id, row["username"], row["title"], period):
-                    digested += 1
-            except Exception as exc:  # noqa: BLE001 — keep going with other channels
-                failures += 1
-                print(f"ERROR digesting @{row['username'] or tg_id}: {exc}", file=sys.stderr)
+            add_target((int(row["tg_id"]), None), row)
+
+    for tg_id, tid, row in targets:
+        if tg_id in refresh_targets and tg_id not in refreshed_ids:
+            failures += 1
+            print(
+                f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
+                "but the refresh failed — skipping (re-run after fixing credentials/proxy)",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            topic_title = store.topic_title(tg_id, tid) if tid is not None else None
+            path = summarize_channel(
+                settings, store, tg_id, row["username"], row["title"], period,
+                thread_id=tid, topic_title=topic_title,
+            )
+            if path:
+                digested += 1
+                if tid is None and store.list_topics(tg_id):
+                    whole_forum_targets.append(tg_id)
+        except Exception as exc:  # noqa: BLE001 — keep going with other targets
+            failures += 1
+            spec_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
+            print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
+
+    for tg_id in dict.fromkeys(whole_forum_targets):  # dedupe, keep order
+        n = len(store.list_topics(tg_id))
+        chan_spec = next((str(r["username"] or r["tg_id"]) for r in by_id2.values() if int(r["tg_id"]) == tg_id), str(tg_id))
+        print(
+            f"note: id {tg_id} is a forum ({n} topic(s)) — this digest mixes all topics. "
+            f"Per-topic digests are available: `tgdigest topics -c {chan_spec}` lists them, then "
+            f"`summarize ... -c {chan_spec}/TOPIC_ID`"
+        )
 
     print(f"Done: {digested} digest(s) written, {failures} error(s).")
     return 1 if failures else 0
@@ -397,7 +514,12 @@ def _run(args: argparse.Namespace) -> int:
                 raise ConfigError("no channel given — use `tgdigest view -c <spec>`")
             return _cmd_view(store, specs, markdown=getattr(args, "markdown", False))
 
+        if args.command == "topics":
+            specs = getattr(args, "channel", None) or []
+            return _cmd_topics(settings, store, specs)
+
         if args.command == "fetch":
+            reject_topic_suffixes(getattr(args, "channel", None) or [], "fetch")  # window import is whole-channel
             settings = _with_limit(settings, getattr(args, "limit", None))
             if not getattr(args, "channel", None) and not store.list_channels():
                 print("No channels stored yet — add one with:  tgdigest fetch -c @username")
@@ -408,6 +530,7 @@ def _run(args: argparse.Namespace) -> int:
 
         if args.command == "update":
             specs = getattr(args, "channel", None) or []
+            reject_topic_suffixes(specs, "update")  # catch-up is whole-channel
             if not specs and not store.list_channels():
                 print("No channels stored yet — nothing to update. Add one with:  tgdigest fetch -c @username")
                 return 0

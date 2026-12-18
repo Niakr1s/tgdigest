@@ -23,9 +23,23 @@ CREATE TABLE IF NOT EXISTS posts (
     date          TEXT NOT NULL,            -- ISO-8601 UTC timestamp
     text          TEXT NOT NULL DEFAULT '', -- post text or media caption
     raw_json      TEXT,                     -- full Telegram payload, for future use
+    reply_to_msg_id INTEGER,                -- parent message id (forum reply-chain link); NULL = top-level/general
+    thread_id     INTEGER,                  -- forum topic this post belongs to; NULL = no topic
     UNIQUE(channel_tg_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_posts_channel_date ON posts(channel_tg_id, date);
+
+-- Forum-topic metadata for group chats ("channels with subchats"). Titles are cached here so
+-- digests/view stay pure-DB; populated by fetch (thread stamping) and `tgdigest topics`.
+CREATE TABLE IF NOT EXISTS topics (
+    tg_id       INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
+    topic_id    INTEGER NOT NULL,           -- the anchor iter_messages(reply_to=...) accepts
+    title       TEXT,
+    top_message INTEGER,
+    closed      INTEGER NOT NULL DEFAULT 0,
+    fetched_at  TEXT,                       -- ISO-8601 UTC of the last live enumeration
+    PRIMARY KEY (tg_id, topic_id)
+);
 
 -- The old digest_state (watermark) table was removed when summarize() moved to
 -- time-period selection; existing databases may still contain it as a harmless orphan.
@@ -37,6 +51,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(channels)")}
     if "last_fetched_at" not in cols:
         conn.execute("ALTER TABLE channels ADD COLUMN last_fetched_at TEXT")
+    post_cols = {row["name"] for row in conn.execute("PRAGMA table_info(posts)")}
+    if "reply_to_msg_id" not in post_cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN reply_to_msg_id INTEGER")
+    if "thread_id" not in post_cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN thread_id INTEGER")
+    # Thread index lives here (not in SCHEMA): on legacy databases the column is added by the
+    # ALTERs above, so an index created earlier would reference a missing column. Idempotent.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(channel_tg_id, thread_id)")
 
 
 def open_db(path: str | Path) -> sqlite3.Connection:
@@ -140,18 +162,100 @@ class Store:
         self._conn.commit()
         return self._conn.total_changes - before
 
-    def posts_in_range(self, tg_id: int, start_iso: str, end_iso: str) -> list[sqlite3.Row]:
-        """Posts with start_iso <= date < end_iso (UTC ISO strings), oldest first."""
-        return self._conn.execute(
-            "SELECT message_id, date, text FROM posts "
-            "WHERE channel_tg_id = ? AND date >= ? AND date < ? ORDER BY message_id",
-            (tg_id, start_iso, end_iso),
-        ).fetchall()
+    def posts_in_range(self, tg_id: int, start_iso: str, end_iso: str, thread_id: int | None = None) -> list[sqlite3.Row]:
+        """Posts with start_iso <= date < end_iso (UTC ISO strings), oldest first.
 
-    def channel_posts(self, tg_id: int) -> list[sqlite3.Row]:
-        """Every stored post of one channel, oldest first — the `view` command's source."""
+        `thread_id` restricts to one forum topic (posts without that stamp are excluded);
+        None means the whole channel, which includes untopic'd posts.
+        """
+        sql = "SELECT message_id, date, text FROM posts WHERE channel_tg_id = ? AND date >= ? AND date < ?"
+        params: list = [tg_id, start_iso, end_iso]
+        if thread_id is not None:
+            sql += " AND thread_id = ?"
+            params.append(thread_id)
+        return self._conn.execute(sql + " ORDER BY message_id", params).fetchall()
+
+    def channel_posts(self, tg_id: int, thread_id: int | None = None) -> list[sqlite3.Row]:
+        """Every stored post of one channel (optionally one forum topic), oldest first —
+        the `view` command's source."""
+        sql = "SELECT message_id, date, text FROM posts WHERE channel_tg_id = ?"
+        params: list = [tg_id]
+        if thread_id is not None:
+            sql += " AND thread_id = ?"
+            params.append(thread_id)
+        return self._conn.execute(sql + " ORDER BY message_id", params).fetchall()
+
+    # -- forum topics -------------------------------------------------------------
+
+    def replace_topics(self, tg_id: int, topics: Sequence[tuple[int, str | None, int | None, bool, str]]) -> None:
+        """Replace the cached topic metadata of one channel (atomic delete+insert).
+
+        Each item is (topic_id, title, top_message, closed, fetched_at_iso). Thread stamps on
+        posts are deliberately *not* cleaned up here: a deleted/renamed topic keeps its posts'
+        historical stamp, which simply matches no live topic anymore. thread_id has no FK to
+        this table by design (topics come and go; stored posts must not be orphaned by that).
+        """
+        self._conn.execute("DELETE FROM topics WHERE tg_id = ?", (tg_id,))
+        self._conn.executemany(
+            "INSERT INTO topics (tg_id, topic_id, title, top_message, closed, fetched_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [(tg_id, tid, title, top, 1 if closed else 0, fetched_at) for tid, title, top, closed, fetched_at in topics],
+        )
+        self._conn.commit()
+
+    def list_topics(self, tg_id: int) -> list[sqlite3.Row]:
+        """Cached topic rows (topic_id, title, top_message, closed, fetched_at), by id."""
         return self._conn.execute(
-            "SELECT message_id, date, text FROM posts "
-            "WHERE channel_tg_id = ? ORDER BY message_id",
+            "SELECT topic_id, title, top_message, closed, fetched_at FROM topics WHERE tg_id = ? ORDER BY topic_id",
             (tg_id,),
         ).fetchall()
+
+    def topic_title(self, tg_id: int, topic_id: int) -> str | None:
+        row = self._conn.execute(
+            "SELECT title FROM topics WHERE tg_id = ? AND topic_id = ?", (tg_id, topic_id),
+        ).fetchone()
+        return row["title"] if row else None
+
+    def topic_post_counts(self, tg_id: int) -> dict[int, int]:
+        """Stored-post count per thread stamp for one channel ({topic_id: n})."""
+        rows = self._conn.execute(
+            "SELECT thread_id, COUNT(*) AS n FROM posts WHERE channel_tg_id = ? AND thread_id IS NOT NULL GROUP BY thread_id",
+            (tg_id,),
+        ).fetchall()
+        return {int(r["thread_id"]): int(r["n"]) for r in rows}
+
+    def post_links(self, tg_id: int, message_ids) -> dict[int, tuple[int | None, int | None]]:
+        """(reply_to_msg_id, thread_id) for given stored message ids — the cross-run fallback
+        for forum reply-chain resolution. Ids not present in the DB are simply absent."""
+        result: dict[int, tuple[int | None, int | None]] = {}
+        ids = [int(m) for m in message_ids]
+        for i in range(0, len(ids), 500):  # chunk to stay under SQLite's variable limit
+            chunk = ids[i : i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT message_id, reply_to_msg_id, thread_id FROM posts "
+                f"WHERE channel_tg_id = ? AND message_id IN ({placeholders})",
+                [tg_id, *chunk],
+            ).fetchall()
+            for r in rows:
+                result[int(r["message_id"])] = (r["reply_to_msg_id"], r["thread_id"])
+        return result
+
+    def record_thread_info(self, tg_id: int, stamps: Sequence[tuple[int, int | None, int | None]]) -> int:
+        """Persist reply-chain link + resolved forum topic for downloaded posts. Returns rows changed.
+
+        Semantics: `reply_to_msg_id` always takes the freshly downloaded value; `thread_id` is
+        only ever added (COALESCE) — topic membership is immutable, and a run that cannot resolve
+        a chain must not erase an earlier stamp. Rows already carrying exactly these values are
+        skipped by the WHERE clause so the returned count means "newly stamped/healed".
+        """
+        before = self._conn.total_changes
+        # `IS NOT ?` is SQLite's null-safe "differs from" — rows already carrying exactly these
+        # values are skipped, so the returned count means "newly stamped/healed".
+        self._conn.executemany(
+            "UPDATE posts SET reply_to_msg_id = ?, thread_id = COALESCE(?, thread_id) "
+            "WHERE channel_tg_id = ? AND message_id = ? "
+            "AND (reply_to_msg_id IS NOT ? OR (thread_id IS NULL AND ? IS NOT NULL))",
+            [(rep, thr, tg_id, mid, rep, thr) for mid, rep, thr in stamps],
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
