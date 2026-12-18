@@ -17,7 +17,8 @@ server. Pipeline: Telethon fetch → SQLite → one LLM pass per channel per per
 ```
 
 CLI surface: `login`, `fetch [-c SPEC]... [--limit N]`,
-`summarize (--today|--yesterday|--day YYYY-MM-DD|--last-week|--week YYYY-Www) [-c SPEC]... [--fetch]`, `channels`.
+`summarize (--today|--yesterday|--day YYYY-MM-DD|--last-week|--week YYYY-Www) [-c SPEC]... [--fetch]`,
+`channels [--remove SPEC]...`.
 
 ## Architecture map
 
@@ -43,6 +44,7 @@ These were deliberate design decisions; changing any of them is a product decisi
 9. **Deterministic, idempotent output.** `out/<channel>_YYYY-MM-DD.md` / `_YYYY-Www.md`, overwritten on re-run; the post set depends only on period + DB contents. Empty period → message, no file, exit 0.
 10. **Errors are clean, never tracebacks.** Config/network/period problems surface as `error: ...` on stderr with exit code 2 (`ConfigError`, `ConnectionFailedError`, `PeriodError`). Per-channel failures during summarize skip that channel and continue others (exit 1 if anything failed).
 11. **Secrets never get committed**: `config.toml`, `tgdigest.session*`, `tgdigest.db*`, `out/` are gitignored — keep it that way; don't print the live config's contents in output or logs.
+12. **Channel removal is atomic and cascade-backed**: `channels --remove SPEC` validates *all* specs before deleting anything (one unknown spec → exit 2, zero removals); deletion relies on the posts FK cascade (`Store.remove_channel`). Never delete files in `out/` as part of removal — written digests are user artifacts.
 
 ## Conventions
 

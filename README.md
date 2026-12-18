@@ -76,6 +76,9 @@ tgdigest summarize --week 2026-W50             # a specific completed ISO week (
 
 # what's stored, and how fresh?
 tgdigest channels
+
+# remove a channel you no longer care about (deletes its stored posts too)
+tgdigest channels --remove some_channel     # repeatable; @username, t.me link or numeric id
 ```
 
 - **No `-c` = every channel in the database.** Flags are mutually exclusive; exactly one period must be given.
@@ -83,6 +86,7 @@ tgdigest channels
 - **Deterministic output:** the post set depends only on the period and what's in the database, so re-running overwrites the same file — `out/<channel>_2026-12-18.md`, or `out/<channel>_2026-W50.md` for weeks. Regenerate any past digest anytime.
 - **Weeks are strict:** only *complete* ISO weeks (Mon–Sun) can be summarized; an in-progress/future week is rejected with the date it completes on. Days too — `--day` in the future is refused. All boundaries are local-timezone midnights (system timezone; timestamps in digests are shown local).
 - **Empty periods** print a message and write no file (exit 0). Posts without text (media-only) never reach the LLM.
+- **Removing channels:** `channels --remove` is atomic — every spec is validated first, so one unknown name removes *nothing* (clean error, exit 2). Removal deletes the channel's posts via SQLite cascade; digests already written in `out/` are kept as your artifacts. Re-adding a channel later starts fetching from scratch (up to `fetch_limit` per run).
 
 ## Notes & troubleshooting
 

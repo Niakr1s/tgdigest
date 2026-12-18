@@ -108,6 +108,15 @@ class Store:
             """
         ).fetchall()
 
+    def remove_channel(self, tg_id: int) -> bool:
+        """Delete a channel row; its posts go with it via FK cascade (foreign_keys = ON).
+
+        Returns True if the channel existed.
+        """
+        cur = self._conn.execute("DELETE FROM channels WHERE tg_id = ?", (tg_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
     # -- posts ------------------------------------------------------------------
 
     def max_message_id(self, tg_id: int) -> int:

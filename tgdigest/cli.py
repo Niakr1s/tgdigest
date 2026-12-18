@@ -55,7 +55,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="force-refresh target channels from Telegram even when they already look fresh",
     )
 
-    sub.add_parser("channels", parents=[cfg], help="list stored channels with post counts and freshness info")
+    ch = sub.add_parser(
+        "channels", parents=[cfg],
+        help="list stored channels with post counts and freshness info; --remove deletes one",
+    )
+    ch.add_argument(
+        "--remove", action="append", metavar="SPEC", dest="remove",
+        help="delete a channel together with its posts (repeatable). All specs are validated "
+             "first — an unknown spec removes nothing at all",
+    )
     return parser
 
 
@@ -66,8 +74,34 @@ def _fmt_ts(value: str | None) -> str:
     return value.replace("T", " ")[:16]
 
 
-def _cmd_channels(settings: Settings) -> int:
+def _remove_channels(store: Store, specs: list[str]) -> None:
+    """Delete channels and their posts (FK cascade). All specs are validated first —
+    an unknown spec raises before anything is removed, so removals are atomic."""
+    by_id, by_user = _snapshot(store)
+    targets: dict[int, object] = {}  # tg_id -> row (dedupes @foo / foo / numeric id alike)
+    unknown: list[str] = []
+    for raw in specs:
+        spec = normalize_channel_spec(raw)  # ConfigError on garbage specs propagates (exit 2)
+        row = _resolve_row(spec, by_id, by_user)
+        if row is None:
+            unknown.append(str(raw).strip())
+        else:
+            targets[int(row["tg_id"])] = row
+    if unknown:
+        raise ConfigError(
+            f"no such stored channel(s): {', '.join(sorted(set(unknown)))} — nothing removed "
+            "(see `tgdigest channels` for what is stored)"
+        )
+    for tg_id, row in targets.items():
+        store.remove_channel(tg_id)
+        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}"
+        print(f"Removed {label} ({row['post_count']} post(s))")
+
+
+def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> int:
     with Store(settings.paths.db) as store:
+        if remove_specs:
+            _remove_channels(store, remove_specs)
         rows = store.list_channels()
     if not rows:
         print("No channels stored yet. Add one with e.g.:  tgdigest fetch --channel some_channel")
@@ -239,7 +273,7 @@ def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
 
     if args.command == "channels":
-        return _cmd_channels(settings)
+        return _cmd_channels(settings, getattr(args, "remove", None))
 
     if args.command == "login":
         asyncio.run(_login_async(settings))
