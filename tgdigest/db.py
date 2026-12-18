@@ -1,4 +1,4 @@
-"""SQLite storage layer: channels, posts (raw), and per-channel digest watermarks."""
+"""SQLite storage layer: channels (with fetch freshness), posts (raw), date-indexed ranges."""
 
 from __future__ import annotations
 
@@ -8,10 +8,11 @@ from typing import Sequence
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels (
-    tg_id     INTEGER PRIMARY KEY,          -- Telegram channel/chat id
-    username  TEXT,                         -- bare username, NULL for private chats
-    title     TEXT,
-    added_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    tg_id           INTEGER PRIMARY KEY,          -- Telegram channel/chat id
+    username        TEXT,                         -- bare username, NULL for private chats
+    title           TEXT,
+    added_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    last_fetched_at TEXT                          -- ISO-8601 UTC of the most recent successful fetch
 );
 CREATE INDEX IF NOT EXISTS idx_channels_username ON channels(username);
 
@@ -24,13 +25,18 @@ CREATE TABLE IF NOT EXISTS posts (
     raw_json      TEXT,                     -- full Telegram payload, for future use
     UNIQUE(channel_tg_id, message_id)
 );
+CREATE INDEX IF NOT EXISTS idx_posts_channel_date ON posts(channel_tg_id, date);
 
-CREATE TABLE IF NOT EXISTS digest_state (
-    channel_tg_id          INTEGER PRIMARY KEY REFERENCES channels(tg_id) ON DELETE CASCADE,
-    last_digest_message_id INTEGER NOT NULL DEFAULT 0,
-    updated_at             TEXT NOT NULL DEFAULT (datetime('now'))
-);
+-- The old digest_state (watermark) table was removed when summarize() moved to
+-- time-period selection; existing databases may still contain it as a harmless orphan.
 """
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Additive migrations for databases created by older versions."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(channels)")}
+    if "last_fetched_at" not in cols:
+        conn.execute("ALTER TABLE channels ADD COLUMN last_fetched_at TEXT")
 
 
 def open_db(path: str | Path) -> sqlite3.Connection:
@@ -41,6 +47,7 @@ def open_db(path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
 
 
@@ -77,18 +84,25 @@ class Store:
         )
         self._conn.commit()
 
+    def touch_fetched(self, tg_id: int, when_iso: str) -> None:
+        """Record the time of a successful fetch (even if nothing new arrived)."""
+        self._conn.execute(
+            "UPDATE channels SET last_fetched_at = ? WHERE tg_id = ?",
+            (when_iso, tg_id),
+        )
+        self._conn.commit()
+
     def list_channels(self) -> list[sqlite3.Row]:
         return self._conn.execute(
             """
             SELECT c.tg_id,
                    c.username,
                    c.title,
-                   COUNT(p.id)                       AS post_count,
-                   COALESCE(d.last_digest_message_id, 0) AS digested_upto,
-                   d.updated_at                      AS last_digest_at
+                   COUNT(p.id)  AS post_count,
+                   MAX(p.date)  AS latest_post,
+                   c.last_fetched_at
             FROM channels c
-            LEFT JOIN posts p        ON p.channel_tg_id = c.tg_id
-            LEFT JOIN digest_state d ON d.channel_tg_id = c.tg_id
+            LEFT JOIN posts p ON p.channel_tg_id = c.tg_id
             GROUP BY c.tg_id
             ORDER BY COALESCE(c.title, c.username), c.tg_id
             """
@@ -117,32 +131,10 @@ class Store:
         self._conn.commit()
         return self._conn.total_changes - before
 
-    def pending_posts(self, tg_id: int, after_message_id: int) -> list[sqlite3.Row]:
-        """Posts newer than the watermark, oldest first."""
+    def posts_in_range(self, tg_id: int, start_iso: str, end_iso: str) -> list[sqlite3.Row]:
+        """Posts with start_iso <= date < end_iso (UTC ISO strings), oldest first."""
         return self._conn.execute(
             "SELECT message_id, date, text FROM posts "
-            "WHERE channel_tg_id = ? AND message_id > ? ORDER BY message_id",
-            (tg_id, after_message_id),
+            "WHERE channel_tg_id = ? AND date >= ? AND date < ? ORDER BY message_id",
+            (tg_id, start_iso, end_iso),
         ).fetchall()
-
-    # -- digest watermark ---------------------------------------------------------
-
-    def get_watermark(self, tg_id: int) -> int:
-        row = self._conn.execute(
-            "SELECT COALESCE(last_digest_message_id, 0) AS w FROM digest_state WHERE channel_tg_id = ?",
-            (tg_id,),
-        ).fetchone()
-        return int(row["w"]) if row else 0
-
-    def set_watermark(self, tg_id: int, message_id: int) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO digest_state (channel_tg_id, last_digest_message_id, updated_at)
-            VALUES (?, ?, datetime('now'))
-            ON CONFLICT(channel_tg_id) DO UPDATE SET
-                last_digest_message_id = excluded.last_digest_message_id,
-                updated_at             = excluded.updated_at
-            """,
-            (tg_id, message_id),
-        )
-        self._conn.commit()

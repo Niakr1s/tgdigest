@@ -24,9 +24,15 @@ class FetchResult:
     new_posts: int
 
 
-def normalize_channel_spec(spec: str) -> int | str:
-    """Accept `@username`, `https://t.me/username` or a numeric id; return a usable spec."""
-    s = spec.strip()
+def normalize_channel_spec(spec: int | str) -> int | str:
+    """Accept `@username`, `https://t.me/username` or a numeric id; return a usable spec.
+
+    Idempotent: already-normalized ints pass through unchanged (summarize() normalizes
+    specs up front and hands them to the fetch phase, which normalizes again).
+    """
+    if isinstance(spec, int):
+        return spec
+    s = str(spec).strip()
     for prefix in ("https://t.me/", "http://t.me/"):
         if s.startswith(prefix):
             s = s[len(prefix) :]
@@ -129,6 +135,9 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
 
     items.sort(key=lambda t: t[0])
     new = store.insert_posts(tg_id, items) if items else 0
+    # Record fetch time even when nothing new arrived — summarize() uses this to
+    # decide whether a channel's data can be trusted for a past period.
+    store.touch_fetched(tg_id, _iso_utc(dt.datetime.now(dt.timezone.utc)))
     return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new)
 
 

@@ -1,22 +1,22 @@
-"""Command line interface: tgdigest login | fetch | digest | channels."""
+"""Command line interface: tgdigest login | fetch | summarize | channels."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import sys
-from dataclasses import replace
 
 from . import __version__
 from .config import ConfigError, Settings, load_settings
 from .db import Store
-from .fetch import ConnectionFailedError
+from .fetch import ConnectionFailedError, normalize_channel_spec
+from .periods import PeriodError, resolve_period
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tgdigest",
-        description="Download new posts from Telegram channels and summarize them with a local LLM.",
+        description="Download posts from Telegram channels and summarize them with a local LLM.",
     )
     parser.add_argument("--version", action="version", version=f"tgdigest {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -33,14 +33,56 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("login", parents=[cfg], help="create or refresh the Telegram session")
 
-    fetch = sub.add_parser("fetch", parents=[common], help="download new posts into the database without summarizing")
+    fetch = sub.add_parser(
+        "fetch", parents=[common],
+        help="download new posts into the database (safe to run as often as you like)",
+    )
     fetch.add_argument("--limit", type=int, help="max new posts per channel for this run (overrides [digest].fetch_limit)")
 
-    digest = sub.add_parser("digest", parents=[common], help="fetch new posts and write Markdown digests (main command)")
-    digest.add_argument("--limit", type=int, help="max new posts per channel for this run (overrides [digest].fetch_limit)")
+    summarize = sub.add_parser(
+        "summarize", parents=[common],
+        help="write Markdown digests for a time period; channels whose data is older "
+             "than the period are refreshed from Telegram first",
+    )
+    group = summarize.add_mutually_exclusive_group(required=True)
+    group.add_argument("--today", action="store_true", help="posts from today (local time)")
+    group.add_argument("--yesterday", action="store_true", help="posts from yesterday (local time)")
+    group.add_argument("--day", metavar="YYYY-MM-DD", help="posts from one specific day, e.g. 2026-12-18")
+    group.add_argument("--last-week", action="store_true", help="the most recent complete ISO week (Mon–Sun, local time)")
+    group.add_argument("--week", metavar="YYYY-Www", help="a specific completed ISO week, year required, e.g. 2026-W50")
+    summarize.add_argument(
+        "--fetch", action="store_true",
+        help="force-refresh target channels from Telegram even when they already look fresh",
+    )
 
-    sub.add_parser("channels", parents=[cfg], help="list stored channels with post counts and digest watermarks")
+    sub.add_parser("channels", parents=[cfg], help="list stored channels with post counts and freshness info")
     return parser
+
+
+def _fmt_ts(value: str | None) -> str:
+    """Compact 'YYYY-MM-DD HH:MM' display for a stored ISO timestamp."""
+    if not value:
+        return "-"
+    return value.replace("T", " ")[:16]
+
+
+def _cmd_channels(settings: Settings) -> int:
+    with Store(settings.paths.db) as store:
+        rows = store.list_channels()
+    if not rows:
+        print("No channels stored yet. Add one with e.g.:  tgdigest fetch --channel some_channel")
+        return 0
+
+    name_w = max(len(r["username"] or f"tg{r['tg_id']}") for r in rows) + 2
+    title_w = min(max((len(r["title"] or "") for r in rows), default=5), 48) + 2
+    print(f"{'CHANNEL':<{name_w}} {'TITLE':<{title_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
+    for r in rows:
+        name = f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}"
+        title = (r["title"] or "")[:48]
+        latest = _fmt_ts(r["latest_post"])
+        fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
+        print(f"{name:<{name_w}} {title:<{title_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
+    return 0
 
 
 def _with_limit(settings: Settings, limit: int | None) -> Settings:
@@ -48,25 +90,9 @@ def _with_limit(settings: Settings, limit: int | None) -> Settings:
         return settings
     if limit < 1:
         raise ConfigError("--limit must be >= 1")
+    from dataclasses import replace
+
     return replace(settings, digest=replace(settings.digest, fetch_limit=limit))
-
-
-def _cmd_channels(settings: Settings) -> int:
-    with Store(settings.paths.db) as store:
-        rows = store.list_channels()
-    if not rows:
-        print("No channels stored yet. Add one with e.g.:  tgdigest digest --channel some_channel")
-        return 0
-
-    name_w = max(len(r["username"] or f"tg{r['tg_id']}") for r in rows) + 2
-    title_w = min(max((len(r["title"] or "") for r in rows), default=5), 48) + 2
-    print(f"{'CHANNEL':<{name_w}} {'TITLE':<{title_w}} {'POSTS':>6}  {'DIGESTED UPTO':>13}  LAST DIGEST")
-    for r in rows:
-        name = f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}"
-        title = (r["title"] or "")[:48]
-        last = r["last_digest_at"] or "never"
-        print(f"{name:<{name_w}} {title:<{title_w}} {r['post_count']:>6}  {r['digested_upto']:>13}  {last}")
-    return 0
 
 
 async def _login_async(settings: Settings) -> None:
@@ -92,9 +118,125 @@ async def _fetch_phase(settings: Settings, store: Store, specs: list[str] | None
         await client.disconnect()
 
 
+def _snapshot(store: Store) -> tuple[dict[int, object], dict[str, object]]:
+    rows = store.list_channels()
+    return ({r["tg_id"]: r for r in rows}, {(r["username"] or "").lower(): r for r in rows})
+
+
+def _resolve_row(spec, by_id: dict, by_user: dict):
+    """Find a stored channel row for a normalized spec (username str or numeric id)."""
+    if isinstance(spec, int):
+        return by_id.get(spec)
+    s = str(spec).strip().lstrip("@").lower()
+    if s in by_user:
+        return by_user[s]
+    return by_id.get(int(s)) if s.isdigit() else None
+
+
+def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
+    """Resolve the period, refresh channels whose data may be incomplete, then digest each target.
+
+    A channel is refreshed when it was never fetched or hasn't been fetched since the
+    end of the period (message ids are monotonic, so one fetch after a period ends
+    guarantees that period's posts are all stored). Channels that still need refresh
+    but couldn't be refreshed are skipped — summarizing partial data would be misleading.
+    """
+    from .digest import summarize_channel
+    from .periods import is_stale
+
+    period = resolve_period(args)
+    force = bool(getattr(args, "fetch", False))
+    explicit_specs = [normalize_channel_spec(s) for s in (getattr(args, "channel", None) or [])]
+
+    by_id, by_user = _snapshot(store)
+
+    # Which channels need a Telegram round-trip before their data can be trusted?
+    to_fetch: list = []          # specs handed to the fetch phase
+    refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
+    if explicit_specs:
+        for spec in explicit_specs:
+            row = _resolve_row(spec, by_id, by_user)
+            if row is None or force or is_stale(row["last_fetched_at"], period.end_local):
+                to_fetch.append(spec)  # unknown channel, forced refresh, or stale data
+                if row is not None:
+                    refresh_targets.add(int(row["tg_id"]))
+    else:
+        for r in by_id.values():
+            if force or is_stale(r["last_fetched_at"], period.end_local):
+                to_fetch.append(r["username"] or r["tg_id"])
+                refresh_targets.add(int(r["tg_id"]))
+
+    refreshed_ids: set[int] = set()
+    if to_fetch:
+        print(f"Refreshing {len(to_fetch)} channel(s) from Telegram before summarizing ...")
+        try:
+            results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch))
+            for res in results:
+                refreshed_ids.add(int(res.tg_id))
+        except Exception as exc:  # noqa: BLE001 — e.g. missing credentials / proxy down; keep going with fresh channels
+            print(
+                f"ERROR refreshing {len(to_fetch)} channel(s): {exc} — check credentials/proxy "
+                "or run `tgdigest fetch` first; stale channels will be skipped",
+                file=sys.stderr,
+            )
+
+    # Re-read the DB after any refresh and resolve final targets.
+    by_id2, by_user2 = _snapshot(store)
+
+    digested = 0
+    failures = 0
+    seen: set[int] = set()
+
+    if explicit_specs:
+        for spec in explicit_specs:
+            row = _resolve_row(spec, by_id2, by_user2)
+            label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
+            if row is None:
+                failures += 1
+                print(f"ERROR {label}: not stored and could not be refreshed — skipping", file=sys.stderr)
+                continue
+            tg_id = int(row["tg_id"])
+            if tg_id in seen:
+                continue
+            seen.add(tg_id)
+            if tg_id in refresh_targets and tg_id not in refreshed_ids:
+                failures += 1
+                print(
+                    f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
+                    f"but the refresh failed — skipping (re-run after fixing credentials/proxy)",
+                    file=sys.stderr,
+                )
+                continue
+            try:
+                if summarize_channel(settings, store, tg_id, row["username"], row["title"], period):
+                    digested += 1
+            except Exception as exc:  # noqa: BLE001 — keep going with other channels
+                failures += 1
+                print(f"ERROR digesting @{row['username'] or tg_id}: {exc}", file=sys.stderr)
+    else:
+        for row in by_id2.values():
+            tg_id = int(row["tg_id"])
+            if tg_id in refresh_targets and tg_id not in refreshed_ids:
+                failures += 1
+                print(
+                    f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
+                    "but the refresh failed — skipping",
+                    file=sys.stderr,
+                )
+                continue
+            try:
+                if summarize_channel(settings, store, tg_id, row["username"], row["title"], period):
+                    digested += 1
+            except Exception as exc:  # noqa: BLE001 — keep going with other channels
+                failures += 1
+                print(f"ERROR digesting @{row['username'] or tg_id}: {exc}", file=sys.stderr)
+
+    print(f"Done: {digested} digest(s) written, {failures} error(s).")
+    return 1 if failures else 0
+
+
 def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
-    settings = _with_limit(settings, getattr(args, "limit", None))
 
     if args.command == "channels":
         return _cmd_channels(settings)
@@ -103,40 +245,22 @@ def _run(args: argparse.Namespace) -> int:
         asyncio.run(_login_async(settings))
         return 0
 
-    specs = getattr(args, "channel", None)
-
     with Store(settings.paths.db) as store:
-        # fetch / digest: download first ...
-        results, failures = asyncio.run(_fetch_phase(settings, store, specs))
+        if args.command == "fetch":
+            settings = _with_limit(settings, getattr(args, "limit", None))
+            _, failures = asyncio.run(_fetch_phase(settings, store, args.channel))
+            print(f"Done: {failures} error(s).")
+            return 1 if failures else 0
 
-        if args.command == "digest":
-            from .digest import digest_channel
-
-            if specs:
-                targets = [(r.tg_id, r.username, r.title) for r in results]
-            else:
-                targets = [
-                    (r["tg_id"], r["username"], r["title"]) for r in store.list_channels()
-                ]
-            digested = 0
-            for tg_id, username, title in targets:
-                try:
-                    if digest_channel(settings, store, tg_id, username, title) is not None:
-                        digested += 1
-                except Exception as exc:  # noqa: BLE001 — keep going with other channels
-                    failures += 1
-                    label = f"@{username}" if username else f"tg{tg_id}"
-                    print(f"ERROR digesting {label}: {exc}", file=sys.stderr)
-            print(f"Done: {digested} digest(s) written, {failures} error(s).")
-
-    return 1 if failures else 0
+        # summarize (default command path)
+        return _run_summarize(settings, store, args)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         return _run(args)
-    except (ConfigError, ConnectionFailedError) as exc:
+    except (ConfigError, ConnectionFailedError, PeriodError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
