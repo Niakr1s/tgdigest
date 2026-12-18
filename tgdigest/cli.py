@@ -50,11 +50,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     view = sub.add_parser(
         "view", parents=[cfg],
-        help="print a channel's stored posts to stdout, oldest first (read-only — never fetches)",
+        help="print a channel's stored text posts to stdout, oldest first "
+             "(media-only posts are skipped but counted; read-only — never fetches)",
     )
     view.add_argument(
         "-c", "--channel", action="append", required=True, metavar="SPEC",
         help="channel to view (@username, t.me link or numeric id), repeatable; at least one required",
+    )
+    view.add_argument(
+        "-M", "--markdown", action="store_true",
+        help="render as Markdown (H1 channel header, bold post meta, --- separators) for glow/less; "
+             "post text is passed through verbatim, never escaped",
     )
 
     summarize = sub.add_parser(
@@ -161,12 +167,17 @@ def _validate_update_targets(store: Store, specs: list[str]) -> None:
         )
 
 
-def _cmd_view(store: Store, specs: list[str]) -> int:
+def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     """Print stored posts to stdout — pure-DB, never touches the network.
 
     All specs are validated first (unknown spec → ConfigError before any output),
-    like `update` and `channels --remove`. Formatting is shared with digests so
-    both read the same way; media-only posts appear with a marker instead of text.
+    like `update` and `channels --remove`. Media-only posts are skipped (stored but
+    never shown, like in digests) and counted in the header so nothing hides silently.
+
+    Plain mode shares digest formatting ([#id | local timestamp], blank line between
+    posts). Markdown mode adds structure for glow/less: an H1 channel header, bold
+    per-post meta, --- separators; post text is passed through verbatim (channels
+    already contain Markdown — rendering it is the point), never escaped.
     """
     from .digest import _format_date, post_line
 
@@ -190,15 +201,31 @@ def _cmd_view(store: Store, specs: list[str]) -> int:
         label = f"@{row['username']}" if row["username"] else f"tg{tg_id}"
         title = f" ({row['title']})" if row["title"] else ""
         rows = store.channel_posts(tg_id)
-        if rows:
-            print(f"{label}{title} — {len(rows)} post(s), oldest first:")
-            for r in rows:
-                text = (r["text"] or "").strip()
-                # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
-                body = post_line(r, 0) if text else f"[#{r['message_id']} | {_format_date(r['date'])}]\n(no text — media only)"
-                print(body)
+        kept = [r for r in rows if (r["text"] or "").strip()]
+        skipped = len(rows) - len(kept)
+
+        if not kept:
+            note = "no posts stored" if not rows else f"no text posts stored ({skipped} media-only)"
+            print(f"{label}{title} — {note}")
+            print()
+            continue
+
+        head = f"{label}{title} — {len(kept)} post(s), oldest first"
+        if skipped:
+            head += f" · {skipped} media-only skipped"
+
+        if markdown:
+            blocks = [
+                f"**[#{r['message_id']} | {_format_date(r['date'])}]**\n\n{(r['text'] or '').strip()}"
+                for r in kept
+            ]
+            print(f"# {head}")
+            print("\n\n---\n\n".join(blocks))
         else:
-            print(f"{label}{title} — no posts stored")
+            # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
+            blocks = [post_line(r, 0) for r in kept]
+            print(head)
+            print("\n\n".join(blocks))  # blank line between posts so each [#id | ...] starts fresh
         print()
     return 0
 
@@ -364,7 +391,7 @@ def _run(args: argparse.Namespace) -> int:
             specs = getattr(args, "channel", None) or []
             if not specs:  # required=True normally guarantees this; belt-and-braces
                 raise ConfigError("no channel given — use `tgdigest view -c <spec>`")
-            return _cmd_view(store, specs)
+            return _cmd_view(store, specs, markdown=getattr(args, "markdown", False))
 
         if args.command == "fetch":
             settings = _with_limit(settings, getattr(args, "limit", None))
