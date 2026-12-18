@@ -122,26 +122,19 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int) -> s
 _REF_RE = re.compile(r"\((#\d+(?:\s*,\s*#\d+)*)\)|([\(\[])#(\d+)([\)\]])")
 
 
-def _post_url(username: str | None, message_id: int) -> str | None:
-    """Canonical Telegram web URL for a post; None when the channel has no username."""
-    return f"https://t.me/{username}/{message_id}" if username else None
+def _linkify_refs(body: str, valid_ids: set[int]) -> str:
+    """Deterministically turn id citations into in-file anchor links.
 
-
-def _linkify_refs(body: str, valid_ids: set[int], username: str | None) -> str:
-    """Deterministically turn id citations into Markdown links.
-
-    Post-processing rather than prompt instructions: the model never writes URLs it
-    could mangle or invent. Only ids present in this period's post set are linked —
-    anything else stays bare (even inside a group). Username-less channels have no
-    public URLs, so refs stay bare everywhere. Single re.sub pass, so generated links
-    are never rescanned.
+    Links point at the appendix heading for that post (`### [#123]` → GFM slug `#123`),
+    so clicking a reference jumps to the post's text inside this same file — no external
+    URLs, and username-less channels get clickable refs too. The model never writes links:
+    only ids present in this period's post set are linked; everything else (invented,
+    out-of-period, media-only) stays verbatim-bare, even inside groups. Single re.sub
+    pass, so generated links are never rescanned.
     """
-    if not username:
-        return body
 
     def link(mid: int) -> str:
-        text = f"#{mid}"
-        return f"[{text}]({_post_url(username, mid)})" if mid in valid_ids else text
+        return f"[#{mid}](#{mid})" if mid in valid_ids else f"#{mid}"
 
     def repl(m: re.Match) -> str:
         group = m.group(1)
@@ -161,17 +154,17 @@ def _linkify_refs(body: str, valid_ids: set[int], username: str | None) -> str:
     return _REF_RE.sub(repl, body)
 
 
-def _posts_appendix(rows_with_text, username: str | None) -> str:
+def _posts_appendix(rows_with_text) -> str:
     """Full text of every post in the period, oldest first — the digest's source appendix.
 
-    No truncation (per_post_char_limit is a prompt knob) and no media-only posts
-    (they never reach the LLM either); links only when the channel has a username.
+    Each entry is a `### [#id]` heading — GFM turns that into the bare-id slug its body
+    citations link to. No truncation (per_post_char_limit is a prompt knob) and no
+    media-only posts (they never reach the LLM either).
     """
     blocks = []
     for r in rows_with_text:
         mid = int(r["message_id"])
-        stamp = f"**[#{mid}]({_post_url(username, mid)})**" if username else f"**[#{mid}]**"
-        blocks.append(f"{stamp} · {_format_date(r['date'])}\n\n{(r['text'] or '').strip()}")
+        blocks.append(f"### [#{mid}]\n\n{_format_date(r['date'])}\n\n{(r['text'] or '').strip()}")
     return f"## Posts ({len(rows_with_text)})\n\n" + "\n\n".join(blocks)
 
 
@@ -209,7 +202,7 @@ def summarize_channel(
         _posts_user_content(display_title, rows_with_text, settings.digest.per_post_char_limit),
     )
     valid_ids = {int(r["message_id"]) for r in rows_with_text}
-    body = _linkify_refs(body, valid_ids, username)
+    body = _linkify_refs(body, valid_ids)
 
     # -- write output file ------------------------------------------------------
     run_now = dt.datetime.now(dt.timezone.utc)
@@ -231,7 +224,7 @@ def summarize_channel(
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} UTC · model `{settings.llm.model}`\n\n---\n\n"
     )
-    appendix = _posts_appendix(rows_with_text, username)
+    appendix = _posts_appendix(rows_with_text)
     path.write_text(header + body.rstrip() + "\n\n---\n\n" + appendix + "\n", encoding="utf-8")
 
     print(f"[{display_title}] digest written to {path}")
