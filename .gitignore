@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# secrets & local data — never commit these
+config.toml
+tgdigest.session*
+tgdigest.db*
+out/

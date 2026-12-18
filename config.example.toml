@@ -1,0 +1,32 @@
+# tgdigest configuration — copy to config.toml and edit.
+# Secrets can also come from the environment (they take precedence):
+#   TGDIGEST_API_ID, TGDIGEST_API_HASH, TGDIGEST_LLM_BASE_URL, TGDIGEST_MODEL
+
+[telegram]
+# From https://my.telegram.org -> API development tools
+api_id = 0            # or set TGDIGEST_API_ID
+api_hash = ""         # or set TGDIGEST_API_HASH
+
+# Optional proxy for Telegram traffic ONLY (llama.cpp calls stay direct).
+# Schemes: socks5://, socks4://, http:// — optional user:pass@ part. Empty = no proxy.
+# Typical censored-country setup via SSH tunnel:  ssh -D 1080 user@your-vps
+proxy = ""            # e.g. "socks5://127.0.0.1:1080"   or set TGDIGEST_PROXY
+
+[llm]
+# llama.cpp server (OpenAI-compatible endpoint); include the /v1 path
+base_url = "http://localhost:8080/v1"
+model = "local-model"            # any string; llama.cpp serves whatever --model you loaded
+temperature = 0.2
+max_tokens = 1600
+timeout_seconds = 180
+
+[digest]
+posts_per_chunk = 25             # more posts -> map-reduce (chunk summaries, then merge)
+max_chunk_chars = 14000          # ~3-4k tokens per LLM call; raise with a bigger llama.cpp -c context
+per_post_char_limit = 2500       # very long posts are truncated before being sent
+fetch_limit = 200                # max new posts fetched per channel per run
+
+[paths]
+db = "tgdigest.db"
+session = "tgdigest.session"     # contains your account key — keep it out of VCS
+out_dir = "out"
