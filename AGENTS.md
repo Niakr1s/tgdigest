@@ -1,0 +1,72 @@
+# AGENTS.md — guidance for coding agents working on tgdigest
+
+tgdigest is a Python CLI that downloads posts from public Telegram channels (via the
+user's own account) and summarizes them into Markdown digests with a local llama.cpp
+server. Pipeline: Telethon fetch → SQLite → one LLM pass per channel per period.
+
+## Commands
+
+```bash
+# environment — always use the repo venv, deps installed editable
+.venv/bin/python -m pip install -e .          # after dependency changes
+.venv/bin/tgdigest --help                     # CLI entry point
+
+# manual verification (no automated test suite is committed; see Testing below)
+.venv/bin/tgdigest channels
+.venv/bin/tgdigest summarize --yesterday -c <channel>
+```
+
+CLI surface: `login`, `fetch [-c SPEC]... [--limit N]`,
+`summarize (--today|--yesterday|--day YYYY-MM-DD|--last-week|--week YYYY-Www) [-c SPEC]... [--fetch]`, `channels`.
+
+## Architecture map
+
+- `tgdigest/periods.py` — pure period resolution (days, ISO weeks, completeness rules), local timezone. No I/O; keep it that way (all logic takes an injectable `now`).
+- `tgdigest/db.py` — SQLite schema + additive migrations (`_migrate` runs on every open; new columns must be added there, never by editing SCHEMA alone for existing DBs).
+- `tgdigest/fetch.py` — Telethon client, incremental fetch via `min_id`, freshness tracking (`last_fetched_at`).
+- `tgdigest/digest.py` — LLM call + Markdown output. One pass per channel per period.
+- `tgdigest/cli.py` — argparse wiring, `_run_summarize` orchestration (refresh-if-stale → digest).
+- `tgdigest/config.py` — TOML + env config; proxy parsing. Telegram-only concerns.
+
+## Hard rules — do not break these
+
+These were deliberate design decisions; changing any of them is a product decision, not a refactor.
+
+1. **User session, never the Bot API.** The whole point is reading channels the user doesn't own. Do not add bot-based fetching.
+2. **Proxy applies to Telegram traffic only** — never route llama.cpp calls through it.
+3. **No client-side response truncation.** `max_tokens <= 0` means omit the parameter entirely (server generates until done). Never chunk/map-reduce prompts; the user runs a ~250k-context server. If the server itself truncates (`finish_reason == "length"`), warn on stderr — don't silently cope.
+4. **Periods are local-timezone half-open windows** `[start_local, end_local)` of aware midnights, converted to UTC only for DB queries. Never store or compare naive datetimes; never assume UTC is "local".
+5. **Weeks must be complete.** An in-progress or future ISO week is an error naming its completion date — never a partial digest. `--week` strictly requires the year (`2026-W50`); bare numbers are rejected with guidance, never guessed against "the current year".
+6. **Period flags are required and mutually exclusive.** `summarize` must refuse to guess a default period.
+7. **Textless posts stay in SQLite but never reach the LLM prompt.** Media-only posts are stored (they count in headers) but filtered before prompting.
+8. **Summarize is pure-DB by default**; it refreshes from Telegram only when a channel's `last_fetched_at` is older than the period end (`is_stale`). Message ids are monotonic — that invariant is what makes "one fetch after the period ends ⇒ complete data" correct. Don't weaken it (e.g., no fetching "just in case").
+9. **Deterministic, idempotent output.** `out/<channel>_YYYY-MM-DD.md` / `_YYYY-Www.md`, overwritten on re-run; the post set depends only on period + DB contents. Empty period → message, no file, exit 0.
+10. **Errors are clean, never tracebacks.** Config/network/period problems surface as `error: ...` on stderr with exit code 2 (`ConfigError`, `ConnectionFailedError`, `PeriodError`). Per-channel failures during summarize skip that channel and continue others (exit 1 if anything failed).
+11. **Secrets never get committed**: `config.toml`, `tgdigest.session*`, `tgdigest.db*`, `out/` are gitignored — keep it that way; don't print the live config's contents in output or logs.
+
+## Conventions
+
+- Python 3.14, stdlib-first (no extra deps without strong reason). Type hints throughout; `from __future__ import annotations` at module top.
+- Lazy imports for heavy/optional deps (telethon, openai) inside functions — keeps startup fast and unit-testable paths dependency-free.
+- DB migrations are additive and idempotent (`CREATE INDEX IF NOT EXISTS`, `PRAGMA table_info` checks in `_migrate`). Orphaned old tables (e.g. legacy `digest_state`) are left harmless — don't delete user data as a side effect of a refactor.
+- User-facing strings: terse, actionable, mention the fix ("is your proxy ... running?", "the year is required, e.g. --week 2026-W50").
+
+## Testing
+
+No test suite lives in the repo yet. An end-to-end smoke harness exists outside it
+(`smoke.py` + minimal `config.toml` run from a scratch dir with the repo's venv) covering:
+period boundaries incl. year-edge weeks, week-completeness rejections, staleness rules,
+range-query boundaries (start inclusive / end exclusive), legacy-schema migration,
+single-pass digest + overwrite idempotency, textless-post skipping, proxy parsing,
+unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), and CLI
+end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`).
+
+If you add automated tests, put them in-repo (e.g. `tests/`) runnable via the venv; pure
+logic (`periods.py`, `db.py`, config parsing) should be unit-testable without network or LLM.
+When changing period/staleness/output logic, re-verify at least: boundary inclusivity,
+week-completeness rejection messages, and that a fresh channel triggers no network call.
+
+## Git
+
+Repo is on `main`. Commit messages: imperative subject line; explain *why* for design-level
+changes. Never stage ignored files (`git status` should stay clean of secrets).
