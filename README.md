@@ -74,6 +74,10 @@ tgdigest fetch                             # re-sync every stored channel's wind
 tgdigest update                            # all stored channels
 tgdigest update -c some_channel            # or specific ones; unknown channels fail with a hint
 
+# VIEW — read a channel's stored posts straight from SQLite, oldest first, to stdout.
+# Pure-DB: never fetches, never summarizes.
+tgdigest view -c some_channel              # repeatable; pipe long output to `less`
+
 # summarize a period — once a day, on demand, whatever works for you
 tgdigest summarize --yesterday                 # yesterday in your local timezone
 tgdigest summarize --today                     # today so far (partial)
@@ -89,6 +93,7 @@ tgdigest channels --remove some_channel     # repeatable; @username, t.me link o
 ```
 
 - **`fetch` = window, `update` = catch-up.** `fetch` always grabs the newest N posts regardless of what's stored (idempotent re-sync, and the way you *add* channels). `update` pulls every post newer than a channel's bookmark with no cap — message ids are monotonic, so one successful update after a period ends guarantees that period is complete. Typical setup: cron runs `update` several times a day; `fetch -c new_channel` when adding channels.
+- **`view` just reads the database.** It prints what's stored (full text, no truncation, media-only posts marked) — it never fetches and never calls the LLM, so it works offline and instantly. To see newer posts, run `update` first.
 - **Import depth:** the window size of your *first* fetch decides how far back history goes for a channel — `update` only ever moves forward from the bookmark. Want a channel's full history? `tgdigest fetch -c some_channel --limit 0` (unlimited window), or `channels --remove` + re-fetch with a bigger limit.
 - **No `-c` = every stored channel** (for fetch/update/summarize). Summarize period flags are mutually exclusive; exactly one must be given. An unknown channel in `update` is a clean error, exit 2 — nothing is updated.
 - **Auto-refresh of stale channels:** before summarizing, any channel whose last sync is older than the end of the period (or never synced) gets an uncapped catch-up from Telegram first; fresh channels are summarized **offline**, straight from SQLite. Use `--fetch` to force a catch-up even when data looks fresh.
@@ -112,7 +117,7 @@ tgdigest/
 ├── config.example.toml   # copy to config.toml
 ├── pyproject.toml
 └── tgdigest/
-    ├── cli.py            # CLI entry point (login / fetch / update / summarize / channels)
+    ├── cli.py            # CLI entry point (login / fetch / update / view / summarize / channels)
     ├── config.py         # TOML + env-var configuration
     ├── db.py             # SQLite schema, migrations, date-range queries
     ├── periods.py        # local-timezone period resolution (days, ISO weeks, completeness rules)

@@ -147,3 +147,11 @@ class Store:
             "WHERE channel_tg_id = ? AND date >= ? AND date < ? ORDER BY message_id",
             (tg_id, start_iso, end_iso),
         ).fetchall()
+
+    def channel_posts(self, tg_id: int) -> list[sqlite3.Row]:
+        """Every stored post of one channel, oldest first — the `view` command's source."""
+        return self._conn.execute(
+            "SELECT message_id, date, text FROM posts "
+            "WHERE channel_tg_id = ? ORDER BY message_id",
+            (tg_id,),
+        ).fetchall()

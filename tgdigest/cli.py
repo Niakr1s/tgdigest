@@ -1,9 +1,10 @@
-"""Command line interface: tgdigest login | fetch | summarize | channels."""
+"""Command line interface: tgdigest login | fetch | update | view | summarize | channels."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 from . import __version__
@@ -45,6 +46,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "update", parents=[common],
         help="catch-up: download every post missing since each stored channel's last sync — uncapped. "
              "Channels not in the database fail with a hint (use `fetch -c` to import them first)",
+    )
+
+    view = sub.add_parser(
+        "view", parents=[cfg],
+        help="print a channel's stored posts to stdout, oldest first (read-only — never fetches)",
+    )
+    view.add_argument(
+        "-c", "--channel", action="append", required=True, metavar="SPEC",
+        help="channel to view (@username, t.me link or numeric id), repeatable; at least one required",
     )
 
     summarize = sub.add_parser(
@@ -149,6 +159,48 @@ def _validate_update_targets(store: Store, specs: list[str]) -> None:
             f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
             "Import one first with `tgdigest fetch -c <spec>` (update only catches up stored channels)"
         )
+
+
+def _cmd_view(store: Store, specs: list[str]) -> int:
+    """Print stored posts to stdout — pure-DB, never touches the network.
+
+    All specs are validated first (unknown spec → ConfigError before any output),
+    like `update` and `channels --remove`. Formatting is shared with digests so
+    both read the same way; media-only posts appear with a marker instead of text.
+    """
+    from .digest import _format_date, post_line
+
+    by_id, by_user = _snapshot(store)
+    targets: dict[int, object] = {}  # tg_id -> row (dedupes @foo / foo / numeric id alike), spec order
+    unknown: list[str] = []
+    for raw in specs:
+        spec = normalize_channel_spec(raw)  # ConfigError on garbage specs propagates (exit 2)
+        row = _resolve_row(spec, by_id, by_user)
+        if row is None:
+            unknown.append(str(raw).strip())
+        else:
+            targets[int(row["tg_id"])] = row
+    if unknown:
+        raise ConfigError(
+            f"not in the database: {', '.join(sorted(set(unknown)))} — nothing shown. "
+            "Import one first with `tgdigest fetch -c <spec>`"
+        )
+
+    for tg_id, row in targets.items():
+        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}"
+        title = f" ({row['title']})" if row["title"] else ""
+        rows = store.channel_posts(tg_id)
+        if rows:
+            print(f"{label}{title} — {len(rows)} post(s), oldest first:")
+            for r in rows:
+                text = (r["text"] or "").strip()
+                # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
+                body = post_line(r, 0) if text else f"[#{r['message_id']} | {_format_date(r['date'])}]\n(no text — media only)"
+                print(body)
+        else:
+            print(f"{label}{title} — no posts stored")
+        print()
+    return 0
 
 
 async def _login_async(settings: Settings) -> None:
@@ -308,6 +360,12 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     with Store(settings.paths.db) as store:
+        if args.command == "view":
+            specs = getattr(args, "channel", None) or []
+            if not specs:  # required=True normally guarantees this; belt-and-braces
+                raise ConfigError("no channel given — use `tgdigest view -c <spec>`")
+            return _cmd_view(store, specs)
+
         if args.command == "fetch":
             settings = _with_limit(settings, getattr(args, "limit", None))
             if not getattr(args, "channel", None) and not store.list_channels():
@@ -339,6 +397,13 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, ConnectionFailedError, PeriodError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except BrokenPipeError:
+        # stdout consumer closed the pipe early (`| head`, quitting pager): normal for a
+        # viewer command, not an error. Redirect stdout to devnull so the interpreter's
+        # shutdown flush can't raise again, then exit quietly.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        return 0
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         return 130

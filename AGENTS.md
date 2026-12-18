@@ -18,6 +18,7 @@ server. Pipeline: Telethon fetch → SQLite → one LLM pass per channel per per
 
 CLI surface: `login`, `fetch [-c SPEC]... [--limit N]` (window import),
 `update [-c SPEC]...` (uncapped catch-up of stored channels),
+`view -c SPEC` (repeatable; print stored posts to stdout, pure-DB, never fetches),
 `summarize (--today|--yesterday|--day YYYY-MM-DD|--last-week|--week YYYY-Www) [-c SPEC]... [--fetch]`,
 `channels [--remove SPEC]...`.
 
@@ -65,7 +66,9 @@ unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), CL
 end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`,
 channel removal atomicity), and download-mode semantics with a fake Telethon client
 (window fetch → `min_id=0` unbounded + exact limit; catch-up → `min_id=bookmark`, `limit=None`;
-`--limit 0` → unlimited; unknown channel in update → clean error).
+`--limit 0` → unlimited; unknown channel in update → clean error), and view output/pipe
+safety (oldest-first, media-only marker, spec dedupe, validate-all-first, `| head` on a
+large channel exits cleanly — BrokenPipeError is swallowed).
 
 If you add automated tests, put them in-repo (e.g. `tests/`) runnable via the venv; pure
 logic (`periods.py`, `db.py`, config parsing) should be unit-testable without network or LLM.
