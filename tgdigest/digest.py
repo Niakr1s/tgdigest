@@ -122,16 +122,36 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int) -> s
 _REF_RE = re.compile(r"\((#\d+(?:\s*,\s*#\d+)*)\)|([\(\[])#(\d+)([\)\]])")
 
 
+def _cited_ids(body: str) -> set[int]:
+    """Ids appearing in well-formed citations `(#123)` / `[#123]` / groups in raw LLM output.
+
+    Accepts exactly what _linkify_refs links — mismatched delimiters like `(#4]` don't count
+    as mentions. Call on the body *before* linkification: a citation is what earns a post
+    its appendix entry, so both derive from this one extraction.
+    """
+    cited: set[int] = set()
+    for m in _REF_RE.finditer(body):
+        group = m.group(1)
+        if group:  # "(#123, #456)" — every id in the group counts as mentioned
+            cited.update(int(tok.strip().lstrip("#")) for tok in group.split(","))
+            continue
+        open_d, close_d = m.group(2), m.group(4)
+        if (open_d, close_d) not in (("(", ")"), ("[", "]")):  # mismatched junk like "(#1]"
+            continue
+        cited.add(int(m.group(3)))
+    return cited
+
+
 def _linkify_refs(body: str, valid_ids: set[int]) -> str:
     """Deterministically turn id citations into in-file anchor links.
 
     Links point at the appendix heading for that post (`### <id>` — a bare-digit heading
     slugs to exactly `#<id>` in every GFM renderer, so the fragment can't drift), and
     clicking a reference jumps to the post's text inside this same file: no external URLs,
-    and username-less channels get clickable refs too. The model never writes links: only
-    ids present in this period are linked; everything else (invented, out-of-period,
-    media-only) stays verbatim-bare, even inside groups. Single re.sub pass, so generated
-    links are never rescanned.
+    and username-less channels get clickable refs too. The caller passes exactly the ids
+    that have an appendix entry (cited-and-in-period), so every link is guaranteed to
+    resolve; anything else (invented, out-of-period, media-only) stays verbatim-bare, even
+    inside groups. Single re.sub pass, so generated links are never rescanned.
     """
 
     def link(mid: int) -> str:
@@ -155,18 +175,19 @@ def _linkify_refs(body: str, valid_ids: set[int]) -> str:
     return _REF_RE.sub(repl, body)
 
 
-def _posts_appendix(rows_with_text) -> str:
-    """Full text of every post in the period, oldest first — the digest's source appendix.
+def _posts_appendix(cited_rows, total_text_posts: int) -> str:
+    """Full text of the posts *cited in the summary*, oldest first — the digest's source appendix.
 
-    Each entry is a `### <id>` heading (the anchor body citations link to), an italic
-    timestamp line, then the verbatim text. No truncation (per_post_char_limit is a prompt
-    knob) and no media-only posts (they never reach the LLM either).
+    Posts the model didn't cite get no entry by design (the summary is the product; uncited
+    full texts would bloat it). Each entry is a `### <id>` heading (the anchor citations link
+    to), an italic timestamp line, then the verbatim text. No truncation (per_post_char_limit
+    is a prompt knob) and no media-only posts (they never reach the LLM either).
     """
     blocks = []
-    for r in rows_with_text:
+    for r in cited_rows:
         mid = int(r["message_id"])
         blocks.append(f"### {mid}\n\n*{_format_date(r['date'])}*\n\n{(r['text'] or '').strip()}")
-    return f"## Posts ({len(rows_with_text)})\n\n" + "\n\n".join(blocks)
+    return f"## Cited Posts ({len(cited_rows)} of {total_text_posts})\n\n" + "\n\n".join(blocks)
 
 
 def summarize_channel(
@@ -179,9 +200,10 @@ def summarize_channel(
 ) -> Path | None:
     """Write a Markdown digest of one channel's posts within `period`.
 
-    Deterministic: the post set depends only on the period and what is stored in
-    the database, so re-running regenerates (overwrites) the same file. Returns
-    the written path, or None when there was nothing to summarize.
+    Re-running overwrites the same file. The appendix holds only the posts cited in the
+    summary — which ones those are depends on this run's model output, so re-runs can yield
+    different appendix contents even for identical stored data. Returns the written path,
+    or None when there was nothing to summarize.
     """
     label = f"@{username}" if username else f"tg{tg_id}"
     display_title = title or label
@@ -202,9 +224,9 @@ def summarize_channel(
         SUMMARIZE_SYSTEM_PROMPT,
         _posts_user_content(display_title, rows_with_text, settings.digest.per_post_char_limit),
     )
-    # ids present in this period's text posts — the only ones citations may link to
-    valid_ids = {int(r["message_id"]) for r in rows_with_text}
-    body = _linkify_refs(body, valid_ids)
+    # only posts the model actually cited earn an appendix entry; links point at exactly those
+    cited_ids = _cited_ids(body) & {int(r["message_id"]) for r in rows_with_text}
+    body = _linkify_refs(body, cited_ids)
 
     # -- write output file ------------------------------------------------------
     run_now = dt.datetime.now(dt.timezone.utc)
@@ -226,8 +248,14 @@ def summarize_channel(
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} UTC · model `{settings.llm.model}`\n\n---\n\n"
     )
-    appendix = _posts_appendix(rows_with_text)
-    path.write_text(header + body.rstrip() + "\n\n---\n\n" + appendix + "\n", encoding="utf-8")
+    if cited_ids:
+        cited_rows = [r for r in rows_with_text if int(r["message_id"]) in cited_ids]
+        appendix = _posts_appendix(cited_rows, len(rows_with_text))
+        text = header + body.rstrip() + "\n\n---\n\n" + appendix + "\n"
+    else:
+        print(f"[{display_title}] summary cites no post ids — appendix omitted")
+        text = header + body.rstrip() + "\n"
+    path.write_text(text, encoding="utf-8")
 
     print(f"[{display_title}] digest written to {path}")
     return path
