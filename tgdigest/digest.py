@@ -41,8 +41,8 @@ wants to know what happened. Rules:
 - Reference message ids sparingly in parentheses like (#123) so readers can locate
   a post later; cite plain ids only — links to the original posts are added
   automatically afterwards, so never write URLs yourself.
-- Never include a list of the posts or an appendix section: the verbatim source
-  posts are appended programmatically after your digest. Your output is thematic
+- Never include a list of the posts: every post of the period is appended
+  programmatically after your digest anyway. Your output is thematic
   headings and bullets only.
 - Ignore pure advertising/noise beyond at most one summary line.
 - Output only Markdown body text: no top-level title, no preamble."""
@@ -120,8 +120,8 @@ def _format_date(iso: str) -> str:
 def author_label(user_row, sender_id: int | None) -> str | None:
     """Render a post's poster as `name(<tg id>)` — e.g. `durov(777000)` or `Ivan Petrov(123456)`.
 
-    Shared by the prompt lines, digest appendix and `view -M`, so every surface shows the same
-    attribution. Priority: username > full name > channel/chat title; unresolved peers (fetch-time
+    Shared by the prompt lines, the digest's posts tail and `view -M`, so every surface shows the
+    same attribution. Priority: username > full name > channel/chat title; unresolved peers (fetch-time
     RPC failure leaves them uncached) land in the terminal `unknown(<id>)` fallback, while a NULL
     sender_id (legacy rows stamped before this feature) returns None and callers drop the author
     segment entirely. Deleted accounts simply keep whatever name Telegram returned — cached
@@ -227,40 +227,22 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, send
 
 # Citations like (#123), [#123], or grouped "(#123, #456)" in LLM output. First alternative
 # grabs whole parenthesized id groups (one or more ids); the second grabs single bracketed/
-# parenthesized refs with a matching-pair check in _linkify_refs.
+# parenthesized refs with a matching-pair check in _linkify_refs. Citations no longer gate any
+# section — every period post is appended — they only earn anchor links when their target has
+# an entry in this file's posts section (all in-period text ids do, by construction).
 _REF_RE = re.compile(r"\((#\d+(?:\s*,\s*#\d+)*)\)|([\(\[])#(\d+)([\)\]])")
-
-
-def _cited_ids(body: str) -> set[int]:
-    """Ids appearing in well-formed citations `(#123)` / `[#123]` / groups in raw LLM output.
-
-    Accepts exactly what _linkify_refs links — mismatched delimiters like `(#4]` don't count
-    as mentions. Call on the body *before* linkification: a citation is what earns a post
-    its appendix entry, so both derive from this one extraction.
-    """
-    cited: set[int] = set()
-    for m in _REF_RE.finditer(body):
-        group = m.group(1)
-        if group:  # "(#123, #456)" — every id in the group counts as mentioned
-            cited.update(int(tok.strip().lstrip("#")) for tok in group.split(","))
-            continue
-        open_d, close_d = m.group(2), m.group(4)
-        if (open_d, close_d) not in (("(", ")"), ("[", "]")):  # mismatched junk like "(#1]"
-            continue
-        cited.add(int(m.group(3)))
-    return cited
 
 
 def _linkify_refs(body: str, valid_ids: set[int]) -> str:
     """Deterministically turn id citations into in-file anchor links.
 
-    Links point at the appendix heading for that post (`### <id>` — a bare-digit heading
+    Links point at the post heading for that message (`### <id>` — a bare-digit heading
     slugs to exactly `#<id>` in every GFM renderer, so the fragment can't drift), and
     clicking a reference jumps to the post's text inside this same file: no external URLs,
-    and username-less channels get clickable refs too. The caller passes exactly the ids
-    that have an appendix entry (cited-and-in-period), so every link is guaranteed to
-    resolve; anything else (invented, out-of-period, media-only) stays verbatim-bare, even
-    inside groups. Single re.sub pass, so generated links are never rescanned.
+    and username-less channels get clickable refs too. The caller passes the ids that have
+    an entry in the appended posts section (every in-period text post), so every link is
+    guaranteed to resolve; anything else (invented, out-of-period, media-only) stays
+    verbatim-bare, even inside groups. Single re.sub pass, so generated links are never rescanned.
     """
 
     def link(mid: int) -> str:
@@ -284,23 +266,37 @@ def _linkify_refs(body: str, valid_ids: set[int]) -> str:
     return _REF_RE.sub(repl, body)
 
 
-def _posts_appendix(cited_rows, total_text_posts: int, senders=None) -> str:
-    """Full text of the posts *cited in the summary*, oldest first — the digest's source appendix.
+def _markdown_block(r, senders, linked_ids) -> str:
+    """One `-M`-style post entry: bare `### <id>` heading (the anchor citations link to), an
+    italic author·timestamp line — reply targets render as `→ #<target>`, linkified when the
+    replied post is part of the same rendered set, bare otherwise; author omitted entirely for
+    legacy NULL-sender rows — then the verbatim text. No truncation (per_post_char_limit is a
+    prompt knob)."""
+    mid = int(r["message_id"])
+    sid = _row_sender_id(r)
+    lab = author_label((senders or {}).get(sid), sid) if sid is not None else None
+    reply = _row_reply_to(r)
+    who = lab
+    if lab and reply is not None:
+        target = f"[#{reply}](#{reply})" if reply in linked_ids else f"#{reply}"
+        who = f"{lab} → {target}"
+    stamp = f"{who} · {_format_date(r['date'])}" if who else _format_date(r["date"])
+    return f"### {mid}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}"
 
-    Posts the model didn't cite get no entry by design (the summary is the product; uncited
-    full texts would bloat it). Each entry is a `### <id>` heading (the anchor citations link
-    to), an italic author·timestamp line (author omitted for legacy NULL-sender rows), then the
-    verbatim text. No truncation (per_post_char_limit is a prompt knob) and no media-only posts
-    (they never reach the LLM either).
-    """
-    blocks = []
-    for r in cited_rows:
-        mid = int(r["message_id"])
-        sid = _row_sender_id(r)
-        label = author_label((senders or {}).get(sid), sid) if sid is not None else None
-        stamp = f"{label} · {_format_date(r['date'])}" if label else _format_date(r["date"])
-        blocks.append(f"### {mid}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}")
-    return f"## Cited Posts ({len(cited_rows)} of {total_text_posts})\n\n" + "\n\n".join(blocks)
+
+def posts_markdown(rows, senders=None, sections=None) -> str:
+    """Markdown rendering of post rows — the single renderer shared by `view -M` and the digest's
+    appended posts section, so both surfaces are structurally identical.
+
+    Flat (plain channel / topic-scoped): entries oldest-first. Forum-shaped whole-channel runs
+    pass `sections` from forum_sections() and get H2 topic headings above their entries (NULL
+    bucket first, topics by earliest post) — the same grouping the prompt uses. Reply-target
+    anchors resolve against the rendered row set itself."""
+    linked_ids = {int(r["message_id"]) for r in rows}
+    if not sections:
+        return "\n\n".join(_markdown_block(r, senders, linked_ids) for r in rows)
+    parts = [f"## Topic: {lab}\n\n" + "\n\n".join(_markdown_block(r, senders, linked_ids) for r in grp) for lab, grp in sections]
+    return "\n\n".join(parts)
 
 
 def summarize_channel(
@@ -318,17 +314,18 @@ def summarize_channel(
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
     "general" posts stay out), and the file gains a `_t<topicid>` infix so two topics of the
-    same channel never collide. Everything else — citations, cited-only appendix, anchors —
-    works verbatim: message ids are unique group-wide, so links resolve inside topic digests too.
+    same channel never collide. Message ids are unique group-wide, so citation links resolve
+    inside topic digests too.
 
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
     grouped by topic — NULL bucket first, then topics ordered by earliest post — and tell the
     model to keep threads distinct; plain channels get the flat chronological prompt unchanged.
 
-    Re-running overwrites the same file. The appendix holds only the posts cited in the
-    summary — which ones those are depends on this run's model output, so re-runs can yield
-    different appendix contents even for identical stored data. Returns the written path,
-    or None when there was nothing to summarize.
+    The file always ends with a `## Posts (<N>)` section: every text post of the period rendered
+    in `view -M` shape (same shared renderer, same topic grouping), so citation anchors resolve
+    against it and re-runs are deterministic — contents depend only on period + DB state, never
+    on which ids the model cited. Returns the written path, or None when there was nothing to
+    summarize.
     """
     label = f"@{username}" if username else f"tg{tg_id}"
     display_title = title or label
@@ -347,7 +344,7 @@ def summarize_channel(
         return None
 
     # Resolve author identities once per run (pure-DB cache lookups; no network here). Unresolved
-    # senders simply render unknown(<id>) in prompt lines and appendix entries. Posts authored by
+    # senders simply render unknown(<id>) in prompt lines and tail entries. Posts authored by
     # the host chat itself (broadcast channels, anonymous admins) get its stored identity instead —
     # fetch never sends that id to GetUsers, so it is absent from the users cache by design.
     sender_ids = {sid for r in rows if (sid := _row_sender_id(r)) is not None}
@@ -372,9 +369,9 @@ def summarize_channel(
         SUMMARIZE_SYSTEM_PROMPT,
         _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
     )
-    # only posts the model actually cited earn an appendix entry; links point at exactly those
-    cited_ids = _cited_ids(body) & {int(r["message_id"]) for r in rows_with_text}
-    body = _linkify_refs(body, cited_ids)
+    # every in-period text post gets an entry in the appended posts section below, so each of its
+    # heading is a guaranteed anchor target; out-of-period/invented/media-only refs stay bare
+    body = _linkify_refs(body, {int(r["message_id"]) for r in rows_with_text})
 
     # -- write output file ------------------------------------------------------
     run_now = dt.datetime.now(dt.timezone.utc)
@@ -402,13 +399,12 @@ def summarize_channel(
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} UTC · model `{settings.llm.model}`\n\n---\n\n"
     )
-    if cited_ids:
-        cited_rows = [r for r in rows_with_text if int(r["message_id"]) in cited_ids]
-        appendix = _posts_appendix(cited_rows, len(rows_with_text), senders)
-        text = header + body.rstrip() + "\n\n---\n\n" + appendix + "\n"
-    else:
-        print(f"[{scope_label}] summary cites no post ids — appendix omitted")
-        text = header + body.rstrip() + "\n"
+    # The digest always ends with the full posts section for this period — the same markdown
+    # rendering `view -M` prints (topic-grouped on forum-shaped whole-channel runs), so citations
+    # resolve against it and re-runs are deterministic: file contents depend only on the period
+    # and DB state, never on which ids the model happened to cite.
+    posts_section = f"## Posts ({len(rows_with_text)})\n\n" + posts_markdown(rows_with_text, senders, sections)
+    text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
     path.write_text(text, encoding="utf-8")
 
     print(f"[{scope_label}] digest written to {path}")

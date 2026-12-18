@@ -248,31 +248,28 @@ def cite_chat(s, system_prompt, user_content):
 # targets are bare-id anchors matching the `### <id>` headings verbatim
 assert dg._linkify_refs("ads (#1, #2).", {1, 2}) == "ads ([#1](#1), [#2](#2))."
 assert dg._linkify_refs("ads (#1, #9).", {1}) == "ads ([#1](#1), #9)."
-# mentions mirror linkify acceptance: groups count fully; mismatched delimiters are not citations
-assert dg._cited_ids("ads (#1, #9) and [#2] and junk (#3]") == {1, 2, 9}
-assert dg._cited_ids("plain text, bare number 42 alone") == set()
 
 dg._chat = cite_chat
 path3 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
 c3 = path3.read_text()
-# known ids linked to their appendix heading anchors in both citation forms; no external post URLs
+# known ids linked to their posts-section heading anchors in both citation forms; no external post URLs
 assert "([#1](#1))" in c3, c3
 assert "[#2](#2)" in c3, c3
 assert "(#3)" in c3, "post outside the period must stay bare"
 assert "(#999)" in c3, c3
 assert "(#3, #4)" in c3, "out-of-period id group must stay bare"
 assert "https://t.me/testchannel/" not in c3, "digest refs must not contain external post URLs"
-# appendix: DB-derived, period-scoped, cited posts only, "### <id>" headings + italic timestamp;
-# every link target has a matching heading in the file (consistency, no drift)
-assert "\n\n---\n\n## Cited Posts (2 of 2)\n\n" in c3, c3
+# tail: the digest ALWAYS ends with every period post (not just cited ones), rendered like view -M —
+# `## Posts (<N>)` heading, "### <id>" entries + italic timestamps; every link target has a heading
+assert "\n\n---\n\n## Posts (2)\n\n" in c3, c3
 assert "### 1\n\n*2026-12-15 03:00*\n\nexactly at start — included" in c3, c3
 assert "### 2\n\n*2026-12-15 15:00*" in c3 and "mid-period — included" in c3, c3
 heading_ids = set(re.findall(r"^### (\d+)$", c3, flags=re.M))
 for m in re.finditer(r"\]\(#(\d+)\)", c3):
-    assert m.group(1) in heading_ids, f"link target #{m.group(1)} matches no appendix heading: {heading_ids}"
-assert "exactly at end — excluded" not in c3, "appendix must be period-scoped"
+    assert m.group(1) in heading_ids, f"link target #{m.group(1)} matches no posts-section heading: {heading_ids}"
+assert "exactly at end — excluded" not in c3, "posts section must be period-scoped"
 dg._chat = real_chat
-print("PASS digest appendix + bare-id anchor linkification (### id headings, refs target #id)")
+print("PASS digest posts tail + bare-id anchor linkification (### id headings, refs target #id)")
 
 # mixed channel: media-only post counted but absent from prompt and appendix; its id never linked
 TG13 = 1013
@@ -284,7 +281,7 @@ store.insert_posts(TG13, [
 dg._chat = cite_chat
 p_mix = dg.summarize_channel(settings, store, TG13, "mixchan", "Mixed", period)
 c_mix = p_mix.read_text()
-assert "## Cited Posts (1 of 1)" in c_mix and "text survives" in c_mix, c_mix
+assert "## Posts (1)" in c_mix and "text survives" in c_mix, c_mix
 assert "skipped 1 without text" in c_mix, c_mix
 assert "[#2]" in c_mix and "(#2)" not in c_mix, "media-only post id must never be linked"
 assert "([#1](#1))" in c_mix and "https://t.me/mixchan/" not in c_mix, c_mix
@@ -298,10 +295,10 @@ assert p_anon.name == "tg1014_2026-12-15.md", p_anon.name
 assert "### 1\n\n*2026-12-15 03:00*" in c_anon and "([#1](#1))" in c_anon, c_anon  # ref anchored...
 assert "t.me" not in c_anon, c_anon                                                 # ...with zero URLs anywhere
 dg._chat = real_chat
-print("PASS appendix media-only exclusion + username-less channels get anchors too")
+print("PASS media-only exclusion from tail + username-less channels get anchors too")
 
-# cited-only appendix: in-period text posts the model did NOT cite are dropped from the file;
-# a run whose summary cites nothing omits the section entirely (header + body only)
+# posts tail replaces the old cited-only appendix: EVERY in-period text post lands in the file
+# regardless of citations (deterministic), and a run whose summary cites nothing still gets it
 TGX = 1016
 store.add_channel(TGX, "citechan", "Cited Chan")
 store.insert_posts(TGX, [
@@ -315,23 +312,27 @@ def cite_one_chat(s, system_prompt, user_content):
 dg._chat = cite_one_chat
 p_cx = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
 c_cx = p_cx.read_text()
-assert "## Cited Posts (1 of 2)" in c_cx and "### 1\n\n*2026-12-15 03:00*\n\ncited post text" in c_cx, c_cx
-assert "uncited in-period post" not in c_cx and "### 2" not in c_cx, "uncited posts must be absent from the digest file"
+assert "## Posts (2)" in c_cx and "### 1\n\n*2026-12-15 03:00*\n\ncited post text" in c_cx, c_cx
+assert "uncited in-period post" in c_cx and "### 2" in c_cx, "the tail holds every period post, cited or not"
 assert "([#1](#1))" in c_cx, c_cx
 
 def no_cite_chat(s, system_prompt, user_content):
     return "Nothing notable today — quiet day."
 
 dg._chat = no_cite_chat
-zero_buf = io.StringIO()
-with contextlib.redirect_stdout(zero_buf):
-    p_zero = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
+p_zero = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
 c_zero = p_zero.read_text()
-assert "Nothing notable today" in c_zero and "## Cited" not in c_zero, c_zero
-assert "### 1" not in c_zero and "cited post text" not in c_zero, "zero citations -> no appendix entries"
-assert "appendix omitted" in zero_buf.getvalue(), zero_buf.getvalue()
+assert "Nothing notable today" in c_zero and "## Posts (2)" in c_zero, c_zero
+assert "### 1\n\n*2026-12-15 03:00*\n\ncited post text" in c_zero, "zero-citation run still appends the full tail"
+
+# determinism: identical DB + different model output -> byte-identical posts section (the only
+# part of a digest that used to depend on citations; header timestamps aside)
+def tail_of(text):
+    return text[text.index("## Posts"):]
+
+assert tail_of(c_zero) == tail_of(c_cx), "tail must not depend on which ids the model cited"
 dg._chat = real_chat
-print("PASS cited-only appendix: uncited in-period posts dropped, zero-citation run omits section")
+print("PASS posts tail: every period post appended, citation-independent (deterministic re-runs)")
 
 # empty period -> None, no file; textless posts never reach the LLM
 empty_period = Period(
@@ -782,8 +783,8 @@ with contextlib.redirect_stdout(out_buf10):
 assert rc == 0 and "@allmedia — no text posts stored (2 media-only)" in out_buf10.getvalue(), out_buf10.getvalue()
 
 # markdown mode: H1 header + bare `### <id>` headings with italic timestamp lines
-# (same shape as digest appendix entries), no --- separators (headings delimit posts),
-# verbatim unescaped passthrough
+# (the same shared renderer digests append as their posts section), no --- separators
+# (headings delimit posts), verbatim unescaped passthrough
 out_md = io.StringIO()
 with contextlib.redirect_stdout(out_md):
     rc = cli_mod.main(["view", "--config", "config.toml", "-M", "-c", "titledchan"])
@@ -1004,7 +1005,7 @@ try:
         "SELECT thread_id FROM posts WHERE channel_tg_id=? AND message_id=5", (TG_ERR,)
     ).fetchone()[0] is None
 
-    # -- topic-scoped digests: separate files, isolated prompts/appendices, "- Topic:" header line
+    # -- topic-scoped digests: separate files, isolated prompts/tails, "- Topic:" header line
     caps = []
 
     def make_stub(body):
@@ -1028,7 +1029,9 @@ try:
     assert "- Topic: Alpha topic" in ta_content
     assert "Posts in period: 4" in ta_content and "skipped 1 without text" in ta_content
     assert "### 100" in ta_content and "### 300" in ta_content and "### 200" not in ta_content
-    assert "## Cited Posts (2 of 3)" in ta_content, "appendix counts topic-local text posts only"
+    # flat tail holds every topic-local text post (cited or not) — the uncited #101 is included now
+    assert "## Posts (3)" in ta_content, "topic tail counts topic-local text posts only"
+    assert "beta reply" in ta_content and "[#100](#100)" in ta_content, "citations linkify into the tail"
 
     dg._chat = make_stub("Gamma (#200).")
     pb = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
@@ -1041,12 +1044,13 @@ try:
         assert frag not in caps[-1], f"topic B prompt must stay scoped: {frag!r}"
     tb_content = fb.read_text()
     assert "- Topic: Beta topic" in tb_content and "Posts in period: 1" in tb_content
-    assert "### 200" in tb_content and "## Cited Posts (1 of 1)" in tb_content
+    assert "### 200" in tb_content and "## Posts (1)" in tb_content
 
-    # zero-citation re-run overwrites the same file without the appendix section; uncached title -> "#id"
+    # zero-citation re-run overwrites the same file — tail is citation-independent, so it stays;
+    # uncached title -> "#id"
     dg._chat = make_stub("No refs here.")
     pb2 = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period, thread_id=TB)
-    assert pb2 == fb and "## Cited Posts" not in fb.read_text() and "- Topic: #502" in fb.read_text()
+    assert pb2 == fb and "## Posts (1)" in fb.read_text() and "- Topic: #502" in fb.read_text()
 
     # -- whole-channel digest of a forum: prompt grouped by topic stamp (NULL bucket first, then
     # topics ordered by earliest post), NULL-thread posts included & citable; plain channel stays flat
@@ -1064,7 +1068,15 @@ try:
     assert "- Topic:" not in w_content  # no single-topic header line; "- Topics in period:" is a different shape
     assert "- Topics in period: 2" in w_content, "forum whole-channel digest counts distinct threads"
     assert "Posts in period: 7" in w_content and "skipped 1 without text" in w_content
-    assert "### 201" in w_content and "## Cited Posts (2 of 6)" in w_content
+    # grouped tail mirrors view -M exactly: H2 topic sections (NULL first) over bare-### entries
+    assert "## Posts (6)" in w_content, "whole-channel tail counts every text post of the period"
+    t0 = w_content.index("## Topic: No topic")
+    tat = w_content.index("## Topic: Alpha topic (#501)")
+    tbt = w_content.index("## Topic: Beta topic (#502)")
+    assert t0 < tat < tbt, f"tail topic sections must be NULL-first then earliest-post order: {t0}, {tat}, {tbt}"
+    assert "### 201" in w_content and "delta general" in w_content, "NULL-bucket posts live in the tail too"
+    assert "[#201](#201)" in w_content and "(#100)" not in w_content.replace("[#100](#100)", ""), \
+        "cited ids linkify; the bare '(#100)' citation form got linked as well"
 
     # -- forum_sections unit pins: plain rows -> None (bit-for-bit flat), uncached topic -> "#tid" fallback
     secs = dg.forum_sections(store.channel_posts(TG_FORUM), {TA: "Alpha topic", TB: "Beta topic"})
@@ -1299,7 +1311,7 @@ assert dg.post_line(rows_by_id[2], 0, senders_all).startswith("[#2 | Ivan Petrov
 assert dg.post_line(rows_by_id[1], 0, senders_all).startswith("[#1 | unknown(3199) |"), "stamped-uncached shows unknown(<id>)"
 print("PASS sender DB stamping + author label format pins (username/name/title/unknown/deleted/NULL)")
 
-# -- digest prompt + appendix shapes --------------------------------------------------
+# -- digest prompt + posts-tail shapes -------------------------------------------------
 cap = {}
 
 
@@ -1319,9 +1331,9 @@ assert "[#5 | 2026-12-15 15:00]" in prompt_txt, f"legacy NULL-sender row must ke
 digest_sender = p_sender.read_text()
 assert "### 1\n\n*unknown(3199) · 2026-12-15 13:00*\n" in digest_sender, digest_sender
 assert "### 2\n\n*Ivan Petrov(3102) · 2026-12-15 14:00*\n" in digest_sender, digest_sender
-assert "### 5\n\n*2026-12-15 15:00*\n" in digest_sender, "legacy appendix entry keeps the bare timestamp line"
+assert "### 5\n\n*2026-12-15 15:00*\n" in digest_sender, "legacy tail entry keeps the bare timestamp line"
 dg._chat = real_chat_senders
-print("PASS digest prompt/appendix author segments (stamped + unknown + legacy shapes)")
+print("PASS digest prompt/posts-tail author segments (stamped + unknown + legacy shapes)")
 
 # -- view output (plain + markdown) -----------------------------------------------------
 out_view = io.StringIO()
@@ -1419,7 +1431,7 @@ try:
     solo_rows = {int(r["message_id"]): r for r in store.channel_posts(SENDER_TG5)}
     assert dg.post_line(solo_rows[60], 0, solo_senders).startswith("[#60 | Solo Channel(3206) |"), "title path for username-less channels"
 
-    # ...and the CLI renders it end-to-end: view + digest prompt/appendix use the stored channel identity
+    # ...and the CLI renders it end-to-end: view + digest prompt/tail use the stored channel identity
     out_bc = io.StringIO()
     with contextlib.redirect_stdout(out_bc):
         rc_bc = cli_mod.main(["view", "--config", "config.toml", "-c", "bcasttest"])
@@ -1434,7 +1446,7 @@ try:
     p_bc = dg.summarize_channel(settings, store, SENDER_TG4, "bcasttest", "Broadcast Test", period)
     dg._chat = real_chat_senders
     assert "[#50 | bcasttest(3205) |" in cap["content"], cap["content"]
-    assert "### 50\n\n*bcasttest(3205) ·" in p_bc.read_text(), "appendix shows channel-as-sender too"
+    assert "### 50\n\n*bcasttest(3205) ·" in p_bc.read_text(), "tail shows channel-as-sender too"
 
     # -- reply attribution: `author → #target` on replies (prompt lines + plain view), anchor in -M,
     # orphans stay bare, legacy NULL-sender rows drop it. Non-forum channel: links recorded, no threads.

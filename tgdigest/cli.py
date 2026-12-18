@@ -266,15 +266,17 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     Plain mode shares digest formatting ([#id | author | local timestamp] — author omitted on
     legacy NULL-sender rows, blank line between posts). Markdown mode adds structure for
     glow/less: an H1 channel header and a bare `### <id>` heading per post with an italic
-    author·timestamp line — the same shape as digest appendix entries; post text is passed
-    through verbatim (channels already contain Markdown — rendering it is the point), never escaped.
+    author·timestamp line (replies render as `author → [#target](#target)` when the replied
+    post is in this same output) — the very shape digests append as their posts section, via
+    the shared digest.posts_markdown renderer; post text is passed through verbatim (channels
+    already contain Markdown — rendering it is the point), never escaped.
 
     Whole-channel views of forum-shaped data are grouped by topic stamp: a "No topic" section
     first, then one section per topic ordered by earliest post (`--- Topic: <label> ---` in
     plain mode, an H2 heading in markdown). Titles come from the cached topics table (pure-DB);
     uncached topics show `#<tid>`. Non-forum channels and topic-scoped views stay flat.
     """
-    from .digest import _format_date, _row_reply_to, _row_sender_id, author_label, channel_sender_row, forum_sections, post_line
+    from .digest import _row_sender_id, channel_sender_row, forum_sections, post_line, posts_markdown
 
     by_id, by_user = _snapshot(store)
     # keyed by (tg_id, topic) so `-c chan/5 -c chan/109` shows two scopes of one group;
@@ -335,32 +337,12 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             sections = forum_sections(kept, titles)
 
         if markdown:
-            # Same entry shape as digest appendix entries: a bare-`### <id>` heading (an
-            # anchor target), an italic author·timestamp line, then verbatim text — both
-            # outputs stay consistent. Topic groups get H2 headings above the entries;
-            # anchors are untouched (bare-id slugs don't care about higher headings).
-            # Reply attribution rides on the author (`author → [#target](#target)`): the target
-            # linkifies only when that post is rendered in this same output (its `### <id>`
-            # anchor exists); orphans stay bare text, mirroring prompt/plain rendering.
-            kept_ids = {int(r["message_id"]) for r in kept}
-
-            def block(r):
-                sid = _row_sender_id(r)
-                lab = author_label(senders.get(sid), sid) if sid is not None else None
-                reply = _row_reply_to(r)
-                who = lab
-                if lab and reply is not None:
-                    target = f"[#{reply}](#{reply})" if reply in kept_ids else f"#{reply}"
-                    who = f"{lab} → {target}"
-                stamp = f"{who} · {_format_date(r['date'])}" if who else _format_date(r["date"])
-                return f"### {r['message_id']}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}"
-
+            # Shared renderer with the digest's appended posts section (digest.posts_markdown):
+            # bare-`### <id>` headings (anchor targets), italic author·reply·timestamp lines,
+            # verbatim text; topic groups get H2 headings. Reply-target anchors resolve against
+            # this rendered set — orphans stay bare, mirroring prompt/plain rendering.
             print(f"# {head}")
-            if sections:
-                parts = [f"## Topic: {lab}\n\n" + "\n\n".join(block(r) for r in grp) for lab, grp in sections]
-                print("\n\n".join(parts))  # headings delimit posts and topics; no --- separators needed
-            else:
-                print("\n\n".join(block(r) for r in kept))
+            print(posts_markdown(kept, senders, sections))  # headings delimit posts/topics; no --- separators
         else:
             if sections:
                 parts = [f"--- Topic: {lab} ---\n\n" + "\n\n".join(post_line(r, 0, senders) for r in grp) for lab, grp in sections]
