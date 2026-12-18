@@ -31,6 +31,7 @@ class FetchResult:
     new_posts: int
     forum_topics: int = 0        # topics cached for this run (0 when the chat is not a forum)
     thread_stamped: int = 0      # posts mapped to a topic during this run
+    senders_cached: int = 0      # sender identities newly added to the users cache this run
 
 
 _URL_PREFIXES = ("http://", "https://")
@@ -92,6 +93,21 @@ def normalize_channel_spec(spec: int | str) -> int | str:
     if s.isdigit():
         return int(s)
     return s
+
+
+def _sender_peer_id(sid: int) -> int:
+    """Normalize a message sender id to the internal peer form used everywhere else.
+
+    Telethon reports channel/megagroup senders in the external `-100…` form clients show; the
+    same mapping `normalize_channel_spec` applies to specs turns it into the internal peer id, so
+    host-chat exclusion, users-cache keys and renderer joins all agree with `channels.tg_id`.
+    Plain user ids (and anything unexpected) pass through untouched.
+    """
+    if sid < 0:
+        s = str(sid)
+        if s.startswith("-100") and s[4:].isdigit():
+            return int(s[4:])
+    return sid
 
 
 def _iso_utc(value: dt.datetime | None) -> str:
@@ -319,10 +335,54 @@ async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[t
     return len(topics), stamped
 
 
-async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> tuple[int, int, int]:
+async def _resolve_senders(client, store: Store, sender_ids) -> int:
+    """Resolve poster peer ids to cached display identities; returns count newly added.
+
+    Only ids missing from the users cache are queried (GetUsers takes <=200 peers per call), so
+    repeat fetches of a group cost zero extra RPCs. Cached rows are never refreshed — accepted
+    staleness keeps attribution cheap forever. A failing chunk warns on stderr and stays
+    unresolved: those posts simply render unknown(<id>) until a later window re-fetch retries.
+    """
+    known = store.cached_sender_ids(sender_ids)
+    missing = sorted(sid for sid in set(sender_ids) if sid not in known)
+    if not missing:
+        return 0
+
+    from telethon.tl.functions.users import GetUsersRequest  # lazy heavy dep, per convention
+
+    now = _iso_utc(dt.datetime.now(dt.timezone.utc))
+    rows: list[tuple[int, str | None, str | None, str | None, str | None, str]] = []
+    for i in range(0, len(missing), 200):
+        chunk = missing[i : i + 200]
+        try:
+            found = await client(GetUsersRequest(id=chunk))
+        except Exception as exc:  # noqa: BLE001 — best-effort attribution must not sink the download
+            print(
+                f"warning: could not resolve {len(chunk)} sender id(s) ({exc}) — those posts show "
+                "no author name until a later fetch retries",
+                file=sys.stderr,
+            )
+            continue
+        for u in found:  # User / Channel / Chat — getattr defaults cover every entity shape
+            rows.append((
+                int(u.id),
+                getattr(u, "username", None) or None,
+                getattr(u, "first_name", None) or None,
+                getattr(u, "last_name", None) or None,
+                getattr(u, "title", None) or None,
+                now,
+            ))
+    return store.cache_senders(rows) if rows else 0
+
+
+async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> tuple[int, int, int, int]:
     """Pull messages via iter_messages, upsert them, stamp fetch time; forum posts get their
-    topic stamped. Returns (new_posts, topics_cached, posts_stamped)."""
+    topic stamped and every post its sender recorded. Returns (new_posts, topics_cached,
+    posts_stamped, senders_cached)."""
     items: list[tuple[int, str, str, str | None, int | None]] = []
+    # Poster peer ids kept parallel to items rather than a 6th tuple slot, so the forum-stamping
+    # code stays untouched; messages without a sender simply have no entry here.
+    sender_of: dict[int, int] = {}
     # Telethon compares message ids against min_id locally and does NOT accept None;
     # 0 is its "no lower bound" sentinel (message ids start at 1). limit=None means
     # unlimited (RequestIter normalizes it to infinity), which we rely on for the
@@ -330,21 +390,34 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     async for msg in client.iter_messages(entity, min_id=min_id or 0, limit=limit):
         if getattr(msg, "id", None) is None:  # defensive: skip non-message items
             continue
+        mid = int(msg.id)
         items.append((
-            int(msg.id),
+            mid,
             _iso_utc(getattr(msg, "date", None)),
             _message_text(msg),
             _raw_json(msg),
             getattr(msg, "reply_to_msg_id", None) or None,  # forum reply-chain link (or general chat: NULL)
         ))
+        sid = getattr(msg, "sender_id", None) or None  # 0/absent → no attribution possible
+        if sid is not None:
+            sender_of[mid] = _sender_peer_id(int(sid))
 
     items.sort(key=lambda t: t[0])
     new = store.insert_posts(tg_id, [(mid, date_iso, text, raw) for mid, date_iso, text, raw, _rep in items]) if items else 0
     topics_cached, stamped = await _stamp_threads(client, entity, store, tg_id, items) if items else (0, 0)
+    senders_cached = 0
+    if sender_of:
+        # Stamp every downloaded message — including rows stored by earlier runs (heals NULL
+        # senders on window re-fetch) — then resolve names only for ids never seen before.
+        store.record_senders(tg_id, list(sender_of.items()))
+        # The host chat's own id is excluded: broadcast-channel posts (and anonymous-admin forum
+        # posts) are authored by the channel itself. GetUsers cannot fetch channel peers at all,
+        # and its identity already lives in the channels table — renderers inject it from there.
+        senders_cached = await _resolve_senders(client, store, set(sender_of.values()) - {tg_id})
     # Record fetch time even when nothing new arrived — summarize() uses this to
     # decide whether a channel's data can be trusted for a past period.
     store.touch_fetched(tg_id, _iso_utc(dt.datetime.now(dt.timezone.utc)))
-    return new, topics_cached, stamped
+    return new, topics_cached, stamped, senders_cached
 
 
 async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -357,8 +430,8 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
     store.add_channel(tg_id, username, title)
 
     limit = settings.digest.fetch_limit  # 0 means unlimited window
-    new, topics_cached, stamped = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped)
+    new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
 
 
 async def update_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -380,8 +453,8 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
             f"`tgdigest fetch -c <spec>` (update only catches up channels you already have)"
         )
 
-    new, topics_cached, stamped = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped)
+    new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
 
 
 async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):
@@ -413,6 +486,8 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
         line = f"  {name}: +{result.new_posts} new post(s)"
         if result.forum_topics or result.thread_stamped:
             line += f" · forum: {result.forum_topics} topic(s), {result.thread_stamped} post(s) stamped"
+        if result.senders_cached:
+            line += f" · senders: {result.senders_cached} resolved"
         print(line, flush=True)
     return results, failures
 

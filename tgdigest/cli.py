@@ -263,13 +263,13 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     posts are skipped (stored but never shown, like in digests) and counted in the
     header so nothing hides silently.
 
-    Plain mode shares digest formatting ([#id | local timestamp], blank line between
-    posts). Markdown mode adds structure for glow/less: an H1 channel header and a bare
-    `### <id>` heading per post with an italic timestamp line — the same shape as digest
-    appendix entries; post text is passed through verbatim (channels already contain
-    Markdown — rendering it is the point), never escaped.
+    Plain mode shares digest formatting ([#id | author | local timestamp] — author omitted on
+    legacy NULL-sender rows, blank line between posts). Markdown mode adds structure for
+    glow/less: an H1 channel header and a bare `### <id>` heading per post with an italic
+    author·timestamp line — the same shape as digest appendix entries; post text is passed
+    through verbatim (channels already contain Markdown — rendering it is the point), never escaped.
     """
-    from .digest import _format_date, post_line
+    from .digest import _format_date, _row_sender_id, author_label, channel_sender_row, post_line
 
     by_id, by_user = _snapshot(store)
     # keyed by (tg_id, topic) so `-c chan/5 -c chan/109` shows two scopes of one group;
@@ -311,19 +311,30 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         if skipped:
             head += f" · {skipped} media-only skipped"
 
+        # Author identities come from the users cache only (pure-DB, never network); unresolved
+        # senders render unknown(<id>), legacy NULL senders omit the author entirely. Posts whose
+        # sender is the host chat itself (broadcast channels, anonymous admins) are labeled from
+        # the stored channel row — fetch excludes that id from GetUsers resolution by design.
+        sids = {sid for r in kept if (sid := _row_sender_id(r)) is not None}
+        senders = store.sender_rows(sids) if sids else {}
+        if tg_id in sids:
+            senders[tg_id] = channel_sender_row(row["username"], row["title"])
+
         if markdown:
             # Same entry shape as digest appendix entries: a bare-`### <id>` heading (an
-            # anchor target), an italic timestamp line, then verbatim text — both outputs
-            # stay consistent.
-            blocks = [
-                f"### {r['message_id']}\n\n*{_format_date(r['date'])}*\n\n{(r['text'] or '').strip()}"
-                for r in kept
-            ]
+            # anchor target), an italic author·timestamp line, then verbatim text — both
+            # outputs stay consistent.
+            blocks = []
+            for r in kept:
+                sid = _row_sender_id(r)
+                lab = author_label(senders.get(sid), sid) if sid is not None else None
+                stamp = f"{lab} · {_format_date(r['date'])}" if lab else _format_date(r["date"])
+                blocks.append(f"### {r['message_id']}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}")
             print(f"# {head}")
             print("\n\n".join(blocks))  # headings delimit posts; no --- separators needed
         else:
-            # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
-            blocks = [post_line(r, 0) for r in kept]
+            # post_line(row, 0, senders): no truncation — per_post_char_limit is a prompt knob, not a reading one.
+            blocks = [post_line(r, 0, senders) for r in kept]
             print(head)
             print("\n\n".join(blocks))  # blank line between posts so each [#id | ...] starts fresh
         print()

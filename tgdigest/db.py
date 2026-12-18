@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS posts (
     raw_json      TEXT,                     -- full Telegram payload, for future use
     reply_to_msg_id INTEGER,                -- parent message id (forum reply-chain link); NULL = top-level/general
     thread_id     INTEGER,                  -- forum topic this post belongs to; NULL = no topic
+    sender_id     INTEGER,                  -- peer id of the poster (users table cache); NULL = unresolved/not fetched yet
     UNIQUE(channel_tg_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_posts_channel_date ON posts(channel_tg_id, date);
@@ -39,6 +40,20 @@ CREATE TABLE IF NOT EXISTS topics (
     closed      INTEGER NOT NULL DEFAULT 0,
     fetched_at  TEXT,                       -- ISO-8601 UTC of the last live enumeration
     PRIMARY KEY (tg_id, topic_id)
+);
+
+-- Sender identities resolved from message metadata via GetUsers. Global cache: senders are
+-- Telegram entities shared across chats, so one row per peer id serves every channel. Rows are
+-- cached once and never refreshed (stale by design — keeps repeat fetches at zero extra RPCs);
+-- posts with NULL sender_id simply render without an author segment. No FK from posts.sender_id:
+-- a deleted or unresolvable sender must never orphan stored posts (same rationale as thread_id).
+CREATE TABLE IF NOT EXISTS users (
+    tg_id       INTEGER PRIMARY KEY,        -- the peer id exactly as it appears in messages.sender_id
+    username    TEXT,                       -- bare handle without @; may be freed and reused after deletion
+    first_name  TEXT,
+    last_name   TEXT,
+    title       TEXT,                       -- channel/chat title when the sender is not a plain user
+    fetched_at  TEXT                        -- ISO-8601 UTC when this identity was resolved
 );
 
 -- The old digest_state (watermark) table was removed when summarize() moved to
@@ -56,6 +71,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE posts ADD COLUMN reply_to_msg_id INTEGER")
     if "thread_id" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN thread_id INTEGER")
+    if "sender_id" not in post_cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN sender_id INTEGER")
     # Thread index lives here (not in SCHEMA): on legacy databases the column is added by the
     # ALTERs above, so an index created earlier would reference a missing column. Idempotent.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(channel_tg_id, thread_id)")
@@ -168,7 +185,7 @@ class Store:
         `thread_id` restricts to one forum topic (posts without that stamp are excluded);
         None means the whole channel, which includes untopic'd posts.
         """
-        sql = "SELECT message_id, date, text FROM posts WHERE channel_tg_id = ? AND date >= ? AND date < ?"
+        sql = "SELECT message_id, date, text, sender_id FROM posts WHERE channel_tg_id = ? AND date >= ? AND date < ?"
         params: list = [tg_id, start_iso, end_iso]
         if thread_id is not None:
             sql += " AND thread_id = ?"
@@ -178,7 +195,7 @@ class Store:
     def channel_posts(self, tg_id: int, thread_id: int | None = None) -> list[sqlite3.Row]:
         """Every stored post of one channel (optionally one forum topic), oldest first —
         the `view` command's source."""
-        sql = "SELECT message_id, date, text FROM posts WHERE channel_tg_id = ?"
+        sql = "SELECT message_id, date, text, sender_id FROM posts WHERE channel_tg_id = ?"
         params: list = [tg_id]
         if thread_id is not None:
             sql += " AND thread_id = ?"
@@ -256,6 +273,69 @@ class Store:
             "WHERE channel_tg_id = ? AND message_id = ? "
             "AND (reply_to_msg_id IS NOT ? OR (thread_id IS NULL AND ? IS NOT NULL))",
             [(rep, thr, tg_id, mid, rep, thr) for mid, rep, thr in stamps],
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
+
+    # -- senders -------------------------------------------------------------------
+
+    def cache_senders(
+        self, users: Sequence[tuple[int, str | None, str | None, str | None, str | None, str]]
+    ) -> int:
+        """Insert resolved sender identities; existing rows are never touched. Returns newly inserted count.
+
+        Cache-once by design (skip-if-exists keeps repeat fetches at zero extra RPCs): a cached
+        handle survives later renames/deletions on Telegram's side — accepted staleness. Each item
+        is (tg_id, username, first_name, last_name, title, fetched_at_iso). No `deleted` column:
+        label logic only needs the names the API returns ("Deleted Account" flows through the
+        generic path; empty names land in the unknown(<id>) fallback).
+        """
+        before = self._conn.total_changes
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO users (tg_id, username, first_name, last_name, title, fetched_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(uid, uname, first, last, title, fetched_at) for uid, uname, first, last, title, fetched_at in users],
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
+
+    def cached_sender_ids(self, sender_ids) -> set[int]:
+        """Which of the given peer ids already have a cached identity (chunked IN-query)."""
+        found: set[int] = set()
+        ids = [int(s) for s in sender_ids if s]
+        for i in range(0, len(ids), 500):  # chunk to stay under SQLite's variable limit
+            chunk = ids[i : i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(f"SELECT tg_id FROM users WHERE tg_id IN ({placeholders})", chunk).fetchall()
+            found.update(int(r["tg_id"]) for r in rows)
+        return found
+
+    def sender_rows(self, sender_ids) -> dict[int, sqlite3.Row]:
+        """Cached identity rows for the given peer ids — the read-time source for author labels."""
+        result: dict[int, sqlite3.Row] = {}
+        ids = [int(s) for s in sender_ids if s]
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT tg_id, username, first_name, last_name, title FROM users WHERE tg_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                result[int(r["tg_id"])] = r
+        return result
+
+    def record_senders(self, tg_id: int, senders: Sequence[tuple[int, int]]) -> int:
+        """Stamp posts.sender_id from freshly downloaded messages. Returns rows changed (newly stamped/healed).
+
+        sender_id is immutable per message on Telegram's side, so this is a plain overwrite; the
+        null-safe WHERE skips identical values — window re-fetches heal legacy NULL senders in one
+        pass without touching unchanged rows.
+        """
+        before = self._conn.total_changes
+        self._conn.executemany(
+            "UPDATE posts SET sender_id = ? WHERE channel_tg_id = ? AND message_id = ? AND sender_id IS NOT ?",
+            [(sid, tg_id, mid, sid) for mid, sid in senders],
         )
         self._conn.commit()
         return self._conn.total_changes - before

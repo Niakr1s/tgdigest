@@ -15,8 +15,13 @@ SUMMARIZE_SYSTEM_PROMPT = """\
 You are a news-digest assistant. You receive posts from one Telegram channel in
 chronological order, each formatted as:
 
-[#<message_id> | <YYYY-MM-DD HH:MM local>]
+[#<message_id> | <author> | <YYYY-MM-DD HH:MM local>]   (the author field may be absent)
 <post text>
+
+The author appears as `<name>(<telegram id>)` — a username, display name, or channel
+title. In broadcast channels every post is written by the channel itself; do not treat
+that repetition as multiple speakers. Rows without an author are legacy entries with no
+attribution recorded.
 
 Write a concise Markdown digest for a reader who has not seen the channel and
 wants to know what happened. Rules:
@@ -103,16 +108,58 @@ def _format_date(iso: str) -> str:
     return value.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def post_line(row, per_post_char_limit: int) -> str:
+def author_label(user_row, sender_id: int | None) -> str | None:
+    """Render a post's poster as `name(<tg id>)` — e.g. `durov(777000)` or `Ivan Petrov(123456)`.
+
+    Shared by the prompt lines, digest appendix and `view -M`, so every surface shows the same
+    attribution. Priority: username > full name > channel/chat title; unresolved peers (fetch-time
+    RPC failure leaves them uncached) land in the terminal `unknown(<id>)` fallback, while a NULL
+    sender_id (legacy rows stamped before this feature) returns None and callers drop the author
+    segment entirely. Deleted accounts simply keep whatever name Telegram returned — cached
+    identities are stale by design (see Store.cache_senders). Channel senders get the same
+    treatment as users; broadcast-channel repetition is a prompt concern, not a formatting one.
+    """
+    if sender_id is None:
+        return None
+    username = first_name = last_name = title = None
+    if user_row is not None:
+        username, first_name, last_name, title = user_row["username"], user_row["first_name"], user_row["last_name"], user_row["title"]
+    name = username or " ".join(x for x in (first_name, last_name) if x).strip() or (title or "").strip()
+    return f"{name}({sender_id})" if name else f"unknown({sender_id})"
+
+
+def channel_sender_row(username: str | None, title: str | None) -> dict:
+    """Pseudo users-cache row for the host chat itself — broadcast-channel posts and anonymous
+    forum admins are authored by their own channel/chat. GetUsers cannot fetch channel peers, but
+    no RPC is needed either: the identity already lives in `channels`. Same shape `author_label`
+    reads from a cached row (username wins over title, exactly like any other sender)."""
+    return {"username": username, "first_name": None, "last_name": None, "title": title}
+
+
+def _row_sender_id(row):
+    """posts.sender_id of a queried row, or None when the row shape predates the column."""
+    return row["sender_id"] if "sender_id" in row.keys() else None
+
+
+def post_line(row, per_post_char_limit: int, senders=None) -> str:
+    """One entry line: `[#id | author | timestamp]` (+ text). The author segment is omitted for
+    legacy NULL-sender rows; unresolved stamped senders show `unknown(<id>)`. `senders` maps peer
+    ids to users-cache rows (Store.sender_rows); pass None when attribution is unavailable."""
     text = (row["text"] or "").strip()
     if per_post_char_limit > 0 and len(text) > per_post_char_limit:
         text = text[:per_post_char_limit].rstrip() + " …[truncated]"
-    return f"[#{row['message_id']} | {_format_date(row['date'])}]\n{text}"
+    parts = [f"#{row['message_id']}"]
+    sid = _row_sender_id(row)
+    label = author_label((senders or {}).get(sid), sid) if sid is not None else None
+    if label:
+        parts.append(label)
+    parts.append(_format_date(row["date"]))
+    return f"[{' | '.join(parts)}]\n{text}"
 
 
-def _posts_user_content(channel_label: str, rows, per_post_char_limit: int) -> str:
+def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, senders=None) -> str:
     header = f"Channel: {channel_label}\nPosts ({len(rows)}), chronological:\n\n"
-    body = "\n\n".join(post_line(r, per_post_char_limit) for r in rows)
+    body = "\n\n".join(post_line(r, per_post_char_limit, senders) for r in rows)
     return header + body
 
 
@@ -175,18 +222,22 @@ def _linkify_refs(body: str, valid_ids: set[int]) -> str:
     return _REF_RE.sub(repl, body)
 
 
-def _posts_appendix(cited_rows, total_text_posts: int) -> str:
+def _posts_appendix(cited_rows, total_text_posts: int, senders=None) -> str:
     """Full text of the posts *cited in the summary*, oldest first — the digest's source appendix.
 
     Posts the model didn't cite get no entry by design (the summary is the product; uncited
     full texts would bloat it). Each entry is a `### <id>` heading (the anchor citations link
-    to), an italic timestamp line, then the verbatim text. No truncation (per_post_char_limit
-    is a prompt knob) and no media-only posts (they never reach the LLM either).
+    to), an italic author·timestamp line (author omitted for legacy NULL-sender rows), then the
+    verbatim text. No truncation (per_post_char_limit is a prompt knob) and no media-only posts
+    (they never reach the LLM either).
     """
     blocks = []
     for r in cited_rows:
         mid = int(r["message_id"])
-        blocks.append(f"### {mid}\n\n*{_format_date(r['date'])}*\n\n{(r['text'] or '').strip()}")
+        sid = _row_sender_id(r)
+        label = author_label((senders or {}).get(sid), sid) if sid is not None else None
+        stamp = f"{label} · {_format_date(r['date'])}" if label else _format_date(r["date"])
+        blocks.append(f"### {mid}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}")
     return f"## Cited Posts ({len(cited_rows)} of {total_text_posts})\n\n" + "\n\n".join(blocks)
 
 
@@ -229,10 +280,19 @@ def summarize_channel(
         print(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
+    # Resolve author identities once per run (pure-DB cache lookups; no network here). Unresolved
+    # senders simply render unknown(<id>) in prompt lines and appendix entries. Posts authored by
+    # the host chat itself (broadcast channels, anonymous admins) get its stored identity instead —
+    # fetch never sends that id to GetUsers, so it is absent from the users cache by design.
+    sender_ids = {sid for r in rows if (sid := _row_sender_id(r)) is not None}
+    senders = store.sender_rows(sender_ids) if sender_ids else {}
+    if tg_id in sender_ids:
+        senders[tg_id] = channel_sender_row(username, title)
+
     body = _chat(
         settings,
         SUMMARIZE_SYSTEM_PROMPT,
-        _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit),
+        _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders),
     )
     # only posts the model actually cited earn an appendix entry; links point at exactly those
     cited_ids = _cited_ids(body) & {int(r["message_id"]) for r in rows_with_text}
@@ -263,7 +323,7 @@ def summarize_channel(
     )
     if cited_ids:
         cited_rows = [r for r in rows_with_text if int(r["message_id"]) in cited_ids]
-        appendix = _posts_appendix(cited_rows, len(rows_with_text))
+        appendix = _posts_appendix(cited_rows, len(rows_with_text), senders)
         text = header + body.rstrip() + "\n\n---\n\n" + appendix + "\n"
     else:
         print(f"[{scope_label}] summary cites no post ids — appendix omitted")
