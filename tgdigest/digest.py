@@ -122,33 +122,20 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int) -> s
 _REF_RE = re.compile(r"\((#\d+(?:\s*,\s*#\d+)*)\)|([\(\[])#(\d+)([\)\]])")
 
 
-def _heading_slug(mid: int, iso_date: str) -> str:
-    """GitHub-style anchor for a `### <id> | <timestamp>` heading.
-
-    GFM slugs lowercase the text, drop everything that isn't a letter/digit/space/hyphen,
-    then convert each space to a hyphen — so "35383 | 2026-12-17 07:56" becomes
-    "35383--2026-12-17-0756" (the pipe and colon vanish; their flanking spaces each turn
-    into a hyphen). Our headings only ever contain digits, "-", space, "|" and ":".
-    """
-    cleaned = re.sub(r"[^0-9a-z -]", "", f"{mid} | {_format_date(iso_date)}")
-    return cleaned.replace(" ", "-")
-
-
-def _linkify_refs(body: str, valid_slugs: dict[int, str]) -> str:
+def _linkify_refs(body: str, valid_ids: set[int]) -> str:
     """Deterministically turn id citations into in-file anchor links.
 
-    Links point at the appendix heading for that post (`### <id> | <ts>` → its GFM slug,
-    see _heading_slug), so clicking a reference jumps to the post's text inside this same
-    file — no external URLs, and username-less channels get clickable refs too. Slugs
-    follow GitHub's rules; renderers that slug differently may miss the fragment. The
-    model never writes links: only ids present in this period are linked; everything else
-    (invented, out-of-period, media-only) stays verbatim-bare, even inside groups. Single
-    re.sub pass, so generated links are never rescanned.
+    Links point at the appendix heading for that post (`### <id>` — a bare-digit heading
+    slugs to exactly `#<id>` in every GFM renderer, so the fragment can't drift), and
+    clicking a reference jumps to the post's text inside this same file: no external URLs,
+    and username-less channels get clickable refs too. The model never writes links: only
+    ids present in this period are linked; everything else (invented, out-of-period,
+    media-only) stays verbatim-bare, even inside groups. Single re.sub pass, so generated
+    links are never rescanned.
     """
 
     def link(mid: int) -> str:
-        slug = valid_slugs.get(mid)
-        return f"[#{mid}](#{slug})" if slug is not None else f"#{mid}"
+        return f"[#{mid}](#{mid})" if mid in valid_ids else f"#{mid}"
 
     def repl(m: re.Match) -> str:
         group = m.group(1)
@@ -159,7 +146,7 @@ def _linkify_refs(body: str, valid_slugs: dict[int, str]) -> str:
         if (open_d, close_d) not in (("(", ")"), ("[", "]")):  # mismatched junk like "(#1]"
             return m.group(0)
         mid = int(m.group(3))
-        if mid not in valid_slugs:
+        if mid not in valid_ids:
             return m.group(0)  # unknown id — keep the citation exactly as written
         linked = link(mid)
         # (#123) keeps its parentheses around the link; [#123] becomes the link itself.
@@ -171,14 +158,14 @@ def _linkify_refs(body: str, valid_slugs: dict[int, str]) -> str:
 def _posts_appendix(rows_with_text) -> str:
     """Full text of every post in the period, oldest first — the digest's source appendix.
 
-    Each entry is a `### <id> | <timestamp>` heading; body citations link to its GFM slug
-    (see _heading_slug). No truncation (per_post_char_limit is a prompt knob) and no
-    media-only posts (they never reach the LLM either).
+    Each entry is a `### <id>` heading (the anchor body citations link to), an italic
+    timestamp line, then the verbatim text. No truncation (per_post_char_limit is a prompt
+    knob) and no media-only posts (they never reach the LLM either).
     """
     blocks = []
     for r in rows_with_text:
         mid = int(r["message_id"])
-        blocks.append(f"### {mid} | {_format_date(r['date'])}\n\n{(r['text'] or '').strip()}")
+        blocks.append(f"### {mid}\n\n*{_format_date(r['date'])}*\n\n{(r['text'] or '').strip()}")
     return f"## Posts ({len(rows_with_text)})\n\n" + "\n\n".join(blocks)
 
 
@@ -215,9 +202,9 @@ def summarize_channel(
         SUMMARIZE_SYSTEM_PROMPT,
         _posts_user_content(display_title, rows_with_text, settings.digest.per_post_char_limit),
     )
-    # id -> GFM slug of its appendix heading (`### <id> | <ts>`), so citations link in-file
-    valid_slugs = {int(r["message_id"]): _heading_slug(int(r["message_id"]), r["date"]) for r in rows_with_text}
-    body = _linkify_refs(body, valid_slugs)
+    # ids present in this period's text posts — the only ones citations may link to
+    valid_ids = {int(r["message_id"]) for r in rows_with_text}
+    body = _linkify_refs(body, valid_ids)
 
     # -- write output file ------------------------------------------------------
     run_now = dt.datetime.now(dt.timezone.utc)

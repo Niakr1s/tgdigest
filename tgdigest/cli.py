@@ -59,8 +59,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     view.add_argument(
         "-M", "--markdown", action="store_true",
-        help="render as Markdown (H1 channel header, '### id | timestamp' post headings) for glow/less; "
-             "post text is passed through verbatim, never escaped",
+        help="render as Markdown (H1 channel header, '### <id>' post headings with italic "
+             "timestamp) for glow/less; post text is passed through verbatim, never escaped",
     )
 
     summarize = sub.add_parser(
@@ -175,10 +175,10 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     never shown, like in digests) and counted in the header so nothing hides silently.
 
     Plain mode shares digest formatting ([#id | local timestamp], blank line between
-    posts). Markdown mode adds structure for glow/less: an H1 channel header and a
-    `### <id> | <timestamp>` heading per post — the same shape as digest appendix
-    entries; post text is passed through verbatim (channels already contain Markdown —
-    rendering it is the point), never escaped.
+    posts). Markdown mode adds structure for glow/less: an H1 channel header and a bare
+    `### <id>` heading per post with an italic timestamp line — the same shape as digest
+    appendix entries; post text is passed through verbatim (channels already contain
+    Markdown — rendering it is the point), never escaped.
     """
     from .digest import _format_date, post_line
 
@@ -216,10 +216,11 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             head += f" · {skipped} media-only skipped"
 
         if markdown:
-            # Same entry shape as digest appendix entries: a `### <id> | <ts>` heading,
-            # so both outputs stay consistent and headings double as anchor targets.
+            # Same entry shape as digest appendix entries: a bare-`### <id>` heading (an
+            # anchor target), an italic timestamp line, then verbatim text — both outputs
+            # stay consistent.
             blocks = [
-                f"### {r['message_id']} | {_format_date(r['date'])}\n\n{(r['text'] or '').strip()}"
+                f"### {r['message_id']}\n\n*{_format_date(r['date'])}*\n\n{(r['text'] or '').strip()}"
                 for r in kept
             ]
             print(f"# {head}")
