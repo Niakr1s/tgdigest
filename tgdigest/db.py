@@ -183,9 +183,10 @@ class Store:
         """Posts with start_iso <= date < end_iso (UTC ISO strings), oldest first.
 
         `thread_id` restricts to one forum topic (posts without that stamp are excluded);
-        None means the whole channel, which includes untopic'd posts.
+        None means the whole channel, which includes untopic'd posts. Rows carry thread_id so
+        callers can group whole-channel results by topic without another query.
         """
-        sql = "SELECT message_id, date, text, sender_id FROM posts WHERE channel_tg_id = ? AND date >= ? AND date < ?"
+        sql = "SELECT message_id, date, text, sender_id, thread_id FROM posts WHERE channel_tg_id = ? AND date >= ? AND date < ?"
         params: list = [tg_id, start_iso, end_iso]
         if thread_id is not None:
             sql += " AND thread_id = ?"
@@ -195,7 +196,7 @@ class Store:
     def channel_posts(self, tg_id: int, thread_id: int | None = None) -> list[sqlite3.Row]:
         """Every stored post of one channel (optionally one forum topic), oldest first —
         the `view` command's source."""
-        sql = "SELECT message_id, date, text, sender_id FROM posts WHERE channel_tg_id = ?"
+        sql = "SELECT message_id, date, text, sender_id, thread_id FROM posts WHERE channel_tg_id = ?"
         params: list = [tg_id]
         if thread_id is not None:
             sql += " AND thread_id = ?"

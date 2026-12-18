@@ -268,8 +268,13 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     glow/less: an H1 channel header and a bare `### <id>` heading per post with an italic
     author·timestamp line — the same shape as digest appendix entries; post text is passed
     through verbatim (channels already contain Markdown — rendering it is the point), never escaped.
+
+    Whole-channel views of forum-shaped data are grouped by topic stamp: a "No topic" section
+    first, then one section per topic ordered by earliest post (`--- Topic: <label> ---` in
+    plain mode, an H2 heading in markdown). Titles come from the cached topics table (pure-DB);
+    uncached topics show `#<tid>`. Non-forum channels and topic-scoped views stay flat.
     """
-    from .digest import _format_date, _row_sender_id, author_label, channel_sender_row, post_line
+    from .digest import _format_date, _row_sender_id, author_label, channel_sender_row, forum_sections, post_line
 
     by_id, by_user = _snapshot(store)
     # keyed by (tg_id, topic) so `-c chan/5 -c chan/109` shows two scopes of one group;
@@ -320,23 +325,41 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         if tg_id in sids:
             senders[tg_id] = channel_sender_row(row["username"], row["title"])
 
+        # Forum-shaped whole-channel views group posts by thread stamp — the same section order and
+        # labels the summarizer prompt uses (digest.forum_sections): "No topic" first, then topics
+        # ordered by earliest post. Titles come from the cached topics table (pure-DB). Non-forum
+        # channels and topic-scoped views stay flat/unchanged.
+        sections = None
+        if tid is None:
+            titles = {int(t["topic_id"]): t["title"] for t in store.list_topics(tg_id)}
+            sections = forum_sections(kept, titles)
+
         if markdown:
             # Same entry shape as digest appendix entries: a bare-`### <id>` heading (an
             # anchor target), an italic author·timestamp line, then verbatim text — both
-            # outputs stay consistent.
-            blocks = []
-            for r in kept:
+            # outputs stay consistent. Topic groups get H2 headings above the entries;
+            # anchors are untouched (bare-id slugs don't care about higher headings).
+            def block(r):
                 sid = _row_sender_id(r)
                 lab = author_label(senders.get(sid), sid) if sid is not None else None
                 stamp = f"{lab} · {_format_date(r['date'])}" if lab else _format_date(r["date"])
-                blocks.append(f"### {r['message_id']}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}")
+                return f"### {r['message_id']}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}"
+
             print(f"# {head}")
-            print("\n\n".join(blocks))  # headings delimit posts; no --- separators needed
+            if sections:
+                parts = [f"## Topic: {lab}\n\n" + "\n\n".join(block(r) for r in grp) for lab, grp in sections]
+                print("\n\n".join(parts))  # headings delimit posts and topics; no --- separators needed
+            else:
+                print("\n\n".join(block(r) for r in kept))
         else:
-            # post_line(row, 0, senders): no truncation — per_post_char_limit is a prompt knob, not a reading one.
-            blocks = [post_line(r, 0, senders) for r in kept]
+            if sections:
+                parts = [f"--- Topic: {lab} ---\n\n" + "\n\n".join(post_line(r, 0, senders) for r in grp) for lab, grp in sections]
+                body = "\n\n".join(parts)
+            else:
+                # post_line(row, 0, senders): no truncation — per_post_char_limit is a prompt knob, not a reading one.
+                body = "\n\n".join(post_line(r, 0, senders) for r in kept)
             print(head)
-            print("\n\n".join(blocks))  # blank line between posts so each [#id | ...] starts fresh
+            print(body)  # blank line between posts so each [#id | ...] starts fresh
         print()
     return 0
 
@@ -392,8 +415,9 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     Specs may carry a `/TOPIC_ID` suffix to digest a single forum topic (thread-filtered);
     targets dedupe on (channel, topic), so the same group can be digested whole and per-topic
     in one run. Refreshing is always channel-level — one catch-up covers every spec of that
-    group. Whole-channel digests of stored forums end with a hint pointing at per-topic specs;
-    there is deliberately no `chan/general` pseudo-spec: NULL-thread posts only appear here.
+    group. Whole-channel digests of forum-shaped data get a topic-grouped prompt (see
+    summarize_channel); there is deliberately no `chan/general` pseudo-spec: NULL-thread posts
+    only appear here, as the leading "No topic" section.
     """
     from .digest import summarize_channel
     from .periods import is_stale
@@ -447,7 +471,6 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     seen_scopes: set[tuple[int, int | None]] = set()
     digested = 0
     failures = 0
-    whole_forum_targets: list[int] = []  # stored forums digested as a whole — hinted at the end
 
     def add_target(key: tuple[int, int | None], row) -> None:
         if key not in seen_scopes:
@@ -488,21 +511,10 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             )
             if path:
                 digested += 1
-                if tid is None and store.list_topics(tg_id):
-                    whole_forum_targets.append(tg_id)
         except Exception as exc:  # noqa: BLE001 — keep going with other targets
             failures += 1
             spec_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
             print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
-
-    for tg_id in dict.fromkeys(whole_forum_targets):  # dedupe, keep order
-        n = len(store.list_topics(tg_id))
-        chan_spec = next((str(r["username"] or r["tg_id"]) for r in by_id2.values() if int(r["tg_id"]) == tg_id), str(tg_id))
-        print(
-            f"note: id {tg_id} is a forum ({n} topic(s)) — this digest mixes all topics. "
-            f"Per-topic digests are available: `tgdigest topics -c {chan_spec}` lists them, then "
-            f"`summarize ... -c {chan_spec}/TOPIC_ID`"
-        )
 
     print(f"Done: {digested} digest(s) written, {failures} error(s).")
     return 1 if failures else 0

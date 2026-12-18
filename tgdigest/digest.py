@@ -12,8 +12,8 @@ from .db import Store
 from .periods import Period
 
 SUMMARIZE_SYSTEM_PROMPT = """\
-You are a news-digest assistant. You receive posts from one Telegram channel in
-chronological order, each formatted as:
+You are a news-digest assistant. You receive posts from one Telegram channel (usually in
+chronological order), each formatted as:
 
 [#<message_id> | <author> | <YYYY-MM-DD HH:MM local>]   (the author field may be absent)
 <post text>
@@ -27,6 +27,12 @@ Write a concise Markdown digest for a reader who has not seen the channel and
 wants to know what happened. Rules:
 - Group related posts under short thematic headings (## heading) or as bullets;
   if the posts are unrelated one-liners, keep them as bullets grouped loosely by topic.
+- When posts arrive in `--- Topic: ... ---` sections, the channel is a forum group with
+  threaded discussions ("topics"/subchats): organize the digest around those threads —
+  one heading per topic when there are several — and never blend unrelated topics into
+  a single narrative. The "No topic" section holds posts that belong to no thread; cover
+  them alongside whichever section fits best, or as their own short group. Sections are
+  ordered chronologically by first post, and posts within each are chronological.
 - Lead with the most important items; be factual — do not invent anything that is
   not in the posts.
 - Reference message ids sparingly in parentheses like (#123) so readers can locate
@@ -141,6 +147,39 @@ def _row_sender_id(row):
     return row["sender_id"] if "sender_id" in row.keys() else None
 
 
+def _row_thread_id(row):
+    """posts.thread_id of a queried row, or None when the row shape predates the column."""
+    return row["thread_id"] if "thread_id" in row.keys() else None
+
+
+def forum_sections(rows, topic_titles=None):
+    """Ordered display sections for forum-shaped rows: [(label, rows), ...], or None.
+
+    Shared by `view` and the summarizer prompt so both surfaces show the same structure. The
+    NULL-thread bucket comes first (labeled `No topic` — those posts belong to no live topic but
+    whole-channel listings must not drop them), then one section per topic ordered by its earliest
+    message id, keeping the reading flow chronological like flat output. Labels are `<title> (#<tid>)`
+    with titles from the cached topics table (pure-DB) and `#<tid>` when uncached/deleted — the same
+    fallback convention as topic-scoped specs. Returns None when no row carries a thread stamp, so
+    plain channels keep bit-for-bit flat output everywhere."""
+    if not any(_row_thread_id(r) is not None for r in rows):
+        return None
+    general = [r for r in rows if _row_thread_id(r) is None]
+    by_topic: dict[int, list] = {}
+    for r in rows:
+        tid = _row_thread_id(r)
+        if tid is not None:
+            by_topic.setdefault(int(tid), []).append(r)
+    # rows arrive oldest-first (both source queries ORDER BY message_id), so each group's first
+    # row sets its chronological sort key
+    sections = [("No topic", general)] if general else []
+    titles = topic_titles or {}
+    for tid, grp in sorted(by_topic.items(), key=lambda kv: int(kv[1][0]["message_id"])):
+        title = titles.get(tid)
+        sections.append((f"{title} (#{tid})" if title else f"#{tid}", grp))
+    return sections
+
+
 def post_line(row, per_post_char_limit: int, senders=None) -> str:
     """One entry line: `[#id | author | timestamp]` (+ text). The author segment is omitted for
     legacy NULL-sender rows; unresolved stamped senders show `unknown(<id>)`. `senders` maps peer
@@ -157,10 +196,19 @@ def post_line(row, per_post_char_limit: int, senders=None) -> str:
     return f"[{' | '.join(parts)}]\n{text}"
 
 
-def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, senders=None) -> str:
-    header = f"Channel: {channel_label}\nPosts ({len(rows)}), chronological:\n\n"
-    body = "\n\n".join(post_line(r, per_post_char_limit, senders) for r in rows)
-    return header + body
+def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, senders=None, sections=None) -> str:
+    """Prompt body. Flat (plain channel / single-topic run): `Channel:` header + chronological
+    lines. Forum-shaped whole-channel runs pass `sections` from forum_sections() and get the same
+    topic-grouped structure `view` prints — NULL bucket first, then topics by earliest post."""
+    if not sections:
+        header = f"Channel: {channel_label}\nPosts ({len(rows)}), chronological:\n\n"
+        return header + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in rows)
+    header = (
+        f"Channel: {channel_label}\nPosts ({len(rows)}), grouped by forum topic — sections below,"
+        " each chronological (posts with no topic stamp first):\n\n"
+    )
+    blocks = [f"--- Topic: {label} ---\n" + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in grp) for label, grp in sections]
+    return header + "\n\n".join(blocks)
 
 
 # Citations like (#123), [#123], or grouped "(#123, #456)" in LLM output. First alternative
@@ -259,6 +307,10 @@ def summarize_channel(
     same channel never collide. Everything else — citations, cited-only appendix, anchors —
     works verbatim: message ids are unique group-wide, so links resolve inside topic digests too.
 
+    Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
+    grouped by topic — NULL bucket first, then topics ordered by earliest post — and tell the
+    model to keep threads distinct; plain channels get the flat chronological prompt unchanged.
+
     Re-running overwrites the same file. The appendix holds only the posts cited in the
     summary — which ones those are depends on this run's model output, so re-runs can yield
     different appendix contents even for identical stored data. Returns the written path,
@@ -289,10 +341,22 @@ def summarize_channel(
     if tg_id in sender_ids:
         senders[tg_id] = channel_sender_row(username, title)
 
+    # Forum-shaped whole-channel runs group the prompt by topic stamp — the same structure `view`
+    # prints (NULL bucket first, then topics ordered by earliest post). Titles come from the cached
+    # topics table; uncached/deleted topics fall back to `#<tid>`. Topic-scoped runs stay flat, and
+    # plain channels get sections=None → bit-for-bit unchanged output. Everything here is pure-DB.
+    sections = None
+    n_topics = 0
+    if thread_id is None:
+        titles = {int(t["topic_id"]): t["title"] for t in store.list_topics(tg_id)}
+        sections = forum_sections(rows_with_text, titles)
+        if sections:
+            n_topics = len({int(_row_thread_id(r)) for r in rows_with_text if _row_thread_id(r) is not None})
+
     body = _chat(
         settings,
         SUMMARIZE_SYSTEM_PROMPT,
-        _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders),
+        _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
     )
     # only posts the model actually cited earn an appendix entry; links point at exactly those
     cited_ids = _cited_ids(body) & {int(r["message_id"]) for r in rows_with_text}
@@ -310,11 +374,14 @@ def summarize_channel(
     else:
         channel_line = f"- Channel: private chat, Telegram id {tg_id}"
     topic_line = f"- Topic: {topic_disp}\n" if thread_id is not None else ""
+    # whole-channel forum runs say how many threads the digest covers (NULL-bucket posts aren't a topic)
+    topics_line = f"- Topics in period: {n_topics}\n" if n_topics else ""
 
     header = (
         f"# {display_title} — digest\n\n"
         f"{channel_line}\n"
         + topic_line
+        + topics_line
         + f"- Posts in period: {len(rows)} "
         f"(message ids {rows[0]['message_id']}–{rows[-1]['message_id']})"
         + (f", skipped {skipped_empty} without text" if skipped_empty else "")
