@@ -35,7 +35,9 @@ def normalize_channel_spec(spec: int | str) -> int | str:
     """Accept `@username`, `https://t.me/username` or a numeric id; return a usable spec.
 
     Idempotent: already-normalized ints pass through unchanged (the CLI normalizes
-    specs up front and the fetch phase may normalize again).
+    specs up front and the fetch phase may normalize again). The external `-100<id>`
+    supergroup form shown by clients/exports becomes its internal peer-id int, so it
+    behaves exactly like a plain numeric channel id everywhere downstream.
     """
     if isinstance(spec, int):
         return spec
@@ -47,6 +49,8 @@ def normalize_channel_spec(spec: int | str) -> int | str:
     s = s.strip("/").split("/")[0].lstrip("@")
     if not s:
         raise ConfigError(f"invalid channel spec: {spec!r}")
+    if s.startswith("-100") and s[4:].isdigit():  # external supergroup id -> internal peer id
+        return int(s[4:])
     if s.isdigit():
         return int(s)
     return s
@@ -114,13 +118,47 @@ async def start_client(settings: Settings):
 
 
 async def resolve_channel(client, spec: int | str):
-    """Resolve a channel spec to a Channel/Chat entity."""
-    from telethon.tl.types import Channel, Chat
+    """Resolve a channel/chat spec to a Channel/Chat entity.
 
-    entity = await client.get_entity(spec)
-    if not isinstance(entity, (Channel, Chat)):
-        raise ConfigError(f"{spec!r} resolved to {type(entity).__name__}, not a channel/chat")
-    return entity
+    Numeric specs are ambiguous in Telegram — user ids, supergroup/channel peer ids and
+    basic-group chat ids all look like bare integers — and Telethon only interprets an
+    int as PeerUser (no channel fallback). Ints therefore probe in order: the id itself
+    (user), then PeerChannel, then PeerChat; the first Channel/Chat hit wins. A User hit
+    means the number is somebody's account, which we report cleanly rather than mislink.
+    Failures surface as one clean ConfigError naming what was tried — never a raw
+    Telethon dump.
+    """
+    from telethon import types
+    from telethon.tl.types import Channel, Chat, User
+
+    async def attempt(candidate) -> object | None:
+        try:
+            return await client.get_entity(candidate)
+        except Exception:  # noqa: BLE001 — probing candidates until one resolves; the final error summarizes them all
+            return None
+
+    probes = [spec, types.PeerChannel(spec), types.PeerChat(spec)] if isinstance(spec, int) else [spec]
+    is_user = False
+    for probe in probes:
+        entity = await attempt(probe)
+        if isinstance(entity, (Channel, Chat)):
+            return entity
+        if isinstance(entity, User):
+            is_user = True
+
+    shown = f"id {spec}" if isinstance(spec, int) else repr(spec)
+    if is_user:
+        raise ConfigError(
+            f"{shown} resolves to a private user account — tgdigest digests channels and "
+            f"group chats, not DMs or bot chats"
+        )
+    if isinstance(spec, int):
+        raise ConfigError(
+            f"could not resolve {shown} as a channel/chat peer — check that your account has "
+            f"joined the group/channel and that this number is its peer id (user ids and "
+            f"message ids won't work)"
+        )
+    raise ConfigError(f"could not resolve {shown} — no such channel/chat is visible to your account")
 
 
 async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> int:

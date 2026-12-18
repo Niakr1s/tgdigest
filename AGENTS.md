@@ -28,7 +28,7 @@ with -M (same entry shape as digest appendix entries); pure-DB, never fetches),
 
 - `tgdigest/periods.py` — pure period resolution (days, ISO weeks, completeness rules), local timezone. No I/O; keep it that way (all logic takes an injectable `now`).
 - `tgdigest/db.py` — SQLite schema + additive migrations (`_migrate` runs on every open; new columns must be added there, never by editing SCHEMA alone for existing DBs).
-- `tgdigest/fetch.py` — Telethon client with two download modes: window import (`fetch_channel`: newest `fetch_limit` posts, no bookmark) and uncapped catch-up (`update_channel`: everything above the stored `min_id` bookmark). Freshness tracking via `last_fetched_at`.
+- `tgdigest/fetch.py` — Telethon client with two download modes: window import (`fetch_channel`: newest `fetch_limit` posts, no bookmark) and uncapped catch-up (`update_channel`: everything above the stored `min_id` bookmark). Numeric specs are ambiguous in Telegram (Telethon reads a bare int as PeerUser only), so `resolve_channel` probes user → `PeerChannel` → `PeerChat` and normalize maps the external `-100…` supergroup form to its internal peer id; all failures are clean ConfigErrors. Freshness tracking via `last_fetched_at`.
 - `tgdigest/digest.py` — LLM call + Markdown output: header, summary body with deterministic citation post-processing (`_cited_ids` → appendix filtering + bare-`#<id>` anchor linking), and a DB-derived `## Cited Posts (N of M)` appendix of exactly the cited posts (`### <id>` heading + italic timestamp; full text, untruncated). One pass per channel per period.
 - `tgdigest/cli.py` — argparse wiring, `_run_summarize` orchestration (refresh-if-stale → digest).
 - `tgdigest/config.py` — TOML + env config; proxy parsing. Telegram-only concerns.
@@ -72,7 +72,7 @@ unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), CL
 end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`,
 channel removal atomicity), and download-mode semantics with a fake Telethon client
 (window fetch → `min_id=0` unbounded + exact limit; catch-up → `min_id=bookmark`, `limit=None`;
-`--limit 0` → unlimited; unknown channel in update → clean error), and view output/pipe
+`--limit 0` → unlimited; unknown channel in update → clean error), spec resolution (numeric peer probing user/channel/chat, `-100…` external ids, DM rejection, no-entity errors without Telethon dumps), and view output/pipe
 safety (oldest-first, blank-line spacing, media-only skip note, `-M` mode's bare `### <id>` headings
 headings with verbatim passthrough and no separators, spec dedupe, validate-all-first,
 `| head` on a large channel exits cleanly — BrokenPipeError is swallowed).
