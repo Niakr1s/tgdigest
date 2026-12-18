@@ -15,13 +15,16 @@ SUMMARIZE_SYSTEM_PROMPT = """\
 You are a news-digest assistant. You receive posts from one Telegram channel (usually in
 chronological order), each formatted as:
 
-[#<message_id> | <author> | <YYYY-MM-DD HH:MM local>]   (the author field may be absent)
+[#<message_id> | <author>[ → #<replied message id>] | <YYYY-MM-DD HH:MM local>]
+   (the author field may be absent; the `→ #id` part appears when the post replies to another)
 <post text>
 
 The author appears as `<name>(<telegram id>)` — a username, display name, or channel
 title. In broadcast channels every post is written by the channel itself; do not treat
 that repetition as multiple speakers. Rows without an author are legacy entries with no
-attribution recorded.
+attribution recorded. `→ #<id>` means this message is a direct reply to that message id:
+use it to recognize continuations of one discussion (a question and its answers) even when
+they sit apart in the stream; the replied-to post itself may not be included.
 
 Write a concise Markdown digest for a reader who has not seen the channel and
 wants to know what happened. Rules:
@@ -152,6 +155,14 @@ def _row_thread_id(row):
     return row["thread_id"] if "thread_id" in row.keys() else None
 
 
+def _row_reply_to(row):
+    """posts.reply_to_msg_id of a queried row, or None when absent/not a reply.
+
+    The target id is shown verbatim even when it isn't stored (orphans — replied-to post older
+    than the fetch window); renderers decide whether to linkify it."""
+    return row["reply_to_msg_id"] if "reply_to_msg_id" in row.keys() else None
+
+
 def forum_sections(rows, topic_titles=None):
     """Ordered display sections for forum-shaped rows: [(label, rows), ...], or None.
 
@@ -191,7 +202,10 @@ def post_line(row, per_post_char_limit: int, senders=None) -> str:
     sid = _row_sender_id(row)
     label = author_label((senders or {}).get(sid), sid) if sid is not None else None
     if label:
-        parts.append(label)
+        # reply attribution rides on the author segment (`author → #target`); legacy rows without
+        # an author keep their bit-for-bit shape and drop it, same NULL-omission principle as sender_id
+        reply = _row_reply_to(row)
+        parts.append(f"{label} → #{reply}" if reply is not None else label)
     parts.append(_format_date(row["date"]))
     return f"[{' | '.join(parts)}]\n{text}"
 

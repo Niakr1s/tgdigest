@@ -274,7 +274,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     plain mode, an H2 heading in markdown). Titles come from the cached topics table (pure-DB);
     uncached topics show `#<tid>`. Non-forum channels and topic-scoped views stay flat.
     """
-    from .digest import _format_date, _row_sender_id, author_label, channel_sender_row, forum_sections, post_line
+    from .digest import _format_date, _row_reply_to, _row_sender_id, author_label, channel_sender_row, forum_sections, post_line
 
     by_id, by_user = _snapshot(store)
     # keyed by (tg_id, topic) so `-c chan/5 -c chan/109` shows two scopes of one group;
@@ -339,10 +339,20 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             # anchor target), an italic author·timestamp line, then verbatim text — both
             # outputs stay consistent. Topic groups get H2 headings above the entries;
             # anchors are untouched (bare-id slugs don't care about higher headings).
+            # Reply attribution rides on the author (`author → [#target](#target)`): the target
+            # linkifies only when that post is rendered in this same output (its `### <id>`
+            # anchor exists); orphans stay bare text, mirroring prompt/plain rendering.
+            kept_ids = {int(r["message_id"]) for r in kept}
+
             def block(r):
                 sid = _row_sender_id(r)
                 lab = author_label(senders.get(sid), sid) if sid is not None else None
-                stamp = f"{lab} · {_format_date(r['date'])}" if lab else _format_date(r["date"])
+                reply = _row_reply_to(r)
+                who = lab
+                if lab and reply is not None:
+                    target = f"[#{reply}](#{reply})" if reply in kept_ids else f"#{reply}"
+                    who = f"{lab} → {target}"
+                stamp = f"{who} · {_format_date(r['date'])}" if who else _format_date(r["date"])
                 return f"### {r['message_id']}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}"
 
             print(f"# {head}")

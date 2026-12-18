@@ -978,17 +978,18 @@ try:
         "SELECT thread_id FROM posts WHERE channel_tg_id=? AND message_id=300", (TG_FORUM,)).fetchone()
     assert r300["thread_id"] == TA and res2.thread_stamped == 1, "cross-run chain resolution failed"
 
-    # -- non-forum control: zero topic RPCs, zero writes to the thread columns (bit-for-bit unchanged)
+    # -- non-forum control: zero topic RPCs, reply links recorded (generic metadata) but NO thread stamps
     TG_PLAIN = 3002
     fmod.resolve_channel = make_fake_entity(TG_PLAIN, username="plainchan", forum=False)
     fc_plain = ForumClient([ForumMsg(1, "plain post", rep=TA)], topics=TOPICS_FIX)
     res_p = asyncio.run(fmod.fetch_channel(fc_plain, store, settings, "plainchan"))
     assert fc_plain.topic_calls == [], "non-forum must never enumerate topics"
-    assert res_p.forum_topics == 0 and res_p.thread_stamped == 0
+    assert res_p.forum_topics == 0 and res_p.thread_stamped == 0, "thread stamps stay forum-only"
     pr = store.conn.execute(
         "SELECT reply_to_msg_id, thread_id FROM posts WHERE channel_tg_id=? AND message_id=1", (TG_PLAIN,)
     ).fetchone()
-    assert pr["thread_id"] is None and pr["reply_to_msg_id"] is None, "non-forum: no thread writes at all"
+    assert pr["reply_to_msg_id"] == TA, "non-forum: reply links are still recorded for → #target rendering"
+    assert pr["thread_id"] is None, "non-forum: thread membership must never be stamped"
 
     # -- forum whose topics cannot be listed: warning on stderr, posts stored unstamped, no crash
     TG_ERR = 3003
@@ -1224,12 +1225,14 @@ SENDER_TG3 = 3203    # shared-sender-across-chats fixture
 
 
 class SenderMsg(FakeMsg):
-    """Fake message carrying a sender_id (messages without one simply omit the attribute)."""
+    """Fake message carrying a sender_id and optionally a reply link (attributes simply absent otherwise)."""
 
-    def __init__(self, mid, text="post", sender_id=None):
+    def __init__(self, mid, text="post", sender_id=None, rep=None):
         super().__init__(mid, text)
         if sender_id is not None:
             self.sender_id = sender_id
+        if rep is not None:
+            self.reply_to_msg_id = rep
 
 
 def fake_user(uid, username=None, first=None, last=None, title=None):
@@ -1432,6 +1435,44 @@ try:
     dg._chat = real_chat_senders
     assert "[#50 | bcasttest(3205) |" in cap["content"], cap["content"]
     assert "### 50\n\n*bcasttest(3205) ·" in p_bc.read_text(), "appendix shows channel-as-sender too"
+
+    # -- reply attribution: `author → #target` on replies (prompt lines + plain view), anchor in -M,
+    # orphans stay bare, legacy NULL-sender rows drop it. Non-forum channel: links recorded, no threads.
+    SENDER_TG6 = 3207
+    store.add_channel(SENDER_TG6, "replychan", None)
+    fmod.resolve_channel = make_fake_resolve(SENDER_TG6, username="replychan")
+    msgs_r = [SenderMsg(70, sender_id=3110),                      # alice, top-level
+              SenderMsg(71, sender_id=3111, rep=70),              # Bob replies to alice -> arrow
+              SenderMsg(72, sender_id=3110, rep=999),             # orphan reply (target not stored)
+              SenderMsg(73, rep=70)]                              # legacy NULL sender + reply -> both dropped? no: author omitted entirely
+    fc_r = SenderClient(msgs_r, {})  # alice/Bob already cached globally -> zero RPCs expected
+    res_r = asyncio.run(fmod.fetch_channel(fc_r, store, settings, "replychan"))
+    assert fc_r.user_calls == [] and res_r.thread_stamped == 0, (fc_r.user_calls, res_r)
+    rr = {int(r["message_id"]): r for r in store.channel_posts(SENDER_TG6)}
+    assert [rr[m]["reply_to_msg_id"] for m in (71, 72, 73)] == [70, 999, 70], "reply links stored on non-forum channels"
+    assert all(rr[m]["thread_id"] is None for m in rr), "non-forum: no thread stamps"
+
+    rsenders = store.sender_rows([3110, 3111])
+    line71 = dg.post_line(rr[71], 0, rsenders)
+    assert line71.startswith("[#71 | Bob Builder(3111) → #70 |"), line71
+    assert "→ #999" in dg.post_line(rr[72], 0, rsenders), "orphan replies show the bare target id"
+    legacy73 = dg.post_line(rr[73], 0, rsenders)
+    assert legacy73.startswith("[#73 |") and "→" not in legacy73.split("\n")[0], \
+        f"NULL-sender rows drop reply attribution too: {legacy73}"
+
+    out_rp = io.StringIO()
+    with contextlib.redirect_stdout(out_rp):
+        rc_rp = cli_mod.main(["view", "--config", "config.toml", "-c", "replychan"])
+    rp_txt = out_rp.getvalue()
+    assert "[#71 | Bob Builder(3111) → #70 |" in rp_txt, rp_txt
+    assert "#72 | alice(3110) → #999 |" in rp_txt, "plain view keeps orphan targets bare"
+
+    out_rm = io.StringIO()
+    with contextlib.redirect_stdout(out_rm):
+        rc_rm = cli_mod.main(["view", "--config", "config.toml", "-M", "-c", "replychan"])
+    rm_txt = out_rm.getvalue()
+    assert "*Bob Builder(3111) → [#70](#70) ·" in rm_txt, f"-M linkifies in-set reply targets: {rm_txt}"
+    assert "*alice(3110) → #999 ·" in rm_txt and "[#999](#999)" not in rm_txt, "orphan -M targets stay bare text"
 finally:
     fmod.resolve_channel = real_resolve_s
 print("PASS sender resolution: one RPC for missing ids, cache-once re-fetches, partial queries,"

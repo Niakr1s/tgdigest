@@ -275,6 +275,11 @@ async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[t
     bucket that only whole-channel digests include. Returns (topics_cached, posts_stamped).
     """
     if not getattr(entity, "forum", False):
+        # Reply links are generic Telegram metadata: record them on every channel (view/summarizer
+        # render `author → #target` for replies). Thread attribution stays forum-only — passing
+        # thread=None is COALESCE-additive, so non-forum posts never gain a topic membership and
+        # the returned stamp count keeps its "posts mapped to a topic" meaning (always 0 here).
+        store.record_thread_info(tg_id, [(int(mid), rep, None) for mid, _d, _t, _r, rep in items])
         return 0, 0
 
     topics = await cache_forum_topics(client, entity, store)
