@@ -126,7 +126,11 @@ async def resolve_channel(client, spec: int | str):
 async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> int:
     """Pull messages via iter_messages, upsert them, stamp fetch time. Returns new-post count."""
     items: list[tuple[int, str, str, str | None]] = []
-    async for msg in client.iter_messages(entity, min_id=min_id, limit=limit):
+    # Telethon compares message ids against min_id locally and does NOT accept None;
+    # 0 is its "no lower bound" sentinel (message ids start at 1). limit=None means
+    # unlimited (RequestIter normalizes it to infinity), which we rely on for the
+    # full-history import path.
+    async for msg in client.iter_messages(entity, min_id=min_id or 0, limit=limit):
         if getattr(msg, "id", None) is None:  # defensive: skip non-message items
             continue
         items.append((int(msg.id), _iso_utc(getattr(msg, "date", None)), _message_text(msg), _raw_json(msg)))

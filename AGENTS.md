@@ -64,7 +64,7 @@ single-pass digest + overwrite idempotency, textless-post skipping, proxy parsin
 unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), CLI
 end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`,
 channel removal atomicity), and download-mode semantics with a fake Telethon client
-(window fetch → no `min_id`, exact limit; catch-up → `min_id=bookmark`, `limit=None`;
+(window fetch → `min_id=0` unbounded + exact limit; catch-up → `min_id=bookmark`, `limit=None`;
 `--limit 0` → unlimited; unknown channel in update → clean error).
 
 If you add automated tests, put them in-repo (e.g. `tests/`) runnable via the venv; pure
