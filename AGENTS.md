@@ -66,8 +66,11 @@ These were deliberate design decisions; changing any of them is a product decisi
 
 ## Testing
 
-No test suite lives in the repo yet. An end-to-end smoke harness exists outside it
-(`smoke.py` + minimal `config.toml` run from a scratch dir with the repo's venv) covering:
+The end-to-end smoke harness lives in-repo at `tests/smoke.py`; run it with
+`.venv/bin/python tests/smoke.py` from the repo root. It is self-contained and offline:
+it creates its own fresh scratch dir (auto-removed on exit), writes a minimal throwaway
+`config.toml` into it, chdirs there, and stubs all network/LLM access — no pytest needed,
+plain asserts throughout. Coverage:
 period boundaries incl. year-edge weeks, week-completeness rejections, staleness rules,
 range-query boundaries (start inclusive / end exclusive), legacy-schema migration,
 single-pass digest + overwrite idempotency, cited-only appendix (`_cited_ids` shapes pinned;
@@ -97,8 +100,9 @@ label pins incl. username/full-name/title/`unknown(<id>)`/"Deleted Account"/NULL
 prompt + appendix and view plain/-M author shapes for stamped/unresolved/legacy rows; legacy-DB
 migration of `posts.sender_id`).
 
-If you add automated tests, put them in-repo (e.g. `tests/`) runnable via the venv; pure
-logic (`periods.py`, `db.py`, config parsing) should be unit-testable without network or LLM.
+Keep new coverage inside `tests/smoke.py`'s section style (fresh scratch state per run — never
+depend on leftover artifacts); pure logic (`periods.py`, `db.py`, config parsing) stays
+unit-testable without network or LLM, as the harness already relies on.
 When changing period/staleness/output logic, re-verify at least: boundary inclusivity,
 week-completeness rejection messages, and that a fresh channel triggers no network call.
 

@@ -1,0 +1,1460 @@
+"""End-to-end smoke test for tgdigest: periods, DB ranges/migration, digest output, proxy, LLM request shape.
+
+Self-contained: run from the repo with `.venv/bin/python tests/smoke.py`. The harness creates its
+own fresh scratch directory (auto-removed on exit), writes a minimal throwaway config.toml into it,
+and chdirs there — no network is ever touched (Telethon and the LLM endpoint are stubbed or
+deliberately unreachable). No pytest needed; plain asserts throughout.
+"""
+import asyncio
+import contextlib
+import datetime as dt
+import io
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+from dataclasses import replace as dc_replace
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+# --- fresh per-run scratch dir: every run starts clean, artifacts die with the process ---------
+_scratch = tempfile.TemporaryDirectory(prefix="tgdigest-smoke-")  # kept referenced until exit; auto-cleaned
+os.chdir(_scratch.name)
+Path("config.toml").write_text("""\
+[telegram]
+api_id = 0
+api_hash = ""
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"   # unreachable on purpose (tests error path)
+model = "test-model"
+temperature = 0.2
+max_tokens = 0
+timeout_seconds = 30
+
+[digest]
+per_post_char_limit = 0
+fetch_limit = 50
+
+[paths]
+db = "tgdigest.db"
+session = "tgdigest.session"
+out_dir = "out"
+""")
+
+MSK = ZoneInfo("Europe/Moscow")
+
+from tgdigest import digest as dg
+from tgdigest.config import ConfigError, Settings, TelegramSettings as TS, load_settings, parse_proxy
+from tgdigest.db import Store
+from tgdigest.periods import Period, PeriodError, is_stale, resolve_period
+
+settings = load_settings("config.toml")
+
+# sanity: heavy deps importable
+from telethon import TelegramClient  # noqa: F401
+from telethon.tl.types import Channel, Chat  # noqa: F401
+import python_socks  # noqa: F401
+print("PASS imports (telethon/openai/python-socks)")
+
+
+def flags(**over):
+    base = dict(today=False, yesterday=False, day=None, last_week=False, week=None)
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+# ---------------------------------------------------------------- periods -----
+now_wed = dt.datetime(2026, 12, 16, 9, 0, tzinfo=MSK)  # Wednesday of the current ISO week
+today = now_wed.date()
+
+p_today = resolve_period(flags(today=True), now=now_wed)
+assert p_today.label == today.isoformat()
+assert p_today.start_local == dt.datetime(2026, 12, 16, 0, 0, tzinfo=MSK)
+assert p_today.end_local == dt.datetime(2026, 12, 17, 0, 0, tzinfo=MSK)
+assert p_today.tz_label == "Europe/Moscow"
+print("PASS --today boundaries + label")
+
+p_yest = resolve_period(flags(yesterday=True), now=now_wed)
+assert p_yest.label == (today - dt.timedelta(days=1)).isoformat()
+assert p_yest.start_local == dt.datetime(2026, 12, 15, 0, 0, tzinfo=MSK)
+print("PASS --yesterday boundaries")
+
+p_day = resolve_period(flags(day="2026-12-10"), now=now_wed)
+assert p_day.label == "2026-12-10" and (p_day.end_local - p_day.start_local).days == 1
+print("PASS --day explicit date")
+
+for bad in ("2026-13-99", "hello", "2026/12/10"):
+    try:
+        resolve_period(flags(day=bad), now=now_wed)
+        raise AssertionError(f"--day {bad!r} should be rejected")
+    except PeriodError:
+        pass
+try:
+    resolve_period(flags(day=(today + dt.timedelta(days=1)).isoformat()), now=now_wed)
+    raise AssertionError("future --day should be rejected")
+except PeriodError as exc:
+    assert "future" in str(exc)
+print("PASS --day rejects invalid/future dates")
+
+this_monday = today - dt.timedelta(days=today.weekday())
+p_week_auto = resolve_period(flags(last_week=True), now=now_wed)
+assert p_week_auto.start_local == dt.datetime.combine(this_monday - dt.timedelta(weeks=1), dt.time.min, tzinfo=MSK)
+assert p_week_auto.end_local == dt.datetime.combine(this_monday, dt.time.min, tzinfo=MSK)
+assert p_week_auto.start_local.weekday() == 0 and (p_week_auto.end_local - p_week_auto.start_local).days == 7
+iso = (this_monday - dt.timedelta(weeks=1)).isocalendar()
+assert p_week_auto.label == f"{iso[0]}-W{iso[1]:02d}"
+print(f"PASS --last-week -> {p_week_auto.label} ({p_week_auto.start_local.date()} .. {p_week_auto.end_local.date()})")
+
+# explicit qualified week resolving to the same period as --last-week
+p_explicit = resolve_period(flags(week=p_week_auto.label), now=now_wed)
+assert (p_explicit.start_local, p_explicit.end_local, p_explicit.label) == \
+       (p_week_auto.start_local, p_week_auto.end_local, p_week_auto.label)
+for variant in (f"{iso[0]}W{iso[1]:02d}", f"{iso[0]}-{iso[1]}"):
+    assert resolve_period(flags(week=variant), now=now_wed).label == p_week_auto.label
+print("PASS --week qualified forms (lenient parsing) match canonical")
+
+try:
+    resolve_period(flags(week="50"), now=now_wed)
+    raise AssertionError("bare week number should be rejected")
+except PeriodError as exc:
+    assert "year is required" in str(exc)
+print("PASS --week bare number rejected with guidance")
+
+cur_iso = this_monday.isocalendar()
+try:
+    resolve_period(flags(week=f"{cur_iso[0]}-W{cur_iso[1]:02d}"), now=now_wed)
+    raise AssertionError("in-progress week should be rejected")
+except PeriodError as exc:
+    assert "not completed" in str(exc)
+print("PASS --week rejects incomplete (current) week")
+
+max_weeks = dt.date(2026, 12, 28).isocalendar()[1]
+try:
+    resolve_period(flags(week=f"2026-W{max_weeks + 1}"), now=now_wed)
+    raise AssertionError("nonexistent week should be rejected")
+except PeriodError as exc:
+    assert "only" in str(exc) and str(max_weeks) in str(exc)
+print(f"PASS --week rejects nonexistent week (2026 has {max_weeks} weeks)")
+
+for bad_args in (flags(), flags(today=True, yesterday=True)):
+    try:
+        resolve_period(bad_args, now=now_wed)
+        raise AssertionError("missing/multiple period flags should be rejected")
+    except PeriodError as exc:
+        assert "exactly one" in str(exc)
+print("PASS flag validation (none / multiple)")
+
+# ------------------------------------------------------------- is_stale ------
+period_end = dt.datetime(2026, 12, 16, 0, 0, tzinfo=MSK)  # = 2026-12-15T21:00Z
+assert is_stale(None, period_end) is True                                    # never fetched
+assert is_stale("2026-12-15T20:00:00+00:00", period_end) is True             # before period end (23:00 MSK < 00:00 MSK)
+assert is_stale("2026-12-15T21:30:00+00:00", period_end) is False            # after period end (00:30 MSK next day)
+assert is_stale("garbage", period_end) is True                               # unparseable -> stale (safe side)
+print("PASS is_stale freshness rule")
+
+# ------------------------------------------------------- db range queries ----
+store = Store(settings.paths.db)
+TG = 1001
+store.add_channel(TG, "testchannel", "Test Channel")
+lo, hi = "2026-12-15T00:00:00+00:00", "2026-12-16T00:00:00+00:00"
+store.insert_posts(TG, [
+    (1, lo, "exactly at start — included", None),
+    (2, "2026-12-15T12:00:00+00:00", "mid-period — included", None),
+    (3, hi, "exactly at end — excluded", None),
+    (4, "2026-12-14T12:00:00+00:00", "before period — excluded", None),
+])
+rows = store.posts_in_range(TG, lo, hi)
+assert [r["message_id"] for r in rows] == [1, 2], [r["message_id"] for r in rows]
+print("PASS posts_in_range boundary semantics (start inclusive, end exclusive)")
+
+before_changes = store.conn.total_changes
+store.insert_posts(TG, [(2, "2026-12-15T12:00:00+00:00", "dup", None)])
+assert store.conn.total_changes == before_changes  # dedupe still works
+print("PASS db insert + dedupe")
+
+store.touch_fetched(TG, "2026-12-15T21:30:00+00:00")
+ch = {r["tg_id"]: r for r in store.list_channels()}[TG]
+assert ch["last_fetched_at"] == "2026-12-15T21:30:00+00:00" and ch["latest_post"].startswith("2026-12-16")  # post #3's date is the max
+print("PASS touch_fetched + list_channels freshness columns")
+
+# migration: old-schema DB (no last_fetched_at, orphan digest_state) upgrades on open
+old_path = Path("old_schema.db")
+old = sqlite3.connect(str(old_path))
+old.executescript("""
+CREATE TABLE channels (tg_id INTEGER PRIMARY KEY, username TEXT, title TEXT,
+                       added_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE digest_state (channel_tg_id INTEGER PRIMARY KEY, last_digest_message_id INTEGER);
+INSERT INTO channels (tg_id, username) VALUES (7, 'legacy');
+""")
+old.commit(); old.close()
+s_old = Store(old_path)
+row = {r["tg_id"]: r for r in s_old.list_channels()}[7]
+assert "last_fetched_at" in row.keys() and row["last_fetched_at"] is None
+s_old.touch_fetched(7, "2026-12-15T21:30:00+00:00")
+assert s_old.list_channels()[0]["last_fetched_at"] == "2026-12-15T21:30:00+00:00"
+s_old.close(); old_path.unlink()
+print("PASS schema migration on legacy database (ALTER adds last_fetched_at)")
+
+# ------------------------------------------------------------- summarize -----
+period = Period(
+    start_local=dt.datetime(2026, 12, 15, 0, 0, tzinfo=MSK),   # = 2026-12-14T21:00Z .. 2026-12-15T21:00Z
+    end_local=dt.datetime(2026, 12, 16, 0, 0, tzinfo=MSK),
+    label="2026-12-15",
+    description="Tue 2026-12-15 (test)",
+    tz_label="Europe/Moscow",
+)
+
+# unreachable LLM -> friendly error, no output file written
+expected_file = settings.paths.out_dir / "testchannel_2026-12-15.md"
+try:
+    dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+except dg.DigestError as exc:
+    assert "llama.cpp server running" in str(exc), exc
+else:
+    raise AssertionError("expected DigestError")
+assert not expected_file.exists()
+print("PASS unreachable-LLM error, nothing written")
+
+# success path with stubbed LLM — single pass, deterministic filename
+real_chat = dg._chat
+calls = []
+def fake_chat(s, system_prompt, user_content):
+    calls.append(user_content)
+    return f"Digest body fragment {len(calls)}."
+
+dg._chat = fake_chat
+path = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+assert path == expected_file and path.is_file()
+assert len(calls) == 1, f"expected exactly 1 LLM call (single-pass), got {len(calls)}"
+content = path.read_text()
+for fragment in ("Test Channel", "Posts in period: 2", "message ids 1–2", "Tue 2026-12-15", "Europe/Moscow", "test-model"):
+    assert fragment in content, f"missing {fragment!r} in digest header/body"
+
+# re-run regenerates (overwrites) the same file — deterministic idempotency
+path2 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+assert path2 == expected_file and len(calls) == 2
+dg._chat = real_chat
+print("PASS single-pass digest written + overwrite on re-run")
+
+# -- appendix + deterministic ref linkification --------------------------------
+def cite_chat(s, system_prompt, user_content):
+    return ("Big news (#1) and bracket ref [#2]; out-of-period (#3) stays bare, "
+            "grouped (#3, #4) too, invented (#999) as well.")
+
+# grouped citations: every known id linked inside the group, unknown ones stay bare;
+# targets are bare-id anchors matching the `### <id>` headings verbatim
+assert dg._linkify_refs("ads (#1, #2).", {1, 2}) == "ads ([#1](#1), [#2](#2))."
+assert dg._linkify_refs("ads (#1, #9).", {1}) == "ads ([#1](#1), #9)."
+# mentions mirror linkify acceptance: groups count fully; mismatched delimiters are not citations
+assert dg._cited_ids("ads (#1, #9) and [#2] and junk (#3]") == {1, 2, 9}
+assert dg._cited_ids("plain text, bare number 42 alone") == set()
+
+dg._chat = cite_chat
+path3 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+c3 = path3.read_text()
+# known ids linked to their appendix heading anchors in both citation forms; no external post URLs
+assert "([#1](#1))" in c3, c3
+assert "[#2](#2)" in c3, c3
+assert "(#3)" in c3, "post outside the period must stay bare"
+assert "(#999)" in c3, c3
+assert "(#3, #4)" in c3, "out-of-period id group must stay bare"
+assert "https://t.me/testchannel/" not in c3, "digest refs must not contain external post URLs"
+# appendix: DB-derived, period-scoped, cited posts only, "### <id>" headings + italic timestamp;
+# every link target has a matching heading in the file (consistency, no drift)
+assert "\n\n---\n\n## Cited Posts (2 of 2)\n\n" in c3, c3
+assert "### 1\n\n*2026-12-15 03:00*\n\nexactly at start — included" in c3, c3
+assert "### 2\n\n*2026-12-15 15:00*" in c3 and "mid-period — included" in c3, c3
+heading_ids = set(re.findall(r"^### (\d+)$", c3, flags=re.M))
+for m in re.finditer(r"\]\(#(\d+)\)", c3):
+    assert m.group(1) in heading_ids, f"link target #{m.group(1)} matches no appendix heading: {heading_ids}"
+assert "exactly at end — excluded" not in c3, "appendix must be period-scoped"
+dg._chat = real_chat
+print("PASS digest appendix + bare-id anchor linkification (### id headings, refs target #id)")
+
+# mixed channel: media-only post counted but absent from prompt and appendix; its id never linked
+TG13 = 1013
+store.add_channel(TG13, "mixchan", "Mixed")
+store.insert_posts(TG13, [
+    (1, lo, "text survives", None),
+    (2, "2026-12-15T06:00:00+00:00", "", None),  # media-only -> skipped everywhere
+])
+dg._chat = cite_chat
+p_mix = dg.summarize_channel(settings, store, TG13, "mixchan", "Mixed", period)
+c_mix = p_mix.read_text()
+assert "## Cited Posts (1 of 1)" in c_mix and "text survives" in c_mix, c_mix
+assert "skipped 1 without text" in c_mix, c_mix
+assert "[#2]" in c_mix and "(#2)" not in c_mix, "media-only post id must never be linked"
+assert "([#1](#1))" in c_mix and "https://t.me/mixchan/" not in c_mix, c_mix
+
+TG14 = 1014
+store.add_channel(TG14, None, "No Name")  # username-less: bare-id anchors work without any public URL
+store.insert_posts(TG14, [(1, lo, "anon post", None)])
+p_anon = dg.summarize_channel(settings, store, TG14, None, "No Name", period)
+c_anon = p_anon.read_text()
+assert p_anon.name == "tg1014_2026-12-15.md", p_anon.name
+assert "### 1\n\n*2026-12-15 03:00*" in c_anon and "([#1](#1))" in c_anon, c_anon  # ref anchored...
+assert "t.me" not in c_anon, c_anon                                                 # ...with zero URLs anywhere
+dg._chat = real_chat
+print("PASS appendix media-only exclusion + username-less channels get anchors too")
+
+# cited-only appendix: in-period text posts the model did NOT cite are dropped from the file;
+# a run whose summary cites nothing omits the section entirely (header + body only)
+TGX = 1016
+store.add_channel(TGX, "citechan", "Cited Chan")
+store.insert_posts(TGX, [
+    (1, lo, "cited post text", None),
+    (2, "2026-12-15T06:00:00+00:00", "uncited in-period post", None),
+])
+
+def cite_one_chat(s, system_prompt, user_content):
+    return "Only one thing happened today (#1)."
+
+dg._chat = cite_one_chat
+p_cx = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
+c_cx = p_cx.read_text()
+assert "## Cited Posts (1 of 2)" in c_cx and "### 1\n\n*2026-12-15 03:00*\n\ncited post text" in c_cx, c_cx
+assert "uncited in-period post" not in c_cx and "### 2" not in c_cx, "uncited posts must be absent from the digest file"
+assert "([#1](#1))" in c_cx, c_cx
+
+def no_cite_chat(s, system_prompt, user_content):
+    return "Nothing notable today — quiet day."
+
+dg._chat = no_cite_chat
+zero_buf = io.StringIO()
+with contextlib.redirect_stdout(zero_buf):
+    p_zero = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
+c_zero = p_zero.read_text()
+assert "Nothing notable today" in c_zero and "## Cited" not in c_zero, c_zero
+assert "### 1" not in c_zero and "cited post text" not in c_zero, "zero citations -> no appendix entries"
+assert "appendix omitted" in zero_buf.getvalue(), zero_buf.getvalue()
+dg._chat = real_chat
+print("PASS cited-only appendix: uncited in-period posts dropped, zero-citation run omits section")
+
+# empty period -> None, no file; textless posts never reach the LLM
+empty_period = Period(
+    start_local=dt.datetime(2026, 11, 1, 0, 0, tzinfo=MSK),
+    end_local=dt.datetime(2026, 11, 2, 0, 0, tzinfo=MSK),
+    label="2026-11-01", description="Sat 2026-11-01 (test)", tz_label="Europe/Moscow",
+)
+assert dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", empty_period) is None
+TG2 = 1002
+store.add_channel(TG2, "mediachannel", "Media Only")
+store.insert_posts(TG2, [(1, "2026-12-15T10:00:00+00:00", "", None)])
+assert dg.summarize_channel(settings, store, TG2, "mediachannel", "Media Only", period) is None
+assert not (settings.paths.out_dir / "mediachannel_2026-12-15.md").exists()
+print("PASS empty period + textless posts skipped")
+
+# ------------------------------------------------------------- post_line -----
+full = dg.post_line({"message_id": 7, "date": "2026-12-15T10:00:00+00:00", "text": "z" * 5000}, per_post_char_limit=0)
+assert "[truncated]" not in full and full.endswith("z" * 100), "limit=0 must keep text as-is"
+line = dg.post_line({"message_id": 99, "date": "2026-12-15T10:00:00+00:00", "text": "y" * 5000}, per_post_char_limit=1000)
+assert line.endswith("…[truncated]") and len(line) < 1200
+print("PASS post truncation knob (0 = off, >0 = truncate)")
+
+# ------------------------------------------------- channel spec parsing -----
+from tgdigest.fetch import normalize_channel_spec  # noqa: E402
+
+assert normalize_channel_spec("@durov") == "durov"
+assert normalize_channel_spec("https://t.me/durov/123") == "durov"
+assert normalize_channel_spec("tgchannel") == "tgchannel"
+assert normalize_channel_spec("123456") == 123456
+assert normalize_channel_spec(123456) == 123456, "normalization must be idempotent (int passthrough)"
+print("PASS channel spec normalization (incl. numeric + idempotency)")
+
+# --------------------------------------------------------------- proxy -------
+assert parse_proxy("") is None
+assert parse_proxy("socks5://u:p@127.0.0.1:1080") == ("socks5", "127.0.0.1", 1080, True, "u", "p")
+assert parse_proxy("http://proxy.local:3128") == ("http", "proxy.local", 3128, True, None, None)
+for bad in ("ftp://x:21", "socks5://hostonly", "socks5://127.0.0.1:notaport"):
+    try:
+        parse_proxy(bad)
+        raise AssertionError(f"parse_proxy should have rejected {bad!r}")
+    except ConfigError:
+        pass
+print("PASS proxy parsing")
+
+os.environ["TGDIGEST_PROXY"] = "socks5://127.0.0.1:1080"
+try:
+    s_env = load_settings("config.toml")
+finally:
+    del os.environ["TGDIGEST_PROXY"]
+assert s_env.telegram.proxy == ("socks5", "127.0.0.1", 1080, True, None, None)
+print("PASS TGDIGEST_PROXY override")
+
+from tgdigest.fetch import ConnectionFailedError, create_client, start_client  # noqa: E402
+
+fake_tg = Settings(telegram=TS(api_id=12345, api_hash="deadbeef", session=Path("unused.session"),
+                               proxy=("socks5", "127.0.0.1", 9, True, None, None)))
+assert asyncio.run(create_client(fake_tg)) is not None  # construction only, no connect
+try:
+    asyncio.run(start_client(fake_tg))
+except ConnectionFailedError as exc:
+    assert "proxy socks5://127.0.0.1:9" in str(exc), exc
+    print(f"PASS unreachable-proxy friendly error: {str(exc)[:80]}...")
+else:
+    raise AssertionError("expected ConnectionFailedError")
+
+# -------------------------------------------------- LLM request shape (last) --
+captured = {}
+def fake_create(**kw):
+    captured.update(kw)
+    return SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content="body"), finish_reason="length")])
+
+dg._llm_clients[settings.llm.base_url] = SimpleNamespace(
+    chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+
+s_unlimited = dc_replace(settings, llm=dc_replace(settings.llm, max_tokens=0))
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    out = dg._chat(s_unlimited, "sys", "content")
+assert out == "body" and "max_tokens" not in captured, "max_tokens must be omitted when unlimited"
+assert "cut off by the server" in err.getvalue(), "finish_reason=length must warn on stderr"
+print("PASS no max_tokens when unlimited + truncation warning")
+
+captured.clear()
+dg._chat(dc_replace(settings, llm=dc_replace(settings.llm, max_tokens=800)), "sys", "content")
+assert captured.get("max_tokens") == 800
+print("PASS explicit max_tokens honored when set > 0")
+
+# ------------------------------------------------------- CLI end-to-end ------
+from tgdigest import cli as cli_mod  # noqa: E402
+from tgdigest.fetch import FetchResult, ConnectionFailedError  # noqa: E402
+
+p_yest_real = resolve_period(flags(yesterday=True))  # real "now", system timezone
+ylab = p_yest_real.label
+
+fetch_calls = []
+real_fetch_phase = cli_mod._fetch_phase
+real_chat3 = dg._chat
+
+
+async def spy_ok(settings_, store_, spec_list, **kw):
+    """Fetch phase that runs but refreshes nothing (simulates per-channel fetch errors)."""
+    fetch_calls.append(list(spec_list))
+    return [], len(spec_list)
+
+
+async def spy_raises(settings_, store_, specs, **kw):
+    """Fetch phase that fails outright — like missing credentials / dead proxy."""
+    fetch_calls.append(list(specs))
+    raise ConnectionFailedError("Could not reach Telegram (simulated)")
+
+
+dg._chat = lambda s, sys_p, user_c: "CLI digest body."
+
+try:
+    # A) fresh channel -> summarized straight from SQLite; NO fetch phase at all
+    TG3 = 1003
+    store.add_channel(TG3, "freshchan", "Fresh Channel")
+    store.insert_posts(TG3, [(1, p_yest_real.start_utc.isoformat(), "post inside yesterday's window", None)])
+    store.touch_fetched(TG3, dt.datetime.now(dt.timezone.utc).isoformat())
+    cli_mod._fetch_phase = spy_ok
+    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
+    assert rc == 0, f"expected exit 0 for fresh channel, got {rc}"
+    assert not fetch_calls, "fresh channel must NOT trigger the Telegram fetch phase"
+    f3 = settings.paths.out_dir / f"freshchan_{ylab}.md"
+    assert f3.is_file() and "CLI digest body." in f3.read_text(), f"missing {f3}"
+
+    # B) never-fetched channel, refresh returns nothing -> skipped with error, rc 1, no file
+    TG4 = 1004
+    store.add_channel(TG4, "stalechan", None)
+    err_buf = io.StringIO()
+    with contextlib.redirect_stderr(err_buf):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "stalechan"])
+    assert fetch_calls[-1] == ["stalechan"], f"stale channel must be fetched first: {fetch_calls}"
+    assert rc == 1, f"expected exit 1 for unrefreshable channel, got {rc}"
+    assert not (settings.paths.out_dir / f"stalechan_{ylab}.md").exists(), "no output when refresh failed"
+
+    # C) mixed run: fetch phase dies outright; fresh channel still digested, stale skipped
+    TG5 = 1005
+    store.add_channel(TG5, "freshchan2", "Fresh Channel 2")
+    store.insert_posts(TG5, [(7, p_yest_real.start_utc.isoformat(), "another post in window", None)])
+    store.touch_fetched(TG5, dt.datetime.now(dt.timezone.utc).isoformat())
+    cli_mod._fetch_phase = spy_raises
+    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan2", "-c", "stalechan"])
+    assert rc == 1, f"expected exit 1 (one skipped channel), got {rc}"
+    f5 = settings.paths.out_dir / f"freshchan2_{ylab}.md"
+    assert f5.is_file() and "CLI digest body." in f5.read_text(), f"fresh channel must still be digested: {f5}"
+    assert not (settings.paths.out_dir / f"stalechan_{ylab}.md").exists(), "stale channel skipped"
+
+    # D) unknown explicit channel -> never touches the network; clean error, rc 1
+    n_calls_before_d = len(fetch_calls)
+    err_buf2 = io.StringIO()
+    with contextlib.redirect_stderr(err_buf2):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "nosuchchan"])
+    assert rc == 1, f"expected exit 1 for unknown channel, got {rc}"
+    assert "not in the database" in err_buf2.getvalue(), err_buf2.getvalue()
+    assert len(fetch_calls) == n_calls_before_d, "unknown channel must not trigger a fetch phase"
+
+    # E) --fetch forces refresh of a fresh channel; successful fetch -> digest regenerated (overwrite)
+    async def spy_forced(settings_, store_, spec_list, **kw):
+        fetch_calls.append(list(spec_list))
+        return [FetchResult(tg_id=TG3, username="freshchan", title="Fresh Channel", new_posts=0)], 0
+    cli_mod._fetch_phase = spy_forced
+    mtime_before = f3.stat().st_mtime_ns
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (forced)."
+    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "--fetch"])
+    assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"--fetch must refresh even fresh channels: {fetch_calls}"
+    assert "CLI digest body (forced)." in f3.read_text(), "digest regenerated after forced refresh"
+
+    # F) channels listing shows the freshness column
+    out_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf):
+        rc = cli_mod.main(["channels", "--config", "config.toml"])
+    listing = out_buf.getvalue()
+    assert rc == 0 and "LAST FETCH" in listing and "freshchan" in listing and "never" in listing
+
+finally:
+    cli_mod._fetch_phase = real_fetch_phase
+    dg._chat = real_chat3
+
+print("PASS CLI: offline summarize, refresh-skip, mixed run, unknown channel, forced --fetch, channels list")
+
+# ------------------------------------------------------ channel removal -----
+TG6 = 1006
+store.add_channel(TG6, "removable", "Removable Channel")
+store.insert_posts(TG6, [(5, p_yest_real.start_utc.isoformat(), "doomed post", None)])
+
+# atomicity: unknown spec mixed with a valid one -> exit 2, NOTHING removed
+err_buf3 = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf3):
+    rc = cli_mod.main(["channels", "--config", "config.toml", "--remove", "removable", "--remove", "nosuchchan"])
+assert rc == 2, f"expected exit 2 for unknown removal spec, got {rc}"
+assert "nothing removed" in err_buf3.getvalue(), err_buf3.getvalue()
+assert any(r["tg_id"] == TG6 for r in store.list_channels()), "valid channel must survive when another spec fails"
+
+# dedupe across spec forms (@name + numeric id of same channel) -> one removal; posts cascade-delete
+out_buf3 = io.StringIO()
+with contextlib.redirect_stdout(out_buf3):
+    rc = cli_mod.main(["channels", "--config", "config.toml", "--remove", "@removable", "--remove", str(TG6)])
+assert rc == 0, f"expected exit 0, got {rc}"
+assert not any(r["tg_id"] == TG6 for r in store.list_channels()), "channel row must be gone"
+n_posts = store.conn.execute("SELECT COUNT(*) FROM posts WHERE channel_tg_id = ?", (TG6,)).fetchone()[0]
+assert n_posts == 0, f"posts must cascade-delete via FK, {n_posts} left behind"
+assert out_buf3.getvalue().count("Removed @removable") == 1, "duplicate specs must dedupe to one removal"
+
+# numeric-id-only removal; digest files in out/ are NOT touched by removal
+with contextlib.redirect_stdout(io.StringIO()):
+    rc = cli_mod.main(["channels", "--config", "config.toml", "--remove", str(TG5)])
+assert rc == 0 and not any(r["tg_id"] == TG5 for r in store.list_channels()), "numeric-id removal failed"
+assert f5.is_file(), "removal must keep existing digests in out/"
+
+print("PASS channel removal: atomic validation, FK cascade, spec dedupe, out/ preserved")
+
+# ------------------------------------------- fetch window / update catch-up ----
+import tgdigest.fetch as fmod  # noqa: E402
+
+
+class FakeMsg:
+    def __init__(self, mid, text="post"):
+        self.id = mid
+        self.text = text
+        self.date = dt.datetime(2026, 12, 15, 12, 0, tzinfo=dt.timezone.utc)
+
+
+class FakeClient:
+    """Stub Telethon client recording the iter_messages kwargs."""
+
+    def __init__(self, messages):
+        self.messages = messages
+        self.calls = []
+
+    def iter_messages(self, entity, min_id=None, limit=None):
+        self.calls.append({"min_id": min_id, "limit": limit})
+
+        async def gen():
+            for m in self.messages:
+                yield m
+
+        return gen()
+
+
+def make_fake_resolve(tg_id, username="modetest"):
+    async def fake_resolve(client, spec):
+        return SimpleNamespace(id=tg_id, username=username, title=None)
+    return fake_resolve
+
+
+real_resolve = fmod.resolve_channel
+TG7 = 1007
+s_lim3 = dc_replace(settings, digest=dc_replace(settings.digest, fetch_limit=3))
+
+try:
+    # window fetch: newest N regardless of stored state; no bookmark filter
+    store.add_channel(TG7, "modetest", None)
+    fmod.resolve_channel = make_fake_resolve(TG7)
+    fc = FakeClient([FakeMsg(6), FakeMsg(7), FakeMsg(8)])
+    res = asyncio.run(fmod.fetch_channel(fc, store, s_lim3, "modetest"))
+    # Telethon's own sentinel semantics (verified against installed telethon source):
+    # min_id=0 = no lower bound; limit=None = whole history. min_id must never be None
+    # or the real client raises TypeError on its first message comparison.
+    assert fc.calls == [{"min_id": 0, "limit": 3}], f"window fetch kwargs: {fc.calls}"
+    assert res.new_posts == 3
+
+    # limit 0 -> unlimited window (the full-history import path)
+    fc0 = FakeClient([FakeMsg(9)])
+    asyncio.run(fmod.fetch_channel(fc0, store, dc_replace(settings, digest=dc_replace(settings.digest, fetch_limit=0)), "modetest"))
+    assert fc0.calls == [{"min_id": 0, "limit": None}], f"limit-0 window kwargs: {fc0.calls}"
+
+    row7 = next(r for r in store.list_channels() if r["tg_id"] == TG7)
+    assert row7["last_fetched_at"], "fetch must stamp last_fetched_at"
+    assert store.max_message_id(TG7) == 9, "bookmark should be the newest stored id"
+
+    # catch-up: everything above the bookmark, uncapped (4 new posts > fetch_limit of 3)
+    fc2 = FakeClient([FakeMsg(10), FakeMsg(11), FakeMsg(12), FakeMsg(13)])
+    res2 = asyncio.run(fmod.update_channel(fc2, store, s_lim3, "modetest"))
+    assert fc2.calls == [{"min_id": 9, "limit": None}], f"catch-up kwargs: {fc2.calls}"
+    assert res2.new_posts == 4, "catch-up must never be capped by fetch_limit"
+
+    # catch-up on an unknown channel -> clean ConfigError with guidance; no implicit import
+    TG8 = 1008
+    fmod.resolve_channel = make_fake_resolve(TG8, username="ghost")
+    try:
+        asyncio.run(fmod.update_channel(FakeClient([]), store, settings, "ghost"))
+        raise AssertionError("update on unknown channel should raise ConfigError")
+    except ConfigError as exc:
+        assert "fetch -c" in str(exc), str(exc)
+    assert not any(r["tg_id"] == TG8 for r in store.list_channels()), "failed update must not add a channel row"
+
+    # CLI wiring: update -> catchup mode, fetch -> window mode (spy records the mode kwarg)
+    modes = []
+
+    async def spy_mode(settings_, store_, spec_list, **kw):
+        modes.append(kw.get("mode"))
+        return [], 0
+
+    real_phase2 = cli_mod._fetch_phase
+    cli_mod._fetch_phase = spy_mode
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = cli_mod.main(["update", "--config", "config.toml", "-c", "modetest"])
+    assert rc == 0 and modes[-1] == "catchup", f"update must use catch-up mode: {modes}"
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = cli_mod.main(["fetch", "--config", "config.toml", "-c", "modetest"])
+    assert rc == 0 and modes[-1] == "window", f"fetch must use window mode: {modes}"
+
+    # update with an unknown explicit spec -> validated before any network work, exit 2
+    err_buf4 = io.StringIO()
+    with contextlib.redirect_stderr(err_buf4):
+        rc = cli_mod.main(["update", "--config", "config.toml", "-c", "ghostchan"])
+    assert rc == 2 and "not in the database" in err_buf4.getvalue(), (rc, err_buf4.getvalue())
+
+    # negative --limit -> clean ConfigError, exit 2
+    err_buf5 = io.StringIO()
+    with contextlib.redirect_stderr(err_buf5):
+        rc = cli_mod.main(["fetch", "--config", "config.toml", "-c", "modetest", "--limit=-1"])
+    assert rc == 2 and "--limit" in err_buf5.getvalue(), (rc, err_buf5.getvalue())
+finally:
+    fmod.resolve_channel = real_resolve
+    cli_mod._fetch_phase = real_phase2
+
+print("PASS fetch/update modes: window kwargs, uncapped catch-up, limit-0 import, unknown-channel guards, CLI wiring")
+
+# ---------------------------------------------------------- spec resolution ----
+# Numeric specs are ambiguous in Telethon (a bare int is only ever PeerUser), so resolve probes
+# user -> PeerChannel -> PeerChat; external "-100..." supergroup ids normalize to internal peer ids.
+from telethon import types as tg_types  # noqa: E402
+
+assert fmod.normalize_channel_spec("-1001335406616") == 1335406616  # external -> internal peer id
+assert fmod.normalize_channel_spec(2001) == 2001                    # int passthrough
+
+
+class ResolveClient(FakeClient):
+    """Fake with get_entity keyed by candidate kind; mirrors Telethon's not-found ValueError."""
+
+    def __init__(self, mapping, messages=()):
+        super().__init__(list(messages))
+        self.mapping = mapping
+        self.seen = []
+
+    async def get_entity(self, cand):
+        if isinstance(cand, int):
+            key = ("user", cand)
+        elif isinstance(cand, tg_types.PeerChannel):
+            key = ("chan", cand.channel_id)
+        elif isinstance(cand, tg_types.PeerChat):
+            key = ("chat", cand.chat_id)
+        else:
+            key = ("name", str(cand))
+        self.seen.append(key)
+        if key not in self.mapping:
+            raise ValueError(f"Could not find the input entity for {cand}")
+        return self.mapping[key]
+
+
+# numeric id that is only a channel peer (the private-group repro): probes past failed PeerUser
+rc_a = ResolveClient({("chan", 2001): tg_types.Channel(id=2001, title="Private Group", photo=None, date=None)},
+                     messages=[FakeMsg(5)])
+res_a = asyncio.run(fmod.fetch_channel(rc_a, store, settings, 2001))
+assert res_a.tg_id == 2001 and rc_a.seen == [("user", 2001), ("chan", 2001)], (res_a, rc_a.seen)
+
+# basic group: PeerChannel misses, PeerChat hits
+rc_b = ResolveClient({("chat", 2002): tg_types.Chat(id=2002, title="Basic Group", photo=None, participants_count=3, date=None, version=1)},
+                     messages=[FakeMsg(6)])
+res_b = asyncio.run(fmod.fetch_channel(rc_b, store, settings, 2002))
+assert res_b.tg_id == 2002 and rc_b.seen[:2] == [("user", 2002), ("chan", 2002)] and ("chat", 2002) in rc_b.seen
+
+# unknown numeric id -> clean ConfigError, no Telethon doc-URL leak
+try:
+    asyncio.run(fmod.fetch_channel(ResolveClient({}), store, settings, 2004))
+    raise AssertionError("unresolvable id should raise ConfigError")
+except ConfigError as exc:
+    assert "docs.telethon.dev" not in str(exc) and "channel/chat peer" in str(exc), str(exc)
+
+# numeric id of a real user -> DM rejection with clear wording
+try:
+    asyncio.run(fmod.fetch_channel(ResolveClient({("user", 2005): tg_types.User(id=2005)}), store, settings, 2005))
+    raise AssertionError("DM account should be rejected")
+except ConfigError as exc:
+    assert "private user account" in str(exc), str(exc)
+
+# unknown username string -> clean error naming the spec
+try:
+    asyncio.run(fmod.fetch_channel(ResolveClient({}), store, settings, "nosuchchan"))
+    raise AssertionError("unknown username should raise ConfigError")
+except ConfigError as exc:
+    assert "nosuchchan" in str(exc) and "docs.telethon.dev" not in str(exc), str(exc)
+
+print("PASS spec resolution: numeric peer probing (user/channel/chat), -100 external ids, clean DM/missing-entity errors")
+
+# ------------------------------------------------------------------------- view ----
+TG9 = 1009
+iso_a = dt.datetime(2026, 12, 15, 12, 0, tzinfo=dt.timezone.utc).isoformat()
+store.add_channel(TG9, "titledchan", "Titled Channel")
+store.insert_posts(TG9, [
+    (1, iso_a, "hello world", None),
+    (2, iso_a, "", None),                               # media-only -> skipped, counted
+    (3, iso_a, "**bold** _em_ stays verbatim", None),   # markdown passthrough test
+])
+store.add_channel(1010, "emptychan", None)
+
+out_buf6 = io.StringIO()
+with contextlib.redirect_stdout(out_buf6):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-c", "titledchan"])
+assert rc == 0, f"expected exit 0, got {rc}"
+s_view = out_buf6.getvalue()
+assert "@titledchan (Titled Channel) — 2 post(s), oldest first · 1 media-only skipped" in s_view, s_view
+assert "#1 | 2026-12-15" in s_view and "hello world" in s_view, s_view
+assert "hello world\n\n[#3 |" in s_view, "posts must be separated by a blank line in plain mode"
+assert "**bold** _em_ stays verbatim" in s_view, s_view
+assert "(no text" not in s_view, "media-only posts must be skipped entirely, not marked"
+
+# dedupe across spec forms (@name + numeric id of same channel) -> one section; modetest has 8 stored posts
+out_buf7 = io.StringIO()
+with contextlib.redirect_stdout(out_buf7):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-c", "@modetest", "-c", str(TG7)])
+s_view2 = out_buf7.getvalue()
+assert rc == 0 and s_view2.count("post(s), oldest first") == 1, f"specs must dedupe: {s_view2}"
+assert "@modetest — 8 post(s)" in s_view2, s_view2
+
+# unknown spec mixed with a valid one -> exit 2, NOTHING printed (validate-all-first)
+err_buf6 = io.StringIO()
+out_buf8 = io.StringIO()
+with contextlib.redirect_stdout(out_buf8), contextlib.redirect_stderr(err_buf6):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-c", "titledchan", "-c", "nosuchchan"])
+assert rc == 2, f"expected exit 2 for unknown view spec, got {rc}"
+assert "not in the database" in err_buf6.getvalue(), err_buf6.getvalue()
+assert out_buf8.getvalue() == "", "failed validation must not print any posts"
+
+# empty stored channel -> friendly note, exit 0
+out_buf9 = io.StringIO()
+with contextlib.redirect_stdout(out_buf9):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-c", "emptychan"])
+assert rc == 0 and "@emptychan — no posts stored" in out_buf9.getvalue(), out_buf9.getvalue()
+
+# missing -c -> argparse usage error, exit 2
+try:
+    cli_mod.main(["view", "--config", "config.toml"])
+    raise AssertionError("view without -c should fail with SystemExit(2)")
+except SystemExit as exc:
+    assert exc.code == 2, f"expected exit 2, got {exc.code}"
+
+# all-media channel (incl. whitespace-only text) -> counted note, nothing else shown
+TG12 = 1012
+store.add_channel(TG12, "allmedia", None)
+store.insert_posts(TG12, [(1, iso_a, "", None), (2, iso_a, "   ", None)])
+out_buf10 = io.StringIO()
+with contextlib.redirect_stdout(out_buf10):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-c", "allmedia"])
+assert rc == 0 and "@allmedia — no text posts stored (2 media-only)" in out_buf10.getvalue(), out_buf10.getvalue()
+
+# markdown mode: H1 header + bare `### <id>` headings with italic timestamp lines
+# (same shape as digest appendix entries), no --- separators (headings delimit posts),
+# verbatim unescaped passthrough
+out_md = io.StringIO()
+with contextlib.redirect_stdout(out_md):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-M", "-c", "titledchan"])
+s_md = out_md.getvalue()
+assert rc == 0, f"expected exit 0, got {rc}"
+assert s_md.startswith("# @titledchan (Titled Channel) — 2 post(s), oldest first · 1 media-only skipped"), s_md
+# post 1 and 3 both at 12:00 UTC -> MSK 15:00; heading is a bare-id anchor target
+assert "### 1\n\n*2026-12-15 15:00*\n\n" in s_md and "### 3\n\n*2026-12-15 15:00*" in s_md, s_md
+assert "**bold** _em_ stays verbatim" in s_md, "markdown text must pass through unescaped"
+assert "---" not in s_md, "headings delimit posts; no --- separators expected"
+assert "(no text" not in s_md
+
+print("PASS view: oldest-first + blank-line spacing, media-only skip note, all-media channel, markdown structure/verbatim, spec dedupe, validate-all-first")
+
+# pipe safety on a big channel: `| head -1` closes the reader early — tgdigest must not traceback
+import shlex  # noqa: E402
+import subprocess  # noqa: E402
+import sys as _sys  # noqa: E402
+
+TG11 = 1011
+store.add_channel(TG11, "bigchan", None)
+# ~300KB of output guarantees the pipe buffer fills after head exits -> real BrokenPipeError path
+store.insert_posts(
+    TG11,
+    [(i, iso_a, f"post {i} " + "y" * 1000, None) for i in range(1, 301)],
+)
+cmd = (
+    f"{shlex.quote(_sys.executable)} -m tgdigest view --config config.toml -c bigchan | head -1; "
+    "exit ${PIPESTATUS[0]}"
+)
+p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+assert p.returncode == 0, f"pipe-to-head exit code {p.returncode}, stderr: {p.stderr}"
+assert "Traceback" not in p.stderr and "BrokenPipe" not in p.stderr, p.stderr
+assert p.stdout.startswith("@bigchan"), p.stdout
+
+print("PASS view pipe-safety: `| head -1` on a large channel exits cleanly (no BrokenPipeError traceback)")
+
+# small output fits the OS pipe buffer entirely: writes never fail mid-run, the buffered tail
+# only EPIPEs at interpreter shutdown — main() must flush explicitly and stay silent about it
+TG15 = 1015
+store.add_channel(TG15, "tinychan", None)
+store.insert_posts(TG15, [(i, iso_a, f"tiny {i}", None) for i in range(1, 4)])
+cmd_small = (
+    f"{shlex.quote(_sys.executable)} -m tgdigest view --config config.toml -c tinychan | head -1; "
+    "exit ${PIPESTATUS[0]}"
+)
+p_small = subprocess.run(["bash", "-c", cmd_small], capture_output=True, text=True)
+assert p_small.returncode == 0, f"pipe-to-head exit code {p_small.returncode}, stderr: {p_small.stderr}"
+assert "Exception ignored" not in p_small.stderr and "BrokenPipe" not in p_small.stderr, p_small.stderr
+
+print("PASS pipe-safety (small output): shutdown-flush tail silenced, no 'Exception ignored' noise")
+
+# ---------------------------------------------------------- forum topics ----
+from telethon.errors import RPCError  # noqa: E402
+
+TG_FORUM = 3001          # private supergroup with topics ("subchats") fixture; no public link needed
+TA, TB = 501, 502        # topic ids — the anchor iter_messages(reply_to=...) accepts (NOT top_message)
+iso_f = dt.datetime(2026, 12, 15, 12, 0, tzinfo=dt.timezone.utc).isoformat()
+
+# -- spec surface: composite CHANNEL/TOPIC_ID parsing + channel-command rejection
+assert fmod.parse_channel_topic("3001/501") == ("3001", 501)
+assert fmod.parse_channel_topic("@forumgroup/501") == ("@forumgroup", 501)
+# t.me links keep legacy path-stripping — topics are never taken from URLs, so no collision
+assert fmod.parse_channel_topic("https://t.me/durov/123") == ("https://t.me/durov/123", None)
+for bad in ("chan/abc", "chan/", "/5", "chan/5.5"):
+    try:
+        fmod.parse_channel_topic(bad)
+        raise AssertionError(f"parse should reject {bad!r}")
+    except ConfigError as exc:
+        assert "TOPIC_ID" in str(exc), str(exc)
+print("PASS forum spec parsing: CHANNEL/TOPIC_ID shapes, t.me non-collision, garbage rejection")
+
+
+# -- legacy-DB migration: thread columns + topics table added additively; cascades intact
+mig_path = Path("legacy_topics.db")
+old2 = sqlite3.connect(str(mig_path))
+old2.executescript("""
+CREATE TABLE channels (tg_id INTEGER PRIMARY KEY, username TEXT, title TEXT,
+                       added_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE posts (id INTEGER PRIMARY KEY, channel_tg_id INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
+                    message_id INTEGER NOT NULL, date TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', raw_json TEXT,
+                    UNIQUE(channel_tg_id, message_id));
+INSERT INTO channels (tg_id, username) VALUES (3099, 'legacyforum');
+INSERT INTO posts (channel_tg_id, message_id, date, text) VALUES (3099, 1, '2026-12-15T12:00:00+00:00', 'legacy post');
+""")
+old2.commit(); old2.close()
+s_mig = Store(mig_path)
+pcols = {r["name"] for r in s_mig.conn.execute("PRAGMA table_info(posts)")}
+assert {"reply_to_msg_id", "thread_id"} <= pcols, f"migration must add thread columns: {pcols}"
+ttabs = {r[0] for r in s_mig.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+assert "topics" in ttabs, "topics table must be created on legacy DBs"
+assert s_mig.record_thread_info(3099, [(1, TA, None)]) == 1          # stamping works on migrated rows
+s_mig.replace_topics(3099, [(TA, "Legacy topic", 1, False, iso_f)])
+assert [r["topic_id"] for r in s_mig.list_topics(3099)] == [TA]
+s_mig.remove_channel(3099)                                           # removal cascades posts AND topics
+assert s_mig.conn.execute("SELECT COUNT(*) FROM posts WHERE channel_tg_id=3099").fetchone()[0] == 0
+assert s_mig.list_topics(3099) == [], "topics must cascade-delete with the channel"
+s_mig.close(); mig_path.unlink()
+print("PASS legacy migration: thread columns + topics table added; cascades intact")
+
+# -- record_thread_info semantics: fresh reply links, no-op skips, COALESCE-additive stamps
+TG_TS = 3010
+store.add_channel(TG_TS, "threadsem", None)
+store.insert_posts(TG_TS, [(1, iso_f, "t", None)])
+
+
+def _ts_row():
+    return store.conn.execute(
+        "SELECT reply_to_msg_id, thread_id FROM posts WHERE channel_tg_id=? AND message_id=1", (TG_TS,)
+    ).fetchone()
+
+
+assert store.record_thread_info(TG_TS, [(1, TA, None)]) == 1   # new reply link recorded
+assert store.record_thread_info(TG_TS, [(1, TA, None)]) == 0   # identical values -> skipped; count = newly stamped/healed
+assert store.record_thread_info(TG_TS, [(1, TA, TA)]) == 1     # thread healed onto an existing row
+assert (_ts_row()["reply_to_msg_id"], _ts_row()["thread_id"]) == (TA, TA)
+assert store.record_thread_info(TG_TS, [(1, TA, None)]) == 0   # a run that can't resolve never erases the stamp
+assert _ts_row()["thread_id"] == TA, "COALESCE-additive: thread stamps are immutable once set"
+print("PASS record_thread_info: fresh links, no-op skips, additive (non-erasing) stamps")
+
+# -- fake Telethon pieces for forum fetching
+class ForumMsg(FakeMsg):
+    def __init__(self, mid, text="post", rep=None):
+        super().__init__(mid, text)
+        self.reply_to_msg_id = rep
+
+
+class ForumClient(FakeClient):
+    """Fake client that also answers GetForumTopicsRequest (the enumeration RPC)."""
+
+    def __init__(self, messages=(), topics=(), rpc_error=False):
+        super().__init__(list(messages))
+        self.topics = list(topics)
+        self.rpc_error = rpc_error
+        self.topic_calls = []
+
+    async def __call__(self, request):
+        self.topic_calls.append(request)
+        if self.rpc_error:
+            raise RPCError("400 something", "not a forum")  # any RPCError => enumerate returns None
+        return SimpleNamespace(topics=self.topics)
+
+    async def disconnect(self):
+        pass
+
+
+TOPICS_FIX = [
+    SimpleNamespace(id=TA, title="Alpha topic", top_message=100, closed=False),
+    SimpleNamespace(id=TB, title="Beta topic", top_message=200, closed=True),
+]
+
+
+def make_fake_entity(tg_id, username=None, title=None, forum=True):
+    ent = SimpleNamespace(id=tg_id, username=username, title=title, forum=forum)
+
+    async def fake_resolve(client, spec):
+        return ent
+    return fake_resolve
+
+
+real_resolve_f = fmod.resolve_channel
+real_start_f = getattr(fmod, "start_client", None)
+real_phase_f = cli_mod._fetch_phase
+real_chat_f = dg._chat
+try:
+    # -- window fetch of a forum: topics enumerated once, threads stamped from reply chains
+    fmod.resolve_channel = make_fake_entity(TG_FORUM, username="forumgroup", title="Forum Group")
+    fc1 = ForumClient([
+        ForumMsg(100, "alpha root", rep=TA),     # topic root: replies point AT the topic id
+        ForumMsg(101, "beta reply", rep=100),    # top-level reply -> resolves through the batch chain
+        ForumMsg(102, "", rep=TA),               # media-only post inside a topic (stored, never prompted)
+        ForumMsg(200, "gamma root", rep=TB),     # second topic in the same group
+        ForumMsg(201, "delta general"),          # no reply at all -> NULL-thread "general" bucket
+        ForumMsg(202, "orphan reply", rep=999),  # ancestor not stored -> stays NULL (no stamp invented)
+    ], topics=TOPICS_FIX)
+    res1 = asyncio.run(fmod.fetch_channel(fc1, store, settings, "forumgroup"))
+    assert res1.tg_id == TG_FORUM and res1.new_posts == 6
+    threads = {r["message_id"]: r["thread_id"] for r in store.conn.execute(
+        "SELECT message_id, thread_id FROM posts WHERE channel_tg_id=?", (TG_FORUM,))}
+    assert threads == {100: TA, 101: TA, 102: TA, 200: TB, 201: None, 202: None}, threads
+    # 5 rows changed: every reply link recorded; the general post (#201) matched no UPDATE branch
+    assert res1.forum_topics == 2 and res1.thread_stamped == 5, (res1.forum_topics, res1.thread_stamped)
+    tl = {r["topic_id"]: r for r in store.list_topics(TG_FORUM)}
+    assert tl[TA]["title"] == "Alpha topic" and not tl[TA]["closed"] and tl[TB]["closed"] == 1
+    assert tl[TA]["fetched_at"], "topic cache must record a fetch time"
+
+    # -- catch-up across runs: chain ancestor stored earlier -> resolved via post_links fallback
+    fc2 = ForumClient([ForumMsg(300, "alpha child", rep=100)], topics=TOPICS_FIX)
+    res2 = asyncio.run(fmod.update_channel(fc2, store, settings, "forumgroup"))
+    assert fc2.calls == [{"min_id": 202, "limit": None}], f"catch-up contract must stay intact: {fc2.calls}"
+    r300 = store.conn.execute(
+        "SELECT thread_id FROM posts WHERE channel_tg_id=? AND message_id=300", (TG_FORUM,)).fetchone()
+    assert r300["thread_id"] == TA and res2.thread_stamped == 1, "cross-run chain resolution failed"
+
+    # -- non-forum control: zero topic RPCs, zero writes to the thread columns (bit-for-bit unchanged)
+    TG_PLAIN = 3002
+    fmod.resolve_channel = make_fake_entity(TG_PLAIN, username="plainchan", forum=False)
+    fc_plain = ForumClient([ForumMsg(1, "plain post", rep=TA)], topics=TOPICS_FIX)
+    res_p = asyncio.run(fmod.fetch_channel(fc_plain, store, settings, "plainchan"))
+    assert fc_plain.topic_calls == [], "non-forum must never enumerate topics"
+    assert res_p.forum_topics == 0 and res_p.thread_stamped == 0
+    pr = store.conn.execute(
+        "SELECT reply_to_msg_id, thread_id FROM posts WHERE channel_tg_id=? AND message_id=1", (TG_PLAIN,)
+    ).fetchone()
+    assert pr["thread_id"] is None and pr["reply_to_msg_id"] is None, "non-forum: no thread writes at all"
+
+    # -- forum whose topics cannot be listed: warning on stderr, posts stored unstamped, no crash
+    TG_ERR = 3003
+    fmod.resolve_channel = make_fake_entity(TG_ERR, username="errforum")
+    fc_err = ForumClient([ForumMsg(5, "x", rep=TA)], rpc_error=True)
+    err_cap = io.StringIO()
+    with contextlib.redirect_stderr(err_cap):
+        res_e = asyncio.run(fmod.fetch_channel(fc_err, store, settings, "errforum"))
+    assert "looks like a forum" in err_cap.getvalue(), err_cap.getvalue()
+    assert res_e.forum_topics == 0 and res_e.thread_stamped == 0
+    assert store.conn.execute(
+        "SELECT thread_id FROM posts WHERE channel_tg_id=? AND message_id=5", (TG_ERR,)
+    ).fetchone()[0] is None
+
+    # -- topic-scoped digests: separate files, isolated prompts/appendices, "- Topic:" header line
+    caps = []
+
+    def make_stub(body):
+        def stub(s, sys_p, user_c):
+            caps.append(user_c)
+            return body
+        return stub
+
+    dg._chat = make_stub("Root (#100) and child (#300).")
+    pa = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
+                              thread_id=TA, topic_title="Alpha topic")
+    fa = settings.paths.out_dir / f"forumgroup_t{TA}_{period.label}.md"
+    assert pa == fa and fa.is_file(), f"topic digest must land at {fa}"
+    ca = caps[-1]
+    for frag in ("alpha root", "beta reply", "alpha child"):
+        assert frag in ca, f"topic A prompt missing {frag!r}"
+    for frag in ("gamma root", "delta general", "orphan reply"):
+        assert frag not in ca, f"topic A prompt must not leak other topics/general: {frag!r}"
+    assert "--- Topic:" not in ca, "topic-scoped prompts stay flat — no section headers"
+    ta_content = fa.read_text()
+    assert "- Topic: Alpha topic" in ta_content
+    assert "Posts in period: 4" in ta_content and "skipped 1 without text" in ta_content
+    assert "### 100" in ta_content and "### 300" in ta_content and "### 200" not in ta_content
+    assert "## Cited Posts (2 of 3)" in ta_content, "appendix counts topic-local text posts only"
+
+    dg._chat = make_stub("Gamma (#200).")
+    pb = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
+                              thread_id=TB, topic_title="Beta topic")
+    fb = settings.paths.out_dir / f"forumgroup_t{TB}_{period.label}.md"
+    assert pb == fb and fb.is_file()
+    for frag in ("gamma root",):
+        assert frag in caps[-1]
+    for frag in ("alpha root", "delta general"):
+        assert frag not in caps[-1], f"topic B prompt must stay scoped: {frag!r}"
+    tb_content = fb.read_text()
+    assert "- Topic: Beta topic" in tb_content and "Posts in period: 1" in tb_content
+    assert "### 200" in tb_content and "## Cited Posts (1 of 1)" in tb_content
+
+    # zero-citation re-run overwrites the same file without the appendix section; uncached title -> "#id"
+    dg._chat = make_stub("No refs here.")
+    pb2 = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period, thread_id=TB)
+    assert pb2 == fb and "## Cited Posts" not in fb.read_text() and "- Topic: #502" in fb.read_text()
+
+    # -- whole-channel digest of a forum: prompt grouped by topic stamp (NULL bucket first, then
+    # topics ordered by earliest post), NULL-thread posts included & citable; plain channel stays flat
+    dg._chat = make_stub("General (#201) plus root (#100).")
+    pw = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period)
+    fw = settings.paths.out_dir / f"forumgroup_{period.label}.md"
+    assert pw == fw and fw.is_file()
+    cw = caps[-1]
+    for frag in ("delta general", "orphan reply", "alpha root", "gamma root"):
+        assert frag in cw, f"whole-channel prompt must include every bucket: {frag!r}"
+    assert "grouped by forum topic" in cw, "forum-shaped whole-channel prompt announces grouping"
+    i0, ia, ib = cw.index("--- Topic: No topic ---"), cw.index("Alpha topic (#501)"), cw.index("Beta topic (#502)")
+    assert i0 < ia < ib, f"sections must be NULL-first then topics by earliest post: {i0}, {ia}, {ib}"
+    w_content = fw.read_text()
+    assert "- Topic:" not in w_content  # no single-topic header line; "- Topics in period:" is a different shape
+    assert "- Topics in period: 2" in w_content, "forum whole-channel digest counts distinct threads"
+    assert "Posts in period: 7" in w_content and "skipped 1 without text" in w_content
+    assert "### 201" in w_content and "## Cited Posts (2 of 6)" in w_content
+
+    # -- forum_sections unit pins: plain rows -> None (bit-for-bit flat), uncached topic -> "#tid" fallback
+    secs = dg.forum_sections(store.channel_posts(TG_FORUM), {TA: "Alpha topic", TB: "Beta topic"})
+    assert [lab for lab, _ in secs] == ["No topic", "Alpha topic (#501)", "Beta topic (#502)"]
+    assert dg.forum_sections(store.channel_posts(TG_PLAIN)) is None, "non-forum rows must never group"
+
+    # -- view scoping: one topic, two topics in one run, unknown topic id fallback, whole channel
+    out_tv = io.StringIO()
+    with contextlib.redirect_stdout(out_tv):
+        rc = cli_mod.main(["view", "--config", "config.toml", "-c", f"forumgroup/{TA}"])
+    assert rc == 0
+    sv = out_tv.getvalue()
+    assert "@forumgroup (Forum Group) · topic Alpha topic — 3 post(s), oldest first · 1 media-only skipped" in sv, sv
+    for frag in ("alpha root", "beta reply", "alpha child"):
+        assert frag in sv
+    for frag in ("gamma root", "delta general"):
+        assert frag not in sv, f"topic-scoped view must stay scoped: {frag!r}"
+
+    out_tv2 = io.StringIO()
+    with contextlib.redirect_stdout(out_tv2):
+        rc = cli_mod.main(["view", "--config", "config.toml", "-c", str(TG_FORUM) + "/" + str(TB),
+                           "-c", f"forumgroup/999"])
+    sv2 = out_tv2.getvalue()
+    assert rc == 0 and "@forumgroup (Forum Group) · topic Beta topic — 1 post(s)" in sv2, sv2
+    assert "· topic #999 — no posts stored" in sv2, f"unknown topic id falls back to '#id': {sv2}"
+
+    out_tv3 = io.StringIO()
+    with contextlib.redirect_stdout(out_tv3):
+        rc = cli_mod.main(["view", "--config", "config.toml", "-c", "forumgroup"])
+    sv3 = out_tv3.getvalue()
+    assert rc == 0 and "@forumgroup (Forum Group) — 6 post(s), oldest first · 1 media-only skipped" in sv3, sv3
+    assert "delta general" in sv3 and "orphan reply" in sv3, "NULL-thread bucket shows only whole-channel"
+    # grouped plain view: NULL section first, then topics by earliest post (#100 < #200)
+    g0 = sv3.index("--- Topic: No topic ---")
+    ga = sv3.index("--- Topic: Alpha topic (#501) ---")
+    gb = sv3.index("--- Topic: Beta topic (#502) ---")
+    assert g0 < ga < gb, f"plain view sections order wrong: {g0}, {ga}, {gb}"
+
+    out_tm = io.StringIO()
+    with contextlib.redirect_stdout(out_tm):
+        rc = cli_mod.main(["view", "--config", "config.toml", "-M", "-c", "forumgroup"])
+    smv = out_tm.getvalue()
+    assert rc == 0 and "## Topic: No topic" in smv, smv
+    assert smv.index("## Topic: Alpha topic (#501)") < smv.index("## Topic: Beta topic (#502)"), \
+        "-M view must group topics by earliest post under H2 headings"
+    assert "### 300" in smv and "### 201" in smv, "-M entries keep bare-id anchors inside groups"
+
+    # -- CLI summarize: fresh forum digest runs offline; whole-channel prompt is grouped and no hint prints
+    fetch_calls = []
+
+    async def spy_hint(*a, **kw):
+        fetch_calls.append(a)
+        return [], 0
+
+    cli_mod._fetch_phase = spy_hint
+    dg._chat = make_stub("Mixed body.")
+    out_sh = io.StringIO()
+    with contextlib.redirect_stdout(out_sh):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "forumgroup"])
+    assert rc == 0 and not fetch_calls, f"fresh forum must not trigger a fetch phase: {fetch_calls}"
+    sh = out_sh.getvalue()
+    assert "is a forum" not in sh and "note:" not in sh, f"per-topic hint is gone (digest is grouped now): {sh}"
+    cw2 = caps[-1]
+    j0, ja, jb = cw2.index("--- Topic: No topic ---"), cw2.index("Alpha topic (#501)"), cw2.index("Beta topic (#502)")
+    assert j0 < ja < jb, f"CLI whole-channel prompt must be grouped in section order: {j0}, {ja}, {jb}"
+
+    out_sh2 = io.StringIO()
+    with contextlib.redirect_stdout(out_sh2):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", f"forumgroup/{TA}"])
+    assert rc == 0 and "--- Topic:" not in caps[-1], "topic-scoped CLI run stays flat, no sections"
+
+    # -- topics command: live listing + cache, dedupe across spec forms, stored-only validation
+    fmod.resolve_channel = make_fake_entity(TG_FORUM, username="forumgroup", title="Forum Group")
+    topic_client = ForumClient(topics=TOPICS_FIX)
+    start_calls = []
+
+    async def fake_start(settings_):
+        start_calls.append(settings_)
+        return topic_client
+
+    fmod.start_client = fake_start
+    out_top = io.StringIO()
+    with contextlib.redirect_stdout(out_top):
+        rc = cli_mod.main(["topics", "--config", "config.toml", "-c", "forumgroup", "-c", str(TG_FORUM)])
+    st = out_top.getvalue()
+    assert rc == 0, f"topics listing failed: {st}"
+    assert st.count("Forum Group (3001) — 2 topic(s):") == 1, f"@name + numeric id must list once: {st}"
+    assert "Alpha topic — 4 stored post(s)" in st and "Beta topic [closed] — 1 stored post(s)" in st, st
+    assert "-c 3001/501" in st, "listing must point at the per-topic spec form"
+
+    # unknown spec -> clean error before any network work (delta check: the listing above already ran)
+    n_starts_before = len(start_calls)
+    err_tu = io.StringIO()
+    with contextlib.redirect_stderr(err_tu):
+        rc = cli_mod.main(["topics", "--config", "config.toml", "-c", "nosuchgroup"])
+    assert rc == 2 and "not in the database" in err_tu.getvalue() and len(start_calls) == n_starts_before, \
+        f"unknown topics spec must fail before network: {err_tu.getvalue()}"
+
+    # suffix on `topics` itself -> rejected (it lists whole groups)
+    err_ts = io.StringIO()
+    with contextlib.redirect_stderr(err_ts):
+        rc = cli_mod.main(["topics", "--config", "config.toml", "-c", f"{TG_FORUM}/{TA}"])
+    assert rc == 2 and "/topic suffix" in err_ts.getvalue(), (rc, err_ts.getvalue())
+
+    # non-forum chat -> clean note, exit 1, no traceback
+    store.add_channel(3004, "noforum", None)
+    nf_ent = SimpleNamespace(id=3004, username="noforum", title=None, forum=False)
+
+    async def nf_resolve(client, spec):
+        return nf_ent
+
+    fmod.resolve_channel = nf_resolve
+    topic_client.rpc_error = True  # GetForumTopics RPCError => "not a forum"
+    out_nf = io.StringIO()
+    with contextlib.redirect_stdout(out_nf):
+        rc = cli_mod.main(["topics", "--config", "config.toml", "-c", "noforum"])
+    assert rc == 1 and "not a forum — no topics to list" in out_nf.getvalue(), out_nf.getvalue()
+
+    # -- channel-level commands refuse /TOPIC_ID before any network work
+    rej_calls = []
+
+    async def spy_reject(*a, **kw):
+        rej_calls.append(a)
+        return [], 0
+
+    cli_mod._fetch_phase = spy_reject
+    for verb in ("fetch", "update"):
+        err_r = io.StringIO()
+        with contextlib.redirect_stderr(err_r):
+            rc = cli_mod.main([verb, "--config", "config.toml", "-c", f"{TG_FORUM}/{TA}"])
+        assert rc == 2 and "/topic suffix" in err_r.getvalue(), (verb, rc, err_r.getvalue())
+    assert not rej_calls, "suffix rejection must happen before the fetch phase"
+
+    # channels --remove: rejected spec deletes nothing
+    err_rc = io.StringIO()
+    with contextlib.redirect_stderr(err_rc):
+        rc = cli_mod.main(["channels", "--config", "config.toml", "--remove", f"{TG_FORUM}/{TA}"])
+    assert rc == 2 and "/topic suffix" in err_rc.getvalue(), (rc, err_rc.getvalue())
+    assert any(r["tg_id"] == TG_FORUM for r in store.list_channels()), "rejected removal must delete nothing"
+
+finally:
+    fmod.resolve_channel = real_resolve_f
+    if real_start_f is not None:
+        fmod.start_client = real_start_f
+    cli_mod._fetch_phase = real_phase_f
+    dg._chat = real_chat_f
+
+print("PASS forum topics: stamping (batch + cross-run chains), non-forum/RPCError paths, topic digests"
+      " in isolation, grouped whole-channel output (view+prompt section order), NULL-bucket-first rule,"
+      " view/summarize scoping, topics command, suffix rejections")
+
+# ------------------------------------------------------ sender attribution ----
+from telethon.tl.functions.users import GetUsersRequest  # noqa: E402
+
+SENDER_TG = 3201     # direct-DB fixture channel (labels, digest prompt/appendix, view)
+SENDER_TG2 = 3202    # fetch-resolver fixture channel (RPC counting)
+SENDER_TG3 = 3203    # shared-sender-across-chats fixture
+
+
+class SenderMsg(FakeMsg):
+    """Fake message carrying a sender_id (messages without one simply omit the attribute)."""
+
+    def __init__(self, mid, text="post", sender_id=None):
+        super().__init__(mid, text)
+        if sender_id is not None:
+            self.sender_id = sender_id
+
+
+def fake_user(uid, username=None, first=None, last=None, title=None):
+    return SimpleNamespace(id=uid, username=username, first_name=first, last_name=last, title=title)
+
+
+class SenderClient(FakeClient):
+    """FakeClient that also answers GetUsersRequest; user_calls records each RPC's id chunk."""
+
+    def __init__(self, messages, users=None, fail=False):
+        super().__init__(messages)
+        self.users = users or {}
+        self.fail = fail
+        self.user_calls: list[list[int]] = []
+
+    async def __call__(self, request):
+        if isinstance(request, GetUsersRequest):
+            self.user_calls.append(list(request.id))
+            if self.fail:
+                raise RuntimeError("RPC boom")  # resolution failure must warn + continue, never sink the fetch
+            return [self.users[i] for i in request.id if i in self.users]
+        return None
+
+
+_iso_now = dt.datetime.now(dt.timezone.utc).isoformat()
+
+# -- DB layer: stamping semantics --------------------------------------------------
+store.add_channel(SENDER_TG, "sendertest", "Sender Test")
+store.insert_posts(SENDER_TG, [
+    (1, "2026-12-15T10:00:00+00:00", "stamped but never resolved", None),
+    (2, "2026-12-15T11:00:00+00:00", "stamped via record_senders", None),
+    (5, "2026-12-15T12:00:00+00:00", "legacy row — sender never stamped", None),
+])
+assert store.record_senders(SENDER_TG, [(1, 3199), (2, 3102)]) == 2, "NULL senders must heal on stamp"
+assert store.record_senders(SENDER_TG, [(1, 3199), (2, 3102)]) == 0, "identical re-stamp is a no-op (count = newly healed)"
+
+n_new = store.cache_senders([
+    (3101, "durov", None, None, None, _iso_now),                       # username wins
+    (3102, None, "Ivan", "Petrov", None, _iso_now),                    # full name fallback
+    (3103, None, None, None, None, _iso_now),                          # empty names -> unknown(<id>)
+    (3104, None, "Deleted Account", None, None, _iso_now),             # deleted account: whatever the API returned
+    (3106, None, None, None, "Tech News", _iso_now),                   # channel/chat sender -> title path
+])
+assert n_new == 5
+assert store.cache_senders([(3101, "renamed_handle", None, None, None, _iso_now)]) == 0, "cache is insert-only: never refreshes"
+rows_3101 = store.sender_rows([3101])[3101]
+assert rows_3101["username"] == "durov", "stale-by-design cache keeps the first resolved identity"
+assert store.cached_sender_ids([3101, 9999]) == {3101}
+
+# -- author label format pins -------------------------------------------------------
+assert dg.author_label(store.sender_rows([3101])[3101], 3101) == "durov(3101)"
+assert dg.author_label(store.sender_rows([3102])[3102], 3102) == "Ivan Petrov(3102)"
+assert dg.author_label(store.sender_rows([3103])[3103], 3103) == "unknown(3103)"
+assert dg.author_label(store.sender_rows([3104])[3104], 3104) == "Deleted Account(3104)"
+assert dg.author_label(store.sender_rows([3106])[3106], 3106) == "Tech News(3106)"
+assert dg.author_label(None, 3199) == "unknown(3199)", "stamped-but-unresolvable sender falls back to unknown(<id>)"
+assert dg.author_label(None, None) is None, "legacy NULL sender_id omits the author segment entirely"
+
+line_legacy = dg.post_line({"message_id": 1, "date": "2026-12-15T10:00:00+00:00", "text": "x"}, 0)
+assert line_legacy.startswith("[#1 | 2026-"), f"legacy rows keep the old author-less shape: {line_legacy!r}"
+senders_all = store.sender_rows([3102, 3199])
+rows_by_id = {int(r["message_id"]): r for r in store.channel_posts(SENDER_TG)}
+assert dg.post_line(rows_by_id[2], 0, senders_all).startswith("[#2 | Ivan Petrov(3102) |")
+assert dg.post_line(rows_by_id[1], 0, senders_all).startswith("[#1 | unknown(3199) |"), "stamped-uncached shows unknown(<id>)"
+print("PASS sender DB stamping + author label format pins (username/name/title/unknown/deleted/NULL)")
+
+# -- digest prompt + appendix shapes --------------------------------------------------
+cap = {}
+
+
+def sender_chat(s, system_prompt, user_content):
+    cap["content"] = user_content
+    return "Unresolved (#1), stamped (#2) and legacy (#5) all noted."
+
+
+real_chat_senders = dg._chat
+dg._chat = sender_chat
+p_sender = dg.summarize_channel(settings, store, SENDER_TG, "sendertest", "Sender Test", period)
+assert p_sender is not None
+prompt_txt = cap["content"]
+assert "[#1 | unknown(3199) | 2026-12-15 13:00]" in prompt_txt, f"stamped-but-unresolved sender shows unknown(<id>): {prompt_txt!r}"
+assert "[#2 | Ivan Petrov(3102) | 2026-12-15 14:00]" in prompt_txt, prompt_txt
+assert "[#5 | 2026-12-15 15:00]" in prompt_txt, f"legacy NULL-sender row must keep the author-less prompt shape: {prompt_txt!r}"
+digest_sender = p_sender.read_text()
+assert "### 1\n\n*unknown(3199) · 2026-12-15 13:00*\n" in digest_sender, digest_sender
+assert "### 2\n\n*Ivan Petrov(3102) · 2026-12-15 14:00*\n" in digest_sender, digest_sender
+assert "### 5\n\n*2026-12-15 15:00*\n" in digest_sender, "legacy appendix entry keeps the bare timestamp line"
+dg._chat = real_chat_senders
+print("PASS digest prompt/appendix author segments (stamped + unknown + legacy shapes)")
+
+# -- view output (plain + markdown) -----------------------------------------------------
+out_view = io.StringIO()
+with contextlib.redirect_stdout(out_view):
+    rc_v = cli_mod.main(["view", "--config", "config.toml", "-c", "sendertest"])
+assert rc_v == 0
+v_txt = out_view.getvalue()
+assert "[#1 | unknown(3199) | 2026-12-15 13:00]" in v_txt, v_txt
+assert "[#2 | Ivan Petrov(3102) | 2026-12-15 14:00]" in v_txt, v_txt
+assert "[#5 | 2026-12-15 15:00]" in v_txt and "[#5 | unknown" not in v_txt, "legacy view row stays author-less"
+
+out_vm = io.StringIO()
+with contextlib.redirect_stdout(out_vm):
+    rc_vm = cli_mod.main(["view", "--config", "config.toml", "-M", "-c", "sendertest"])
+assert rc_vm == 0
+vm_txt = out_vm.getvalue()
+assert "### 2\n\n*Ivan Petrov(3102) · 2026-12-15 14:00*\n" in vm_txt, vm_txt
+assert "### 5\n\n*2026-12-15 15:00*\n" in vm_txt, vm_txt
+print("PASS view plain/-M author rendering")
+
+# -- fetch resolver: RPC counting, cache-once, partial queries --------------------------
+real_resolve_s = fmod.resolve_channel
+try:
+    store.add_channel(SENDER_TG2, "senderfetch", None)
+    fmod.resolve_channel = make_fake_resolve(SENDER_TG2, username="senderfetch")
+    users_b = {3110: fake_user(3110, username="alice"), 3111: fake_user(3111, first="Bob", last="Builder")}
+    msgs_b = [SenderMsg(20, sender_id=3110), SenderMsg(21, sender_id=3111), SenderMsg(22)]  # msg without sender -> no stamp
+    fc_b = SenderClient(msgs_b, users_b)
+    res_b = asyncio.run(fmod.fetch_channel(fc_b, store, settings, "senderfetch"))
+    assert fc_b.user_calls == [[3110, 3111]], f"first fetch resolves all missing senders in one RPC: {fc_b.user_calls}"
+    assert res_b.senders_cached == 2, res_b
+
+    # re-fetch of the same window: everything cached -> zero extra RPCs (cache-once guarantee)
+    fc_b2 = SenderClient(msgs_b, users_b)
+    res_b2 = asyncio.run(fmod.fetch_channel(fc_b2, store, settings, "senderfetch"))
+    assert fc_b2.user_calls == [], f"repeat fetch must cost zero sender RPCs: {fc_b2.user_calls}"
+    assert res_b2.senders_cached == 0
+
+    # new senders arrive -> only the *missing* ids are queried (catch-up semantics)
+    msgs_c = [SenderMsg(23, sender_id=3111), SenderMsg(24, sender_id=3113)]
+    fc_b3 = SenderClient(msgs_c, {**users_b, 3113: fake_user(3113, username="carol")})
+    res_b3 = asyncio.run(fmod.update_channel(fc_b3, store, settings, "senderfetch"))
+    assert fc_b3.user_calls == [[3113]], f"only uncached ids may hit GetUsers: {fc_b3.user_calls}"
+    assert res_b3.senders_cached == 1
+
+    # same sender posting into a different chat is already cached -> no RPC at all
+    store.add_channel(SENDER_TG3, "senderpeer", None)
+    fmod.resolve_channel = make_fake_resolve(SENDER_TG3, username="senderpeer")
+    fc_d = SenderClient([SenderMsg(30, sender_id=3110)], users_b)
+    res_d = asyncio.run(fmod.fetch_channel(fc_d, store, settings, "senderpeer"))
+    assert fc_d.user_calls == [], f"shared sender across chats must resolve once globally: {fc_d.user_calls}"
+    assert res_d.senders_cached == 0
+
+    # GetUsers chunking: >200 ids split into <=200-sized RPCs
+    big_ids = set(range(4000, 4250))  # 250 ids -> chunks of 200 + 50
+    fc_chunk = SenderClient([], {i: fake_user(i) for i in big_ids})
+    added = asyncio.run(fmod._resolve_senders(fc_chunk, store, big_ids))
+    assert sorted(len(c) for c in fc_chunk.user_calls) == [50, 200], fc_chunk.user_calls
+    assert added == 250
+
+    # resolution failure: warning on stderr, download still succeeds, nothing cached, retried next run
+    store.add_channel(3204, "senderfail", None)
+    fmod.resolve_channel = make_fake_resolve(3204, username="senderfail")
+    fc_fail = SenderClient([SenderMsg(40, sender_id=3120)], {}, fail=True)
+    err_s = io.StringIO()
+    with contextlib.redirect_stderr(err_s):
+        res_f = asyncio.run(fmod.fetch_channel(fc_fail, store, settings, "senderfail"))
+    assert res_f.new_posts == 1 and res_f.senders_cached == 0, res_f
+    assert "could not resolve" in err_s.getvalue(), err_s.getvalue()
+    assert 3120 not in store.cached_sender_ids([3120]), "failed resolution must stay uncached for retry"
+    fc_retry = SenderClient([], {3120: fake_user(3120, username="retried")})
+    asyncio.run(fmod._resolve_senders(fc_retry, store, [3120]))  # next run heals it
+    assert store.sender_rows([3120])[3120]["username"] == "retried"
+
+    # channel-as-sender: broadcast posts carry the host chat's own peer id as sender_id. That id
+    # is excluded from GetUsers (channel peers can't be fetched there), stamped on the post, and
+    # rendered from the channels table instead — username wins over title like any other author.
+    SENDER_TG4, SENDER_TG5 = 3205, 3206
+    store.add_channel(SENDER_TG4, "bcasttest", "Broadcast Test")
+    store.add_channel(SENDER_TG5, None, "Solo Channel")  # no username -> title path
+    fmod.resolve_channel = make_fake_resolve(SENDER_TG4, username="bcasttest")
+    fc_bc = SenderClient([SenderMsg(50, sender_id=SENDER_TG4), SenderMsg(51, sender_id=-(10**12 + SENDER_TG4))])
+    # msg 51 uses the external -100… form Telethon reports for channel senders; it must normalize
+    # to the internal peer id (stamped + excluded from GetUsers) exactly like msg 50.
+    res_bc = asyncio.run(fmod.fetch_channel(fc_bc, store, settings, "bcasttest"))
+    assert fc_bc.user_calls == [], f"host-chat sender ids must never hit GetUsers: {fc_bc.user_calls}"
+    assert res_bc.new_posts == 2 and res_bc.senders_cached == 0, res_bc
+    bc_rows = {int(r["message_id"]): r for r in store.channel_posts(SENDER_TG4)}
+    assert bc_rows[51]["sender_id"] == SENDER_TG4, "external -100… sender ids must normalize to internal peer ids"
+    bc_senders = {SENDER_TG4: dg.channel_sender_row("bcasttest", "Broadcast Test")}
+    assert dg.post_line(bc_rows[50], 0, bc_senders).startswith("[#50 | bcasttest(3205) |"), "username wins for channel senders"
+    solo_senders = {SENDER_TG5: dg.channel_sender_row(None, "Solo Channel")}
+    store.insert_posts(SENDER_TG5, [(60, "2026-12-15T10:00:00+00:00", "solo post", None)])
+    store.record_senders(SENDER_TG5, [(60, SENDER_TG5)])  # broadcast-style: sender == host chat id
+    solo_rows = {int(r["message_id"]): r for r in store.channel_posts(SENDER_TG5)}
+    assert dg.post_line(solo_rows[60], 0, solo_senders).startswith("[#60 | Solo Channel(3206) |"), "title path for username-less channels"
+
+    # ...and the CLI renders it end-to-end: view + digest prompt/appendix use the stored channel identity
+    out_bc = io.StringIO()
+    with contextlib.redirect_stdout(out_bc):
+        rc_bc = cli_mod.main(["view", "--config", "config.toml", "-c", "bcasttest"])
+    assert rc_bc == 0 and "[#50 | bcasttest(3205) |" in out_bc.getvalue(), out_bc.getvalue()
+
+    def sender_chat_bcast(s, system_prompt, user_content):
+        cap["content"] = user_content
+        return "Broadcast note (#50)."
+
+    cap["content"] = ""
+    dg._chat = sender_chat_bcast
+    p_bc = dg.summarize_channel(settings, store, SENDER_TG4, "bcasttest", "Broadcast Test", period)
+    dg._chat = real_chat_senders
+    assert "[#50 | bcasttest(3205) |" in cap["content"], cap["content"]
+    assert "### 50\n\n*bcasttest(3205) ·" in p_bc.read_text(), "appendix shows channel-as-sender too"
+finally:
+    fmod.resolve_channel = real_resolve_s
+print("PASS sender resolution: one RPC for missing ids, cache-once re-fetches, partial queries,"
+      " chunking >200, shared senders resolved once, failure warns + retries next run")
+
+# -- legacy DB migration adds sender_id ---------------------------------------------------
+legacy_p = Path("legacy_sender.db")
+lg = sqlite3.connect(str(legacy_p))
+lg.executescript("""
+CREATE TABLE channels (tg_id INTEGER PRIMARY KEY, username TEXT, title TEXT, added_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE posts (id INTEGER PRIMARY KEY, channel_tg_id INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
+                    message_id INTEGER NOT NULL, date TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', raw_json TEXT,
+                    UNIQUE(channel_tg_id, message_id));
+INSERT INTO channels (tg_id, username) VALUES (9, 'legacy');
+INSERT INTO posts (channel_tg_id, message_id, date, text) VALUES (9, 1, '2026-12-15T10:00:00+00:00', 'old row');
+""")
+lg.commit(); lg.close()
+s_leg = Store(legacy_p)
+leg_rows = s_leg.posts_in_range(9, "2026-01-01", "2027-01-01")
+assert "sender_id" in leg_rows[0].keys(), "migration must add posts.sender_id to legacy DBs"
+assert leg_rows[0]["sender_id"] is None and dg.post_line(leg_rows[0], 0).startswith("[#1 |"), "legacy rows render author-less"
+s_leg.close(); legacy_p.unlink()
+print("PASS sender migration on legacy database (ALTER adds posts.sender_id)")
+
+store.close()
+print("ALL SMOKE TESTS PASSED")
