@@ -1,8 +1,15 @@
 """Telegram fetching via Telethon (MTProto user session).
 
 The Bot API cannot read arbitrary channels, so tgdigest logs in with a regular
-account (api_id/api_hash from https://my.telegram.org) and reads channel history
-incrementally using stored message ids.
+account (api_id/api_hash from https://my.telegram.org). Two download modes:
+
+- window   (`tgdigest fetch`): the newest `fetch_limit` posts of each target channel —
+  whether it is stored already or not. Upserts dedupe, so re-runs are safe.
+  `--limit 0` means an unlimited window (full history import).
+- catch-up (`tgdigest update`): every post newer than the channel's stored bookmark,
+  uncapped. Message ids are monotonic, so one successful catch-up made at/after a
+  period's end guarantees that period is complete — provided the channel's initial
+  import reached back far enough (window depth decides that; see README).
 """
 
 from __future__ import annotations
@@ -27,8 +34,8 @@ class FetchResult:
 def normalize_channel_spec(spec: int | str) -> int | str:
     """Accept `@username`, `https://t.me/username` or a numeric id; return a usable spec.
 
-    Idempotent: already-normalized ints pass through unchanged (summarize() normalizes
-    specs up front and hands them to the fetch phase, which normalizes again).
+    Idempotent: already-normalized ints pass through unchanged (the CLI normalizes
+    specs up front and the fetch phase may normalize again).
     """
     if isinstance(spec, int):
         return spec
@@ -116,19 +123,10 @@ async def resolve_channel(client, spec: int | str):
     return entity
 
 
-async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
-    """Fetch new posts for one channel and upsert them into the database."""
-    entity = await resolve_channel(client, spec)
-    tg_id = int(entity.id)
-    username = getattr(entity, "username", None)
-    title = getattr(entity, "title", None)
-    store.add_channel(tg_id, username, title)
-
-    existing_max = store.max_message_id(tg_id)
+async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> int:
+    """Pull messages via iter_messages, upsert them, stamp fetch time. Returns new-post count."""
     items: list[tuple[int, str, str, str | None]] = []
-    async for msg in client.iter_messages(
-        entity, min_id=existing_max, limit=settings.digest.fetch_limit
-    ):
+    async for msg in client.iter_messages(entity, min_id=min_id, limit=limit):
         if getattr(msg, "id", None) is None:  # defensive: skip non-message items
             continue
         items.append((int(msg.id), _iso_utc(getattr(msg, "date", None)), _message_text(msg), _raw_json(msg)))
@@ -138,16 +136,49 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
     # Record fetch time even when nothing new arrived — summarize() uses this to
     # decide whether a channel's data can be trusted for a past period.
     store.touch_fetched(tg_id, _iso_utc(dt.datetime.now(dt.timezone.utc)))
+    return new
+
+
+async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
+    """Window import: the newest `fetch_limit` posts of one channel (0 = unlimited),
+    regardless of what is already stored."""
+    entity = await resolve_channel(client, spec)
+    tg_id = int(entity.id)
+    username = getattr(entity, "username", None)
+    title = getattr(entity, "title", None)
+    store.add_channel(tg_id, username, title)
+
+    limit = settings.digest.fetch_limit  # 0 means unlimited window
+    new = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
     return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new)
 
 
-async def fetch_all(
-    client, store: Store, settings: Settings, specs: list[str] | None
-) -> tuple[list[FetchResult], int]:
-    """Fetch every targeted channel. Returns (results, failure_count).
+async def update_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
+    """Catch-up: every post newer than the channel's stored bookmark, uncapped.
 
-    Per-channel errors are printed and skipped so one bad channel cannot abort the run.
+    The channel must already be in the database; an unknown (or empty) channel is a
+    clean ConfigError pointing at `fetch`, never an implicit full-history pull.
     """
+    entity = await resolve_channel(client, spec)
+    tg_id = int(entity.id)
+    username = getattr(entity, "username", None)
+    title = getattr(entity, "title", None)
+
+    existing_max = store.max_message_id(tg_id)
+    if existing_max <= 0:
+        label = f"@{username}" if username else f"id {tg_id}"
+        raise ConfigError(
+            f"channel {label} has no stored posts — import a window first with "
+            f"`tgdigest fetch -c <spec>` (update only catches up channels you already have)"
+        )
+
+    new = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new)
+
+
+async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):
+    """Run one per-channel download function over the targets. Per-channel errors are
+    printed and skipped so one bad channel cannot abort the run."""
     if specs:
         targets: list[int | str] = [normalize_channel_spec(s) for s in specs]
     else:
@@ -162,14 +193,24 @@ async def fetch_all(
             continue
         seen.add(target)
         label = f"@{target}" if isinstance(target, str) else f"id {target}"
-        print(f"Fetching {label} ...", flush=True)
+        print(f"{verb} {label} ...", flush=True)
         try:
-            result = await fetch_channel(client, store, settings, target)
+            result = await worker(client, store, settings, target)
         except Exception as exc:  # noqa: BLE001 — report and continue with other channels
             failures += 1
-            print(f"ERROR fetching {label}: {exc}", file=sys.stderr, flush=True)
+            print(f"ERROR {label}: {exc}", file=sys.stderr, flush=True)
             continue
         results.append(result)
         name = f"@{result.username}" if result.username else f"id {result.tg_id}"
         print(f"  {name}: +{result.new_posts} new post(s)", flush=True)
     return results, failures
+
+
+async def fetch_all(client, store: Store, settings: Settings, specs: list[str] | None) -> tuple[list[FetchResult], int]:
+    """Window-import every targeted channel (newest `fetch_limit` posts each)."""
+    return await _run_targets(client, store, settings, specs, fetch_channel, "Fetching")
+
+
+async def update_all(client, store: Store, settings: Settings, specs: list[str] | None) -> tuple[list[FetchResult], int]:
+    """Catch every stored channel up to now (uncapped). Unknown channels error per-target."""
+    return await _run_targets(client, store, settings, specs, update_channel, "Updating")

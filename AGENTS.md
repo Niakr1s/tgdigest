@@ -16,7 +16,8 @@ server. Pipeline: Telethon fetch → SQLite → one LLM pass per channel per per
 .venv/bin/tgdigest summarize --yesterday -c <channel>
 ```
 
-CLI surface: `login`, `fetch [-c SPEC]... [--limit N]`,
+CLI surface: `login`, `fetch [-c SPEC]... [--limit N]` (window import),
+`update [-c SPEC]...` (uncapped catch-up of stored channels),
 `summarize (--today|--yesterday|--day YYYY-MM-DD|--last-week|--week YYYY-Www) [-c SPEC]... [--fetch]`,
 `channels [--remove SPEC]...`.
 
@@ -24,7 +25,7 @@ CLI surface: `login`, `fetch [-c SPEC]... [--limit N]`,
 
 - `tgdigest/periods.py` — pure period resolution (days, ISO weeks, completeness rules), local timezone. No I/O; keep it that way (all logic takes an injectable `now`).
 - `tgdigest/db.py` — SQLite schema + additive migrations (`_migrate` runs on every open; new columns must be added there, never by editing SCHEMA alone for existing DBs).
-- `tgdigest/fetch.py` — Telethon client, incremental fetch via `min_id`, freshness tracking (`last_fetched_at`).
+- `tgdigest/fetch.py` — Telethon client with two download modes: window import (`fetch_channel`: newest `fetch_limit` posts, no bookmark) and uncapped catch-up (`update_channel`: everything above the stored `min_id` bookmark). Freshness tracking via `last_fetched_at`.
 - `tgdigest/digest.py` — LLM call + Markdown output. One pass per channel per period.
 - `tgdigest/cli.py` — argparse wiring, `_run_summarize` orchestration (refresh-if-stale → digest).
 - `tgdigest/config.py` — TOML + env config; proxy parsing. Telegram-only concerns.
@@ -40,7 +41,7 @@ These were deliberate design decisions; changing any of them is a product decisi
 5. **Weeks must be complete.** An in-progress or future ISO week is an error naming its completion date — never a partial digest. `--week` strictly requires the year (`2026-W50`); bare numbers are rejected with guidance, never guessed against "the current year".
 6. **Period flags are required and mutually exclusive.** `summarize` must refuse to guess a default period.
 7. **Textless posts stay in SQLite but never reach the LLM prompt.** Media-only posts are stored (they count in headers) but filtered before prompting.
-8. **Summarize is pure-DB by default**; it refreshes from Telegram only when a channel's `last_fetched_at` is older than the period end (`is_stale`). Message ids are monotonic — that invariant is what makes "one fetch after the period ends ⇒ complete data" correct. Don't weaken it (e.g., no fetching "just in case").
+8. **Two download modes with distinct contracts — don't blur them.** `fetch` = *window*: always the newest N posts (`--limit`, else `[digest].fetch_limit`; 0 = unlimited) regardless of stored state; it's how channels get added, and re-runs are idempotent upserts. `update` = *catch-up*: everything newer than a channel's bookmark, uncapped, **stored channels only** — an unknown spec is a clean error pointing at `fetch -c`, never an implicit full-history pull. Summarize is pure-DB by default and its auto-refresh uses catch-up semantics (never window), triggered when `last_fetched_at` predates the period end (`is_stale`). The completeness invariant: ids are monotonic, so one successful *catch-up* at/after a period's end ⇒ that period complete — scoped by import depth (a channel's history starts at its first fetch window; full backfill = `fetch --limit 0` or remove + re-fetch). Don't weaken any of this (no fetching "just in case", no capping catch-ups).
 9. **Deterministic, idempotent output.** `out/<channel>_YYYY-MM-DD.md` / `_YYYY-Www.md`, overwritten on re-run; the post set depends only on period + DB contents. Empty period → message, no file, exit 0.
 10. **Errors are clean, never tracebacks.** Config/network/period problems surface as `error: ...` on stderr with exit code 2 (`ConfigError`, `ConnectionFailedError`, `PeriodError`). Per-channel failures during summarize skip that channel and continue others (exit 1 if anything failed).
 11. **Secrets never get committed**: `config.toml`, `tgdigest.session*`, `tgdigest.db*`, `out/` are gitignored — keep it that way; don't print the live config's contents in output or logs.
@@ -60,8 +61,11 @@ No test suite lives in the repo yet. An end-to-end smoke harness exists outside 
 period boundaries incl. year-edge weeks, week-completeness rejections, staleness rules,
 range-query boundaries (start inclusive / end exclusive), legacy-schema migration,
 single-pass digest + overwrite idempotency, textless-post skipping, proxy parsing,
-unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), and CLI
-end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`).
+unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), CLI
+end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`,
+channel removal atomicity), and download-mode semantics with a fake Telethon client
+(window fetch → no `min_id`, exact limit; catch-up → `min_id=bookmark`, `limit=None`;
+`--limit 0` → unlimited; unknown channel in update → clean error).
 
 If you add automated tests, put them in-repo (e.g. `tests/`) runnable via the venv; pure
 logic (`periods.py`, `db.py`, config parsing) should be unit-testable without network or LLM.

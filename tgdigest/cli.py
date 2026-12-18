@@ -35,9 +35,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     fetch = sub.add_parser(
         "fetch", parents=[common],
-        help="download new posts into the database (safe to run as often as you like)",
+        help="window import: download the newest posts of each target channel into the database "
+             "(size = --limit or [digest].fetch_limit; 0 = unlimited)",
     )
-    fetch.add_argument("--limit", type=int, help="max new posts per channel for this run (overrides [digest].fetch_limit)")
+    fetch.add_argument("--limit", type=int, metavar="N",
+                       help="how many newest posts per channel for this run (overrides [digest].fetch_limit; 0 = unlimited)")
+
+    sub.add_parser(
+        "update", parents=[common],
+        help="catch-up: download every post missing since each stored channel's last sync — uncapped. "
+             "Channels not in the database fail with a hint (use `fetch -c` to import them first)",
+    )
 
     summarize = sub.add_parser(
         "summarize", parents=[common],
@@ -122,11 +130,25 @@ def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> 
 def _with_limit(settings: Settings, limit: int | None) -> Settings:
     if limit is None:
         return settings
-    if limit < 1:
-        raise ConfigError("--limit must be >= 1")
+    if limit < 0:
+        raise ConfigError("--limit must be >= 0 (0 = unlimited window)")
     from dataclasses import replace
 
     return replace(settings, digest=replace(settings.digest, fetch_limit=limit))
+
+
+def _validate_update_targets(store: Store, specs: list[str]) -> None:
+    """Every explicit `update` spec must name a stored channel — checked before any network work."""
+    by_id, by_user = _snapshot(store)
+    unknown = []
+    for raw in specs:
+        if _resolve_row(normalize_channel_spec(raw), by_id, by_user) is None:
+            unknown.append(str(raw).strip())
+    if unknown:
+        raise ConfigError(
+            f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
+            "Import one first with `tgdigest fetch -c <spec>` (update only catches up stored channels)"
+        )
 
 
 async def _login_async(settings: Settings) -> None:
@@ -142,11 +164,13 @@ async def _login_async(settings: Settings) -> None:
         await client.disconnect()
 
 
-async def _fetch_phase(settings: Settings, store: Store, specs: list[str] | None):
-    from .fetch import fetch_all, start_client
+async def _fetch_phase(settings: Settings, store: Store, specs: list[str] | None, *, mode: str = "window"):
+    from .fetch import fetch_all, start_client, update_all
 
     client = await start_client(settings)
     try:
+        if mode == "catchup":
+            return await update_all(client, store, settings, specs)
         return await fetch_all(client, store, settings, specs)
     finally:
         await client.disconnect()
@@ -185,15 +209,15 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     by_id, by_user = _snapshot(store)
 
     # Which channels need a Telegram round-trip before their data can be trusted?
-    to_fetch: list = []          # specs handed to the fetch phase
+    to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
     refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
     if explicit_specs:
         for spec in explicit_specs:
             row = _resolve_row(spec, by_id, by_user)
-            if row is None or force or is_stale(row["last_fetched_at"], period.end_local):
-                to_fetch.append(spec)  # unknown channel, forced refresh, or stale data
-                if row is not None:
-                    refresh_targets.add(int(row["tg_id"]))
+            # Unknown channels are never auto-imported — the digest loop reports them with a hint.
+            if row is not None and (force or is_stale(row["last_fetched_at"], period.end_local)):
+                to_fetch.append(spec)  # forced refresh or stale data → uncapped catch-up first
+                refresh_targets.add(int(row["tg_id"]))
     else:
         for r in by_id.values():
             if force or is_stale(r["last_fetched_at"], period.end_local):
@@ -202,15 +226,15 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     refreshed_ids: set[int] = set()
     if to_fetch:
-        print(f"Refreshing {len(to_fetch)} channel(s) from Telegram before summarizing ...")
+        print(f"Catching up {len(to_fetch)} channel(s) from Telegram before summarizing ...")
         try:
-            results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch))
+            results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
             for res in results:
                 refreshed_ids.add(int(res.tg_id))
         except Exception as exc:  # noqa: BLE001 — e.g. missing credentials / proxy down; keep going with fresh channels
             print(
-                f"ERROR refreshing {len(to_fetch)} channel(s): {exc} — check credentials/proxy "
-                "or run `tgdigest fetch` first; stale channels will be skipped",
+                f"ERROR catching up {len(to_fetch)} channel(s): {exc} — check credentials/proxy "
+                "or run `tgdigest update`/`tgdigest fetch` first; stale channels will be skipped",
                 file=sys.stderr,
             )
 
@@ -224,10 +248,14 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     if explicit_specs:
         for spec in explicit_specs:
             row = _resolve_row(spec, by_id2, by_user2)
-            label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
             if row is None:
                 failures += 1
-                print(f"ERROR {label}: not stored and could not be refreshed — skipping", file=sys.stderr)
+                spec_label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
+                print(
+                    f"ERROR {spec_label}: not in the database — skipping. "
+                    f"Import it first with `tgdigest fetch -c {spec}`",
+                    file=sys.stderr,
+                )
                 continue
             tg_id = int(row["tg_id"])
             if tg_id in seen:
@@ -282,7 +310,21 @@ def _run(args: argparse.Namespace) -> int:
     with Store(settings.paths.db) as store:
         if args.command == "fetch":
             settings = _with_limit(settings, getattr(args, "limit", None))
-            _, failures = asyncio.run(_fetch_phase(settings, store, args.channel))
+            if not getattr(args, "channel", None) and not store.list_channels():
+                print("No channels stored yet — add one with:  tgdigest fetch -c @username")
+                return 0
+            _, failures = asyncio.run(_fetch_phase(settings, store, args.channel, mode="window"))
+            print(f"Done: {failures} error(s).")
+            return 1 if failures else 0
+
+        if args.command == "update":
+            specs = getattr(args, "channel", None) or []
+            if not specs and not store.list_channels():
+                print("No channels stored yet — nothing to update. Add one with:  tgdigest fetch -c @username")
+                return 0
+            if specs:
+                _validate_update_targets(store, specs)  # ConfigError → exit 2 before any network work
+            _, failures = asyncio.run(_fetch_phase(settings, store, specs, mode="catchup"))
             print(f"Done: {failures} error(s).")
             return 1 if failures else 0
 
