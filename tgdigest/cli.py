@@ -59,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     view.add_argument(
         "-M", "--markdown", action="store_true",
-        help="render as Markdown (H1 channel header, bold post meta, --- separators) for glow/less; "
+        help="render as Markdown (H1 channel header, '### id | timestamp' post headings) for glow/less; "
              "post text is passed through verbatim, never escaped",
     )
 
@@ -175,9 +175,10 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     never shown, like in digests) and counted in the header so nothing hides silently.
 
     Plain mode shares digest formatting ([#id | local timestamp], blank line between
-    posts). Markdown mode adds structure for glow/less: an H1 channel header, bold
-    per-post meta, --- separators; post text is passed through verbatim (channels
-    already contain Markdown — rendering it is the point), never escaped.
+    posts). Markdown mode adds structure for glow/less: an H1 channel header and a
+    `### <id> | <timestamp>` heading per post — the same shape as digest appendix
+    entries; post text is passed through verbatim (channels already contain Markdown —
+    rendering it is the point), never escaped.
     """
     from .digest import _format_date, post_line
 
@@ -215,12 +216,14 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             head += f" · {skipped} media-only skipped"
 
         if markdown:
+            # Same entry shape as digest appendix entries: a `### <id> | <ts>` heading,
+            # so both outputs stay consistent and headings double as anchor targets.
             blocks = [
-                f"**[#{r['message_id']} | {_format_date(r['date'])}]**\n\n{(r['text'] or '').strip()}"
+                f"### {r['message_id']} | {_format_date(r['date'])}\n\n{(r['text'] or '').strip()}"
                 for r in kept
             ]
             print(f"# {head}")
-            print("\n\n---\n\n".join(blocks))
+            print("\n\n".join(blocks))  # headings delimit posts; no --- separators needed
         else:
             # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
             blocks = [post_line(r, 0) for r in kept]
@@ -417,23 +420,40 @@ def _run(args: argparse.Namespace) -> int:
         return _run_summarize(settings, store, args)
 
 
+def _silence_broken_pipe() -> None:
+    """Point stdout at /dev/null so no later flush can raise EPIPE again.
+
+    A closed stdout consumer (`| head`, quitting pager) is normal for viewer commands,
+    not an error — but leftover buffered output would otherwise fail on the interpreter's
+    shutdown flush and print "Exception ignored while flushing sys.stdout" noise.
+    """
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, sys.stdout.fileno())
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        return _run(args)
+        rc = _run(args)
     except (ConfigError, ConnectionFailedError, PeriodError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except BrokenPipeError:
-        # stdout consumer closed the pipe early (`| head`, quitting pager): normal for a
-        # viewer command, not an error. Redirect stdout to devnull so the interpreter's
-        # shutdown flush can't raise again, then exit quietly.
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
+        # died mid-write: the run is abandoned, exit quietly with success
+        _silence_broken_pipe()
         return 0
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         return 130
+
+    # Flush explicitly before interpreter shutdown does it for us. Small runs piped to a
+    # reader that exits early never fail mid-write — the buffered tail is only written at
+    # exit, where an uncaught EPIPE would surface as shutdown-flush noise on stderr.
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _silence_broken_pipe()
+    return rc
 
 
 if __name__ == "__main__":
