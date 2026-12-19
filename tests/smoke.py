@@ -22,11 +22,12 @@ from zoneinfo import ZoneInfo
 # --- fresh per-run scratch dir: every run starts clean, artifacts die with the process ---------
 _scratch = tempfile.TemporaryDirectory(prefix="tgdigest-smoke-")  # kept referenced until exit; auto-cleaned
 os.chdir(_scratch.name)
+# Credentials come from env vars for the whole harness run — never a real credentials file, and
+# the scratch config pins [paths].credentials to an absent scratch-local path so discovery of the
+# user's ~/.config/tgdigest/credentials.toml can never happen here.
+os.environ["TGDIGEST_API_ID"] = "424242"
+os.environ["TGDIGEST_API_HASH"] = "smoke-test-hash"
 Path("config.toml").write_text("""\
-[telegram]
-api_id = 0
-api_hash = ""
-
 [llm]
 base_url = "http://127.0.0.1:9/v1"   # unreachable on purpose (tests error path)
 model = "test-model"
@@ -42,12 +43,13 @@ fetch_limit = 50
 db = "tgdigest.db"
 session = "tgdigest.session"
 out_dir = "out"
+credentials = "credentials.toml"     # scratch-local and absent unless a test writes it
 """)
 
 MSK = ZoneInfo("Europe/Moscow")
 
 from tgdigest import digest as dg
-from tgdigest.config import ConfigError, Settings, TelegramSettings as TS, load_settings, parse_proxy
+from tgdigest.config import ConfigError, PathSettings, Settings, TelegramSettings as TS, load_settings, parse_proxy
 from tgdigest.db import Store
 from tgdigest.periods import Period, PeriodError, resolve_periods
 
@@ -459,6 +461,152 @@ except ConnectionFailedError as exc:
     print(f"PASS unreachable-proxy friendly error: {str(exc)[:80]}...")
 else:
     raise AssertionError("expected ConnectionFailedError")
+
+# ------------------------------ config discovery + credentials layout ---------
+_saved_env = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TGDIGEST_CONFIG")}
+_cwd_now = os.getcwd()
+_home_a = Path(_scratch.name) / "fake-home-a"     # carries an XDG config; credentials stay env-only
+_home_b = Path(_scratch.name) / "fake-home-b"     # empty — discovery must fail cleanly there
+_cases = Path(_scratch.name) / "cases"
+for _h in (_home_a, _home_b, _cases):
+    _h.mkdir(parents=True, exist_ok=True)
+_home_a_cfg = _home_a / ".config" / "tgdigest"
+_home_a_cfg.mkdir(parents=True)
+(_home_a_cfg / "config.toml").write_text("[llm]\nmodel = 'xdg-model'\n")
+try:
+    os.environ["HOME"] = str(_home_a)
+    for _k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "TGDIGEST_CONFIG"):
+        os.environ.pop(_k, None)
+
+    # defaults resolve under XDG (pure computation; the fake HOME keeps the real one untouched)
+    ps = PathSettings()
+    assert ps.db == _home_a / ".local" / "share" / "tgdigest" / "tgdigest.db", ps.db
+    assert ps.credentials == _home_a_cfg / "credentials.toml", ps.credentials
+    os.environ["XDG_CONFIG_HOME"] = str(_cases / "cfg")
+    os.environ["XDG_DATA_HOME"] = str(_cases / "data")
+    ps2 = PathSettings()
+    assert ps2.db == _cases / "data" / "tgdigest" / "tgdigest.db", ps2.db
+    assert ps2.credentials == _cases / "cfg" / "tgdigest" / "credentials.toml", ps2.credentials
+    os.environ.pop("XDG_CONFIG_HOME")
+    os.environ.pop("XDG_DATA_HOME")
+
+    # discovery: XDG default when cwd has no config; ./config.toml wins when it does
+    _empty = Path(_scratch.name) / "no-cwd-config"
+    _empty.mkdir(exist_ok=True)
+    os.chdir(_empty)
+    s_xdg = load_settings()
+    assert s_xdg.config_path.resolve() == (_home_a_cfg / "config.toml").resolve()
+    assert s_xdg.llm.model == "xdg-model"
+    os.chdir(_cwd_now)  # scratch root carries the harness config.toml → project-local wins
+    s_local = load_settings()
+    assert s_local.config_path.resolve() == Path("config.toml").resolve()
+
+    # nowhere to be found → one clean error naming both candidates
+    os.environ["HOME"] = str(_home_b)
+    os.chdir(_empty)
+    try:
+        load_settings()
+    except ConfigError as exc:
+        _msg = str(exc)
+        assert "./config.toml" in _msg and str(_home_b / ".config" / "tgdigest" / "config.toml") in _msg, _msg
+    else:
+        raise AssertionError("missing config must be a clean error")
+
+    # explicit --config / $TGDIGEST_CONFIG pointing nowhere → the error names the target
+    try:
+        load_settings("no-such-config.toml")
+    except ConfigError as exc:
+        assert "no-such-config.toml" in str(exc)
+    else:
+        raise AssertionError("--config miss must be a clean error")
+    os.environ["TGDIGEST_CONFIG"] = "also-missing.toml"
+    try:
+        load_settings()
+    except ConfigError as exc:
+        assert "also-missing.toml" in str(exc)
+    else:
+        raise AssertionError("TGDIGEST_CONFIG miss must be a clean error")
+    os.environ.pop("TGDIGEST_CONFIG")
+
+    # credentials file is the base; env vars override per field
+    _del_env = {k: os.environ.pop(k, None) for k in ("TGDIGEST_API_ID", "TGDIGEST_API_HASH")}
+    try:
+        cdir = _cases / "creds"
+        cdir.mkdir(exist_ok=True)
+        (cdir / "config.toml").write_text('[paths]\ncredentials = "credentials.toml"\n')
+        creds_p = cdir / "credentials.toml"
+        creds_p.write_text('[telegram]\napi_id = 777\napi_hash = "from-file"\n')
+        os.chmod(creds_p, 0o644)  # loose on purpose — the hygiene warning must fire
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            os.chdir(cdir)
+            s_creds = load_settings("config.toml")
+        assert s_creds.telegram.api_id == 777 and s_creds.telegram.api_hash == "from-file"
+        assert "chmod 600" in err_buf.getvalue(), err_buf.getvalue()
+        os.chmod(creds_p, 0o600)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            load_settings("config.toml")
+        assert not err_buf.getvalue(), "owner-only credentials must not warn"
+
+        os.environ["TGDIGEST_API_ID"] = "999"  # env wins per field; the hash stays file-sourced
+        s_env_wins = load_settings("config.toml")
+        assert s_env_wins.telegram.api_id == 999 and s_env_wins.telegram.api_hash == "from-file"
+        os.environ.pop("TGDIGEST_API_ID")
+
+        # [telegram].api_id left in the config file → migration error, never a silent fallback
+        dep = _cases / "deprecated"
+        dep.mkdir(exist_ok=True)
+        (dep / "config.toml").write_text("[telegram]\napi_id = 5\n")
+        try:
+            load_settings(dep / "config.toml")
+        except ConfigError as exc:
+            assert "no longer live in the config file" in str(exc), str(exc)
+        else:
+            raise AssertionError("leftover [telegram].api_id must be a migration error")
+
+        # nothing anywhere → settings still load (pure-DB commands work) but the client refuses
+        bare = _cases / "bare"
+        bare.mkdir(exist_ok=True)
+        (bare / "config.toml").write_text("[llm]\nmodel = 'x'\n")  # no [paths] → XDG creds default, absent under fake home_b
+        os.chdir(bare)
+        s_bare = load_settings("config.toml")
+        assert not s_bare.telegram.configured
+        try:
+            asyncio.run(create_client(s_bare))
+        except ConfigError as exc:
+            _msg = str(exc)
+            assert "telegram API credentials missing" in _msg and "TGDIGEST_API_ID" in _msg, _msg
+        else:
+            raise AssertionError("unconfigured client must refuse cleanly")
+
+        # owner-only hardening: nested db path gets created on demand, file comes out 0600
+        dbp = _cases / "hard" / "nested" / "tgdigest.db"
+        st = Store(dbp)
+        try:
+            assert dbp.stat().st_mode & 0o777 == 0o600, oct(dbp.stat().st_mode & 0o777)
+        finally:
+            st.close()
+
+        # session hardening: Telethon creates the file 0644 — create_client enforces 0600 (offline construction only)
+        sess_p = _cases / "hard" / "s.session"
+        s_sess = Settings(telegram=TS(api_id=1, api_hash="x", session=sess_p))
+        assert asyncio.run(create_client(s_sess)) is not None
+        assert sess_p.stat().st_mode & 0o777 == 0o600, oct(sess_p.stat().st_mode & 0o777)
+
+        print("PASS config discovery + credentials layout (XDG defaults, precedence, hardening)")
+    finally:
+        os.chdir(_cwd_now)
+        for _k, _v in _del_env.items():
+            if _v is not None:
+                os.environ[_k] = _v
+finally:
+    os.chdir(_cwd_now)
+    for _k, _v in _saved_env.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
 
 # -------------------------------------------------- LLM request shape (last) --
 captured = {}

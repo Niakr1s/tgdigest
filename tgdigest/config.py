@@ -1,8 +1,16 @@
-"""Configuration loading: TOML file with environment-variable overrides."""
+"""Configuration loading: XDG-aware discovery, TOML parsing, env-var overrides.
+
+Config-file discovery order: explicit path > $TGDIGEST_CONFIG > ./config.toml in the working
+directory (project-local override) > ~/.config/tgdigest/config.toml (XDG default). Telegram API
+credentials never live in the config file: they come from a credentials file ([paths].credentials,
+default ~/.config/tgdigest/credentials.toml), with TGDIGEST_API_ID / TGDIGEST_API_HASH taking
+precedence. State defaults to the XDG data dir (~/.local/share/tgdigest/) and is kept owner-only.
+"""
 
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,11 +20,29 @@ class ConfigError(Exception):
     """Raised for missing/invalid configuration. The CLI maps this to exit code 2."""
 
 
+def xdg_config_home() -> Path:
+    """$XDG_CONFIG_HOME when set, else ~/.config (XDG Base Directory Specification)."""
+    v = os.environ.get("XDG_CONFIG_HOME")
+    return Path(v) if v else Path.home() / ".config"
+
+
+def xdg_data_home() -> Path:
+    """$XDG_DATA_HOME when set, else ~/.local/share."""
+    v = os.environ.get("XDG_DATA_HOME")
+    return Path(v) if v else Path.home() / ".local" / "share"
+
+
+def _default_data_dir() -> Path:
+    """Where the SQLite store and the Telegram session live unless [paths] says otherwise."""
+    return xdg_data_home() / "tgdigest"
+
+
 @dataclass(frozen=True)
 class TelegramSettings:
     api_id: int = 0
     api_hash: str = ""
-    session: Path = Path("tgdigest.session")
+    # The session file holds the account authorization key — owner-only, XDG data dir by default.
+    session: Path = field(default_factory=lambda: _default_data_dir() / "tgdigest.session")
     # Telethon proxy tuple (scheme, host, port, rdns, username, password), or None
     proxy: tuple | None = None
 
@@ -42,8 +68,13 @@ class DigestSettings:
 
 @dataclass(frozen=True)
 class PathSettings:
-    db: Path = Path("tgdigest.db")
-    out_dir: Path = Path("out")
+    # XDG defaults, each overridable via [paths] in the config file. The session path lives on
+    # TelegramSettings (a Telegram concern) but shares the same data-dir default.
+    db: Path = field(default_factory=lambda: _default_data_dir() / "tgdigest.db")
+    out_dir: Path = Path("out")  # digest artifacts — user content, cwd-relative by design
+    credentials: Path = field(
+        default_factory=lambda: xdg_config_home() / "tgdigest" / "credentials.toml"
+    )
 
 
 @dataclass(frozen=True)
@@ -84,10 +115,12 @@ def _get_str(section: dict, key: str, default: str, section_name: str) -> str:
 
 
 def _get_path(section: dict, key: str, default: Path, section_name: str) -> Path:
-    value = section.get(key, default)
+    if key not in section:
+        return default  # every [paths] key is optional; the XDG/cwd defaults apply
+    value = section[key]
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"config [{section_name}].{key}: expected a non-empty string path")
-    return Path(value)
+    return Path(value).expanduser()  # "~/.local/share/..." in a config file does what it looks like
 
 
 _PROXY_SCHEMES = ("socks5", "socks4", "http")
@@ -131,16 +164,70 @@ def parse_proxy(url: str) -> tuple | None:
     return (scheme, host, int(port), True, username, password)
 
 
-def load_settings(path: str | Path | None = None) -> Settings:
-    """Load config from *path* (or $TGDIGEST_CONFIG, or ./config.toml)."""
-    if path is None:
-        path = os.environ.get("TGDIGEST_CONFIG") or "config.toml"
-    config_path = Path(path)
-    if not config_path.is_file():
-        raise ConfigError(
-            f"config file not found: {config_path} — copy config.example.toml to "
-            f"config.toml (or set TGDIGEST_CONFIG / pass --config)"
+def _read_credentials(path: Path) -> tuple[int, str]:
+    """Load api_id/api_hash from the credentials file; a missing file is fine (env may supply).
+
+    Keeping these out of config.toml is deliberate: the config file is shareable, dotfile-safe
+    material, while api_id/api_hash are client secrets — they belong in their own owner-only
+    file or environment variables (which take precedence over anything read here).
+    """
+    if not path.is_file():
+        return 0, ""
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        raise ConfigError(f"cannot read credentials file {path}: {exc}") from None
+    table = data.get("telegram") or {}
+    if not isinstance(table, dict):
+        raise ConfigError(f"{path}: [telegram] must be a table")
+    try:
+        api_id = int(table.get("api_id", 0))
+    except (TypeError, ValueError):
+        raise ConfigError(f"{path}: [telegram].api_id must be an integer") from None
+    api_hash = table.get("api_hash", "")
+    if not isinstance(api_hash, str):
+        raise ConfigError(f"{path}: [telegram].api_hash must be a string")
+    try:
+        loose = path.stat().st_mode & 0o077
+    except OSError:
+        loose = 0
+    if loose:  # warn about loose perms but never chmod the user's own file
+        print(
+            f"warning: credentials file {path} is readable by group/others — run: chmod 600 {path}",
+            file=sys.stderr,
         )
+    return api_id, api_hash
+
+
+def load_settings(path: str | Path | None = None) -> Settings:
+    """Load config from *path*, else $TGDIGEST_CONFIG, else ./config.toml in the working
+    directory (project-local override), else ~/.config/tgdigest/config.toml."""
+    if path is not None:
+        config_path = Path(path)
+        if not config_path.is_file():
+            raise ConfigError(
+                f"config file not found: {config_path} — copy config.example.toml to it, "
+                "or drop --config to use the default locations"
+            )
+    else:
+        env_cfg = os.environ.get("TGDIGEST_CONFIG")
+        if env_cfg:
+            config_path = Path(env_cfg)
+            if not config_path.is_file():
+                raise ConfigError(
+                    f"config file not found: {config_path} — TGDIGEST_CONFIG points here; "
+                    "copy config.example.toml there or unset the variable"
+                )
+        elif Path("config.toml").is_file():
+            config_path = Path("config.toml")  # project-local override, kept for repo usage
+        else:
+            config_path = xdg_config_home() / "tgdigest" / "config.toml"
+            if not config_path.is_file():
+                raise ConfigError(
+                    f"no config file found — looked for ./config.toml and {config_path}; copy "
+                    f"config.example.toml to {config_path} (or set TGDIGEST_CONFIG / pass --config)"
+                )
 
     with open(config_path, "rb") as fh:
         data = tomllib.load(fh)
@@ -150,9 +237,18 @@ def load_settings(path: str | Path | None = None) -> Settings:
     dig = _section(data, "digest")
     paths = _section(data, "paths")
 
+    # Credentials never come from the config file anymore — a leftover [telegram].api_id is a
+    # migration error, not a silent fallback (one source of truth per run).
+    pdefaults = PathSettings()
+    creds_path = _get_path(paths, "credentials", pdefaults.credentials, "paths")
+    if "api_id" in tg or "api_hash" in tg:
+        raise ConfigError(
+            "[telegram].api_id / [telegram].api_hash no longer live in the config file — move them "
+            f"to {creds_path} under a [telegram] table, or export TGDIGEST_API_ID / TGDIGEST_API_HASH"
+        )
+    api_id, api_hash = _read_credentials(creds_path)
+
     # Plain values first so environment overrides can be applied uniformly.
-    api_id = _get_int(tg, "api_id", 0, "telegram")
-    api_hash = _get_str(tg, "api_hash", "", "telegram")
     base_url = _get_str(llm, "base_url", LLMSettings.base_url, "llm")
     model = _get_str(llm, "model", LLMSettings.model, "llm")
 
@@ -173,7 +269,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         telegram=TelegramSettings(
             api_id=api_id,
             api_hash=api_hash,
-            session=_get_path(paths, "session", Path("tgdigest.session"), "paths"),
+            session=_get_path(paths, "session", _default_data_dir() / "tgdigest.session", "paths"),
             proxy=parse_proxy(os.environ.get("TGDIGEST_PROXY") or _get_str(tg, "proxy", "", "telegram")),
         ),
         llm=LLMSettings(
@@ -192,8 +288,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
             fetch_limit=_get_int(dig, "fetch_limit", DigestSettings.fetch_limit, "digest"),
         ),
         paths=PathSettings(
-            db=_get_path(paths, "db", Path("tgdigest.db"), "paths"),
-            out_dir=_get_path(paths, "out_dir", Path("out"), "paths"),
+            db=_get_path(paths, "db", pdefaults.db, "paths"),
+            out_dir=_get_path(paths, "out_dir", pdefaults.out_dir, "paths"),
+            credentials=creds_path,
         ),
         config_path=config_path,
     )

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -145,6 +146,14 @@ class ConnectionFailedError(Exception):
     """Telegram cannot be reached — network or proxy problem."""
 
 
+def _chmod_session(path) -> None:
+    """Best-effort owner-only mode on the session file — it holds the account authorization key."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 async def create_client(settings: Settings):
     """Create (but do not connect) a Telethon client. Import kept lazy."""
     from telethon import TelegramClient
@@ -152,11 +161,16 @@ async def create_client(settings: Settings):
     tg = settings.telegram
     if not tg.configured:
         raise ConfigError(
-            "telegram api_id/api_hash missing — set [telegram].api_id and "
-            "[telegram].api_hash in the config, or TGDIGEST_API_ID / TGDIGEST_API_HASH"
+            "telegram API credentials missing — put api_id/api_hash under [telegram] in "
+            f"{settings.paths.credentials}, or export TGDIGEST_API_ID / TGDIGEST_API_HASH "
+            "(create an app at https://my.telegram.org → API development tools)"
         )
+    if str(tg.session.parent) not in ("", "."):  # the XDG data dir may not exist yet
+        tg.session.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     kwargs = {"proxy": tg.proxy} if tg.proxy else {}
-    return TelegramClient(str(tg.session), tg.api_id, tg.api_hash, **kwargs)
+    client = TelegramClient(str(tg.session), tg.api_id, tg.api_hash, **kwargs)
+    _chmod_session(tg.session)  # Telethon creates the file 0644; enforce owner-only right away
+    return client
 
 
 async def start_client(settings: Settings):
@@ -179,6 +193,7 @@ async def start_client(settings: Settings):
         raise ConnectionFailedError(
             f"Could not reach Telegram{hint} ({type(exc).__name__}: {exc})"
         ) from exc
+    _chmod_session(settings.telegram.session)  # first-run auth may have just rewritten the file
     return client
 
 

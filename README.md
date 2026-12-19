@@ -33,12 +33,31 @@ pip install -e .
 
 ## Configure
 
+tgdigest looks for its config in this order: `--config PATH` → `$TGDIGEST_CONFIG` →
+`./config.toml` in the working directory (project-local override) → `~/.config/tgdigest/config.toml`.
+
 ```bash
-cp config.example.toml config.toml
-# edit api_id / api_hash (or export TGDIGEST_API_ID / TGDIGEST_API_HASH)
+mkdir -p ~/.config/tgdigest
+cp config.example.toml ~/.config/tgdigest/config.toml   # tunables only — this file holds no secrets
 ```
 
-`config.toml`, the session file and the database are git-ignored — they contain secrets and personal data.
+Telegram API credentials (`api_id`/`api_hash` from <https://my.telegram.org> → *API development tools*)
+live **outside** the config file, in a credentials file (default `~/.config/tgdigest/credentials.toml`,
+overridable via `[paths].credentials`) or as environment variables — env vars win:
+
+```bash
+cat > ~/.config/tgdigest/credentials.toml <<'EOF'
+[telegram]
+api_id = 123456
+api_hash = "your-api-hash"
+EOF
+chmod 600 ~/.config/tgdigest/credentials.toml
+# …or skip the file entirely: export TGDIGEST_API_ID=123456 TGDIGEST_API_HASH="your-api-hash"
+```
+
+State follows the XDG base directories: database and session default to `~/.local/share/tgdigest/`
+(the session is chmod 600-enforced, the DB stays owner-only), digests land in `./out`. Nothing
+sensitive is ever committed — repo-local copies of config/session/db files and `out/` stay git-ignored.
 
 ## Proxy (Telegram blocked in your country?)
 
@@ -136,7 +155,7 @@ tgdigest channels --remove some_channel     # repeatable; @username, t.me link o
 
 ```
 tgdigest/
-├── config.example.toml   # copy to config.toml
+├── config.example.toml   # copy to ~/.config/tgdigest/config.toml (credentials live separately)
 ├── pyproject.toml
 └── tgdigest/
     ├── cli.py            # CLI entry point (login / fetch / update / topics / view / summarize / aliases / channels)

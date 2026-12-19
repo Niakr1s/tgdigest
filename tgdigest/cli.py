@@ -29,7 +29,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     cfg = argparse.ArgumentParser(add_help=False)
-    cfg.add_argument("--config", metavar="PATH", help="config file path (default: ./config.toml)")
+    cfg.add_argument("--config", metavar="PATH", help="config file path (default: ./config.toml or ~/.config/tgdigest/config.toml)")
 
     common = argparse.ArgumentParser(add_help=False, parents=[cfg])
     common.add_argument(

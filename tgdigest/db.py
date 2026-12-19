@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Sequence
@@ -94,8 +95,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
 def open_db(path: str | Path) -> sqlite3.Connection:
     path = Path(path)
     if path.parent and str(path.parent) != ".":
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # 0700 for the data dir itself; the DB file is additionally enforced owner-only below.
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     conn = sqlite3.connect(str(path))
+    try:  # owner-only hardening: the DB holds personal message history (best-effort)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
