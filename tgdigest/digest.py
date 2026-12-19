@@ -49,6 +49,25 @@ wants to know what happened. Rules:
 - Output only Markdown body text: no top-level title, no preamble."""
 
 
+def _summarize_system_prompt(language: str) -> str:
+    """The summarizer system prompt with its final rule pinned to the configured output language.
+
+    `"auto"` (the default, `[digest].language`) tells the model to match the majority language of
+    the posts — explicit beats hoping, and it holds for mixed-language channels too; an explicit
+    natural-language name (`"russian"`, ...) asks for a translation into it. The stored value is
+    untouched — only the embedded form is capitalized so `russian` reads as `Russian` mid-sentence.
+    """
+    lang = language.strip() or "auto"
+    if lang.lower() == "auto":
+        rule = ("- Write in the same language as the majority of the posts above — match the "
+                "channel's dominant language, headings and bullets included.")
+    else:
+        name = lang[:1].upper() + lang[1:]
+        rule = (f"- Write the entire digest in {name}, translated from the posts — headings and "
+                "bullets included; proper nouns may stay original where no established translation exists.")
+    return SUMMARIZE_SYSTEM_PROMPT + "\n" + rule
+
+
 class DigestError(Exception):
     """Raised when the LLM call fails or returns nothing usable."""
 
@@ -415,7 +434,7 @@ def summarize_channel(
 
     body = _chat(
         settings,
-        SUMMARIZE_SYSTEM_PROMPT,
+        _summarize_system_prompt(settings.digest.language),
         _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
     )
     # summary body passes through as the model wrote it — except mention linkification: bare

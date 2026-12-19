@@ -417,6 +417,47 @@ assert tail_of(c_zero) == tail_of(c_cx), "tail must not depend on which ids the 
 dg._chat = real_chat
 print("PASS posts tail: every period post appended, citation-independent (deterministic re-runs)")
 
+# -- summarizer output language ([digest].language; "auto" default) --------------------------------
+assert settings.digest.language == "auto", "harness config leaves the language at its default"
+lang_p = Path("langcfg.toml")
+lang_p.write_text("[digest]\nlanguage = 'english'\nfetch_limit = 50\n")
+s_lang = load_settings(lang_p)
+assert s_lang.digest.language == "english" and s_lang.digest.fetch_limit == 50, (s_lang.digest,)
+lang_p.write_text("[digest]\nlanguage = '   '\n")  # blank -> default auto
+assert load_settings(lang_p).digest.language == "auto", "blank language falls back to auto"
+lang_p.write_text("[digest]\nlanguage = 42\n")              # non-string -> clean ConfigError like every other key
+try:
+    load_settings(lang_p)
+except ConfigError as exc:
+    assert "[digest].language: expected a string" in str(exc), exc
+else:
+    raise AssertionError("non-string language must be a config error")
+lang_p.unlink()
+
+TG_LANG = 1025
+store.add_channel(TG_LANG, "langchan", "Lang Channel")
+store.insert_posts(TG_LANG, [(1, lo, "ein Beitrag auf Deutsch — eine Nachricht", None)])
+
+sys_caps: list[str] = []
+def lang_stub(s_, sys_p, user_c):
+    sys_caps.append(sys_p)
+    return "Body."
+
+dg._chat = lang_stub
+# default auto: the builder appends the majority-language rule to the untouched base prompt
+dg.summarize_channel(settings, store, TG_LANG, "langchan", "Lang Channel", period)
+auto_sys = sys_caps[-1]
+assert auto_sys.startswith(dg.SUMMARIZE_SYSTEM_PROMPT), "the language rule is appended to the base prompt"
+assert "same language as the majority of the posts" in auto_sys and "Write the entire digest in" not in auto_sys, auto_sys
+
+# explicit name: translation rule instead; value stored untouched but capitalized on embed
+s_ru = dc_replace(settings, digest=dc_replace(settings.digest, language="russian"))
+dg.summarize_channel(s_ru, store, TG_LANG, "langchan", "Lang Channel", period)
+ru_sys = sys_caps[-1]
+assert "Write the entire digest in Russian," in ru_sys and "majority" not in ru_sys, ru_sys
+dg._chat = real_chat
+print("PASS summarizer language: auto default + explicit translation rule; config parsing (blank/non-string guards)")
+
 # empty period -> None, no file; textless posts never reach the LLM
 empty_period = Period(
     start_local=dt.datetime(2026, 11, 1, 0, 0, tzinfo=MSK),

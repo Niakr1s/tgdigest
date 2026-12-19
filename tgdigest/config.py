@@ -64,6 +64,7 @@ class LLMSettings:
 class DigestSettings:
     per_post_char_limit: int = 0  # 0 = off; >0 truncates unusually long posts before sending
     fetch_limit: int = 200        # caps how many new posts a single digest prompt can cover
+    language: str = "auto"        # summarizer output language: "auto" (majority of posts) or any natural-language name ("russian", ...)
 
 
 @dataclass(frozen=True)
@@ -286,6 +287,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
                 dig, "per_post_char_limit", DigestSettings.per_post_char_limit, "digest"
             ),
             fetch_limit=_get_int(dig, "fetch_limit", DigestSettings.fetch_limit, "digest"),
+            # free-form natural-language name; blank/whitespace falls back to the default ("auto")
+            language=(_get_str(dig, "language", DigestSettings.language, "digest").strip()
+                      or DigestSettings.language),
         ),
         paths=PathSettings(
             db=_get_path(paths, "db", pdefaults.db, "paths"),
