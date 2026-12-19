@@ -873,6 +873,48 @@ assert "(no text" not in s_md
 
 print("PASS view: oldest-first + blank-line spacing, media-only skip note, all-media channel, markdown structure/verbatim, spec dedupe, validate-all-first")
 
+# Interior blank lines inside one message collapse on every shared-render surface (view plain/-M,
+# digest tail + prompt); storage keeps the raw text — render-time normalization only.
+TG_COLL = 1097
+raw_body = "**Recipe.**\n\nSecond paragraph.\n   \nThird line"
+flat_body = "**Recipe.**\nSecond paragraph.\nThird line"
+store.add_channel(TG_COLL, "collapsechan", "Collapse Chan")
+store.insert_posts(TG_COLL, [(1, iso_a, raw_body, None)])
+
+out_cp = io.StringIO()
+with contextlib.redirect_stdout(out_cp):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-c", "collapsechan"])
+assert rc == 0 and flat_body in out_cp.getvalue(), out_cp.getvalue()
+assert "**Recipe.**\n\n" not in out_cp.getvalue(), f"plain view must collapse interior blank lines: {out_cp.getvalue()!r}"
+
+out_cm = io.StringIO()
+with contextlib.redirect_stdout(out_cm):
+    rc = cli_mod.main(["view", "--config", "config.toml", "-M", "-c", "collapsechan"])
+assert rc == 0 and flat_body in out_cm.getvalue(), out_cm.getvalue()
+assert "**Recipe.**\n\n" not in out_cm.getvalue(), f"-M view must collapse interior blank lines: {out_cm.getvalue()!r}"
+
+# digest tail + prompt share the same normalization (post_line / _markdown_block)
+captured_coll = []
+prev_chat_coll = dg._chat
+
+
+def chat_coll(s_, sys_p, user_c):
+    captured_coll.append(user_c)
+    return "Body (#1)."
+
+
+dg._chat = chat_coll
+p_coll = dg.summarize_channel(settings, store, TG_COLL, "collapsechan", "Collapse Chan", period)
+dg._chat = prev_chat_coll
+assert p_coll is not None and flat_body in p_coll.read_text(), f"digest tail must collapse too: {p_coll}"
+assert "**Recipe.**\n\n" not in captured_coll[-1], f"prompt must carry collapsed text: {captured_coll[-1]!r}"
+
+# storage untouched: the raw post keeps its blank lines
+raw_row = store.conn.execute("SELECT text FROM posts WHERE channel_tg_id=? AND message_id=1", (TG_COLL,)).fetchone()
+assert raw_row[0] == raw_body, "stored text must keep its original blank lines"
+
+print("PASS interior-blank-line collapsing: plain view, -M, digest tail + prompt all flat; storage untouched")
+
 # pipe safety on a big channel: `| head -1` closes the reader early — tgdigest must not traceback
 import shlex  # noqa: E402
 import subprocess  # noqa: E402

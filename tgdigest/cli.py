@@ -383,8 +383,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     glow/less: an H1 channel header and a bare `### <id>` heading per post with an italic
     author·timestamp line (real replies render as `author → #<target>`, bare text — topic-root
     chains are hidden, see digest._display_reply) — the very shape digests append as their posts
-    section, via the shared digest.posts_markdown renderer; post text is passed through verbatim
-    (channels already contain Markdown — rendering it is the point), never escaped. Nothing here
+    section, via the shared digest.posts_markdown renderer; post text keeps its own markdown unescaped (channels already contain Markdown — rendering it is the point) but renders through the shared normalizer, so interior blank lines inside one message collapse on every surface. Nothing here
     linkifies ids: anchors are gone on purpose, headings stay plain structure.
 
     Whole-channel views of forum-shaped data are grouped by topic stamp: a "No topic" section

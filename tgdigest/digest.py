@@ -203,11 +203,24 @@ def forum_sections(rows, topic_titles=None):
     return sections
 
 
+def _collapse_blank_lines(text: str) -> str:
+    """Remove empty and whitespace-only lines inside one message body.
+
+    Telegram messages carry blank-line spacing between their own paragraphs; every surface that
+    renders a post (`post_line` for the prompt/plain view, `_markdown_block` for `-M`/digest tails)
+    passes text through here so each message stays visually one block. Line structure is preserved —
+    only fully empty lines drop. Structural separators *between* posts are added by callers and
+    unaffected; storage keeps the original text verbatim (this is render-time only).
+    """
+    return "\n".join(line for line in text.split("\n") if line.strip())
+
+
 def post_line(row, per_post_char_limit: int, senders=None) -> str:
     """One entry line: `[#id | author | timestamp]` (+ text). The author segment is omitted for
     legacy NULL-sender rows; unresolved stamped senders show `unknown(<id>)`. `senders` maps peer
     ids to users-cache rows (Store.sender_rows); pass None when attribution is unavailable."""
-    text = (row["text"] or "").strip()
+    # collapse interior blank lines first so truncation counts visible content, not paragraph gaps
+    text = _collapse_blank_lines(row["text"] or "").strip()
     if per_post_char_limit > 0 and len(text) > per_post_char_limit:
         text = text[:per_post_char_limit].rstrip() + " …[truncated]"
     parts = [f"#{row['message_id']}"]
@@ -242,15 +255,17 @@ def _markdown_block(r, senders) -> str:
     """One `-M`-style post entry: bare `### <id>` heading (post structure — digests keep them as
     plain anchors readers can search/jump to by id), an italic author·timestamp line with real
     replies rendered as `→ #<target>` (bare text, never a markdown link; topic-root chains hidden
-    via _display_reply); author omitted entirely for legacy NULL-sender rows — then the verbatim
-    text. No truncation (per_post_char_limit is a prompt knob)."""
+    via _display_reply); author omitted entirely for legacy NULL-sender rows — then the post text
+        with interior blank lines collapsed (`_collapse_blank_lines`, same normalization the prompt and
+        plain view use). No truncation (per_post_char_limit is a prompt knob)."""
     mid = int(r["message_id"])
     sid = _row_sender_id(r)
     lab = author_label((senders or {}).get(sid), sid) if sid is not None else None
     reply = _display_reply(r)
     who = f"{lab} → #{reply}" if (lab and reply is not None) else lab
     stamp = f"{who} · {_format_date(r['date'])}" if who else _format_date(r["date"])
-    return f"### {mid}\n\n*{stamp}*\n\n{(r['text'] or '').strip()}"
+    body = _collapse_blank_lines(r["text"] or "").strip()
+    return f"### {mid}\n\n*{stamp}*\n\n{body}"
 
 
 def posts_markdown(rows, senders=None, sections=None) -> str:
