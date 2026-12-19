@@ -506,12 +506,12 @@ try:
     assert "not in the database" in err_buf2.getvalue(), err_buf2.getvalue()
     assert len(fetch_calls) == n_calls_before_d, "unknown channel must not trigger a fetch phase"
 
-    # E) re-run with a successful catch-up regenerates the digest (overwrite; different model output)
+    # E) -f re-run regenerates an existing digest (overwrite; different model output) — default runs skip it
     cli_mod._fetch_phase = spy_success
     dg._chat = lambda s, sys_p, user_c: "CLI digest body (again)."
-    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
-    assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"every summarize run catches up first: {fetch_calls}"
-    assert "CLI digest body (again)." in f3.read_text(), "digest regenerated on re-run"
+    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "-f"])
+    assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"-f run must catch up first: {fetch_calls}"
+    assert "CLI digest body (again)." in f3.read_text(), "digest regenerated on -f re-run"
 
     # F) channels listing: alias-token columns (no TITLE), freshness retained. No fill has run
     # yet here, so every row falls back to its @username/tg<id> ident token.
@@ -523,12 +523,53 @@ try:
     header = listing.splitlines()[0]
     assert "ALIAS" in header and "TITLE" not in header, header
 
+    # G) default re-run skips a scope whose digest file already exists - no fetch phase call at all,
+    # no LLM call, file untouched; the skip is reported on stdout and counted in Done
+    TG_MIX = 1099
+    store.add_channel(TG_MIX, "skipmix", "Skip Mix")
+    store.insert_posts(TG_MIX, [(9, p_yest_real.start_utc.isoformat(), "mixed-run post", None)])
+
+    cli_mod._fetch_phase = spy_success
+    dg._chat = lambda s, sys_p, user_c: "MUST NOT BE CALLED (skip run)"
+    n_before_g = len(fetch_calls)
+    mtime3 = f3.stat().st_mtime_ns
+    body3 = f3.read_text()
+    out_bufG = io.StringIO()
+    with contextlib.redirect_stdout(out_bufG):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
+    stdout_g = out_bufG.getvalue()
+    assert rc == 0, f"skip run must exit 0: {stdout_g}"
+    assert len(fetch_calls) == n_before_g, \
+        f"existing digest must not trigger the fetch phase: {fetch_calls[n_before_g:]}"
+    assert "exists \u2014 skipping (-f to regenerate)" in stdout_g and "1 skipped (digest exists)" in stdout_g, stdout_g
+    assert f3.read_text() == body3 and f3.stat().st_mtime_ns == mtime3, "skipped digest file must be untouched"
+
+    # H) -f regenerates an existing digest: catch-up runs, model output replaces the file
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (forced)."
+    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "-f"])
+    assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"-f must catch up + regenerate: {fetch_calls}"
+    assert "CLI digest body (forced)." in f3.read_text(), "-f must overwrite the existing digest"
+
+    # I) mixed run without -f: only the missing scope catches up and digests; the existing one skips
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (mixed)."
+    out_bufI = io.StringIO(); err_bufI = io.StringIO()
+    with contextlib.redirect_stdout(out_bufI), contextlib.redirect_stderr(err_bufI):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "-c", "skipmix"])
+    stdout_i = out_bufI.getvalue()
+    assert rc == 0, f"mixed skip/digest run must exit 0: {stdout_i}{err_bufI.getvalue()}"
+    assert fetch_calls[-1] == ["skipmix"], f"only digested targets catch up: {fetch_calls}"
+    fmix = settings.paths.out_dir / f"skipmix_{ylab}.md"
+    assert fmix.is_file() and "CLI digest body (mixed)." in fmix.read_text(), \
+        f"{fmix} missing\nstdout: {stdout_i!r}\nstderr: {err_bufI.getvalue()!r}"
+    assert "1 digest(s) written, 1 skipped (digest exists)" in stdout_i, stdout_i
+
 finally:
     cli_mod._fetch_phase = real_fetch_phase
     dg._chat = real_chat3
 
 print("PASS CLI: always-on catch-up + progress lines, unrefreshable skip, dead-fetch-phase skip,"
-      " unknown channel untouched, overwrite re-run, channels list (alias-token header)")
+      " unknown channel untouched, overwrite re-run, skip-existing-files default + -f overwrite,"
+      " mixed run fetches only digested targets, channels list (alias-token header)")
 
 # ------------------------------------------------- local-time display ---------
 expected_local = dt.datetime.fromisoformat("2026-12-18T21:41:50+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
@@ -1187,7 +1228,8 @@ try:
     dg._chat = make_stub("Mixed body.")
     out_sh = io.StringIO()
     with contextlib.redirect_stdout(out_sh):
-        rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "forumgroup"])
+        # -f: the direct-call fixtures above already wrote this scope's file; without it the run skips
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "forumgroup", "-f"])
     assert rc == 0 and fetch_calls[-1] == ["forumgroup"], f"catch-up must run before digesting: {fetch_calls}"
     sh = out_sh.getvalue()
     assert "is a forum" not in sh and "note:" not in sh, f"per-topic hint is gone (digest is grouped now): {sh}"
@@ -1197,7 +1239,8 @@ try:
 
     out_sh2 = io.StringIO()
     with contextlib.redirect_stdout(out_sh2):
-        rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", f"forumgroup/{TA}"])
+        # -f: same reason - pb/pb2 above already wrote the topic-scoped file
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", f"forumgroup/{TA}", "-f"])
     assert rc == 0 and fetch_calls[-1] == ["forumgroup"], \
         f"topic-scoped run must still catch up at channel level: {fetch_calls}"
     assert "--- Topic:" not in caps[-1], "topic-scoped CLI run stays flat, no sections"
@@ -1858,7 +1901,8 @@ prev_phase_av = cli_mod._fetch_phase
 cli_mod._fetch_phase = spy_success  # summarize always catches up first - keep these runs offline
 out_cs = io.StringIO(); err_cs = io.StringIO()
 with contextlib.redirect_stdout(out_cs), contextlib.redirect_stderr(err_cs):
-    rc_cs = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/subs_feed"])
+    # -f: p_av_t above already wrote this scope's file; without it the run skips and writes nothing
+    rc_cs = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/subs_feed", "-f"])
 cli_digest = settings.paths.out_dir / f"aliasview_tsubs_feed_{day_label}.md"
 assert rc_cs == 0 and cli_digest.is_file() and "1 digest(s) written" in out_cs.getvalue(), (rc_cs, out_cs.getvalue())
 out_ce = io.StringIO(); err_ce = io.StringIO()

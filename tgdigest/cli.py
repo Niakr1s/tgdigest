@@ -92,6 +92,11 @@ def _build_parser() -> argparse.ArgumentParser:
     group.add_argument("--day", metavar="YYYY-MM-DD", help="posts from one specific day, e.g. 2026-12-18")
     group.add_argument("--last-week", action="store_true", help="the most recent complete ISO week (Mon–Sun, local time)")
     group.add_argument("--week", metavar="YYYY-Www", help="a specific completed ISO week, year required, e.g. 2026-W50")
+    summarize.add_argument(
+        "-f", "--force", action="store_true",
+        help="regenerate digests even when the output file already exists "
+             "(default: targets whose digest file is present are skipped)",
+    )
 
     al = sub.add_parser(
         "aliases", parents=[cfg],
@@ -562,13 +567,13 @@ def _stored_targets(store: Store, specs: list[str]) -> tuple[list[int | str], li
 
 
 def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
-    """Resolve the period, catch every target up from Telegram, then digest each one.
+    """Resolve the period, catch up the targets that will actually be digested, then digest them.
 
-    Refresh is unconditional: message ids are monotonic, so a successful uncapped catch-up
-    guarantees complete stored data for any past period — and skipping it based on
-    `last_fetched_at` bookkeeping only made correct runs look like silent failures. A channel
-    whose refresh fails (or that was never reachable) is skipped — summarizing partial data
-    would be misleading.
+    A scope whose output file already exists is skipped outright — no fetch, no LLM call — unless
+    `-f`/`--force` asks for regeneration: an existing digest is a user artifact (rule 9). For the
+    rest, refresh is unconditional: message ids are monotonic, so a successful uncapped catch-up
+    guarantees complete stored data for any past period. A channel whose refresh fails (or that was
+    never reachable) is skipped — summarizing partial data would be misleading.
 
     Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS` suffix to digest a single forum topic
     (thread-filtered); targets dedupe on (channel, resolved topic id), so the same group can be
@@ -578,10 +583,11 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     topic-grouped prompt (see summarize_channel); there is deliberately no `chan/general`
     pseudo-spec: NULL-thread posts only appear here, as the leading "No topic" section.
     """
-    from .digest import summarize_channel
+    from .digest import output_path, summarize_channel
 
     period = resolve_period(args)
     print(f"Period: {period.description}", flush=True)
+    force = bool(getattr(args, "force", False))
     # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
     # The slot is a numeric topic id (int), an alias token (str), or None for whole-channel runs.
     parsed: list[tuple[int | str, int | str | None]] = [parse_channel_topic(s) for s in (getattr(args, "channel", None) or [])]
@@ -589,24 +595,42 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     by_id, by_user, by_alias = _snapshot(store)
 
-    # Every resolved known channel gets an uncapped catch-up before digesting — no staleness gate.
+    # Scopes whose digest file already exists are skipped outright — no fetch, no LLM call — unless
+    # -f. Topic slots that cannot resolve yet (an alias this very run's catch-up may assign) stay in
+    # the work set; the post-refresh loop re-checks existence before writing anyway.
     to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
     refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
     if explicit_specs:
         queued: set[int] = set()  # one catch-up per channel covers all of its topic specs
-        for spec in explicit_specs:
+        for (_chan, tslot), spec in zip(parsed, explicit_specs):
             row = _resolve_row(spec, by_id, by_user, by_alias)
             tg_id = int(row["tg_id"]) if row is not None else None
             # Unknown channels are never auto-imported — the digest loop reports them with a hint.
-            if row is None or tg_id in queued:
+            if row is None:
+                continue
+            tid: int | None = None
+            definite = True       # can the output file be resolved from current DB state?
+            if tslot is not None:
+                if isinstance(tslot, int):
+                    tid = tslot  # numeric ids pass through unvalidated (as in the digest loop)
+                else:
+                    tid = store.topic_id_for_alias(tg_id, tslot)
+                    definite = tid is not None  # unresolved alias -> defer to post-refresh resolution
+            if definite and not force:
+                if output_path(settings, store, tg_id, row["username"], tid, period).exists():
+                    continue      # scope already digested — exclude it (and its channel) from all work
+            if tg_id in queued:
                 continue
             queued.add(tg_id)
             # Hand the fetch phase something Telethon can resolve live (username/peer id),
             # never an alias string — aliases are a database-side spec surface only.
-            to_fetch.append(row["username"] or tg_id)  # uncapped catch-up, every run
+            to_fetch.append(row["username"] or tg_id)  # uncapped catch-up for every scope that will digest
             refresh_targets.add(tg_id)
     else:
         for r in by_id.values():
+            tg_id = int(r["tg_id"])
+            if not force and output_path(settings, store, tg_id, r["username"], None, period).exists():
+                continue          # whole-channel digest already on disk — nothing to fetch or regenerate
             to_fetch.append(r["username"] or r["tg_id"])
             refresh_targets.add(int(r["tg_id"]))
 
@@ -631,6 +655,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     targets: list[tuple[int, int | None, object]] = []  # order preserved; deduped by scope
     seen_scopes: set[tuple[int, int | None]] = set()
     digested = 0
+    skipped = 0
     failures = 0
 
     def add_target(key: tuple[int, int | None], row) -> None:
@@ -671,6 +696,15 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             add_target((int(row["tg_id"]), None), row)
 
     for tg_id, tid, row in targets:
+        # Existence gate again at write time: covers scopes deferred at queueing (topic alias assigned
+        # by this very run's catch-up), so a default run never overwrites anything without -f.
+        if not force:
+            existing = output_path(settings, store, tg_id, row["username"], tid, period)
+            if existing.exists():
+                skipped += 1
+                display = row["title"] or (f"@{row['username']}" if row["username"] else f"tg{tg_id}")
+                print(f"[{display}] {existing} exists — skipping (-f to regenerate)", flush=True)
+                continue
         if tg_id in refresh_targets and tg_id not in refreshed_ids:
             failures += 1
             print(
@@ -692,7 +726,10 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             spec_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
             print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
 
-    print(f"Done: {digested} digest(s) written, {failures} error(s).")
+    done = f"Done: {digested} digest(s) written"
+    if skipped:
+        done += f", {skipped} skipped (digest exists)"
+    print(done + f", {failures} error(s).")
     return 1 if failures else 0
 
 

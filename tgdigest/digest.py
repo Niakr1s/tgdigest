@@ -267,6 +267,22 @@ def posts_markdown(rows, senders=None, sections=None) -> str:
     return "\n\n".join(parts)
 
 
+def output_path(settings: Settings, store: Store, tg_id: int, username: str | None,
+                thread_id: int | None, period: Period) -> Path:
+    """Resolve one scope's digest file path — the alias contract (rules 9/15).
+
+    Shared by the writer below and the CLI's skip-if-exists gate so both always agree on names:
+    channel part is the stored alias when present (bare username / tg<id> fallback), topic infix
+    prefers the topic alias (`_t<topicid>` otherwise). All parts resolve from DB state at call time.
+    """
+    base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
+    topic_infix = ""
+    if thread_id is not None:
+        talias = store.topic_alias(tg_id, thread_id)
+        topic_infix = f"_t{talias}" if talias else f"_t{thread_id}"
+    return settings.paths.out_dir / f"{base}{topic_infix}_{period.label}.md"
+
+
 def summarize_channel(
     settings: Settings,
     store: Store,
@@ -356,16 +372,9 @@ def summarize_channel(
     run_now = dt.datetime.now().astimezone()
     out_dir = settings.paths.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    # File naming follows the alias contract (rule 9): the channel part is its stored alias when
-    # one exists (username'd channels carry their username as alias), falling back to @username /
-    # tg<id> exactly as before; a topic infix prefers the topic's alias over its numeric id. Both
-    # resolve from DB state at write time, so contents stay deterministic per period + database.
-    base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
-    topic_infix = ""
-    if thread_id is not None:
-        talias = store.topic_alias(tg_id, thread_id)
-        topic_infix = f"_t{talias}" if talias else f"_t{thread_id}"
-    path = out_dir / f"{base}{topic_infix}_{period.label}.md"
+    # File naming follows the alias contract (rule 9) via the shared helper, so the CLI's
+    # skip-if-exists gate and this writer can never disagree on the target name.
+    path = output_path(settings, store, tg_id, username, thread_id, period)
 
     if username:
         channel_line = f"- Channel: [@{username}](https://t.me/{username}) (Telegram id {tg_id})"
