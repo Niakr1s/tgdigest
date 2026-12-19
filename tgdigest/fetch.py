@@ -21,7 +21,7 @@ import re
 import sys
 from dataclasses import dataclass
 
-from .aliases import fill_missing
+from .aliases import alias_suffix, fill_missing
 from .config import ConfigError, Settings
 from .db import Store
 
@@ -36,6 +36,7 @@ class FetchResult:
     thread_stamped: int = 0      # posts mapped to a topic during this run
     senders_cached: int = 0      # sender identities newly added to the users cache this run
     aliases_filled: int = 0      # channel+topic spec aliases assigned during/after this run
+    alias_name: str | None = None  # this channel's alias when one was assigned THIS run (display only)
 
 
 _URL_PREFIXES = ("http://", "https://")
@@ -451,26 +452,29 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     return new, topics_cached, stamped, senders_cached
 
 
-def _fill_aliases(store: Store, settings: Settings, tg_id: int) -> int:
+def _fill_aliases(store: Store, settings: Settings, tg_id: int) -> tuple[int, str | None]:
     """Best-effort alias fill after a successful download of one channel.
 
     Deterministic username aliases need no LLM and always land; title-based ones (username-less
     channels, freshly enumerated topics) go through one batched call when anything is missing.
     Sibling of the sender-resolution contract: an unreachable LLM only warns — it never sinks a
     download, and untouched NULLs simply retry on the next run or `tgdigest aliases --fill`.
+
+    Returns (total assigned this run, this channel's own alias name if one was just given) — the
+    name feeds the result line; topic-only fills have no channel name and report None.
     """
     try:
         report = fill_missing(store, settings, [tg_id])
     except Exception as exc:  # noqa: BLE001 — fill_missing is built not to raise; belt-and-braces anyway
         print(f"warning: alias fill failed ({exc}) — run `tgdigest aliases --fill` later", file=sys.stderr)
-        return 0
+        return 0, None
     if report.llm_error:
         print(
             f"warning: aliases could not be generated ({report.llm_error}) — posts are stored fine; "
             "retry later with `tgdigest aliases --fill`",
             file=sys.stderr,
         )
-    return report.channels_filled + report.topics_filled
+    return report.channels_filled + report.topics_filled, report.channel_names.get(tg_id)
 
 
 async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -484,8 +488,8 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
 
     limit = settings.digest.fetch_limit  # 0 means unlimited window
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
-    aliases_filled = _fill_aliases(store, settings, tg_id)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled)
+    aliases_filled, alias_name = _fill_aliases(store, settings, tg_id)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled, alias_name=alias_name)
 
 
 async def update_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -501,15 +505,15 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
 
     existing_max = store.max_message_id(tg_id)
     if existing_max <= 0:
-        label = f"@{username}" if username else f"id {tg_id}"
+        label = f"@{username}" if username else f"id {tg_id}{alias_suffix(store.channel_alias(tg_id))}"
         raise ConfigError(
             f"channel {label} has no stored posts — import a window first with "
             f"`tgdigest fetch -c <spec>` (update only catches up channels you already have)"
         )
 
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
-    aliases_filled = _fill_aliases(store, settings, tg_id)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled)
+    aliases_filled, alias_name = _fill_aliases(store, settings, tg_id)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled, alias_name=alias_name)
 
 
 async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):
@@ -524,11 +528,14 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
     results: list[FetchResult] = []
     failures = 0
     seen: set[int | str] = set()
+    # stored aliases for opener labels on numeric targets (result lines re-read after the worker,
+    # so a brand-new channel's just-assigned alias shows there while its opener stays honestly bare)
+    aliases_by_id = {int(r["tg_id"]): r["alias"] for r in store.list_channels() if r["alias"]}
     for target in targets:
         if target in seen:
             continue
         seen.add(target)
-        label = f"@{target}" if isinstance(target, str) else f"id {target}"
+        label = f"@{target}" if isinstance(target, str) else f"id {target}{alias_suffix(aliases_by_id.get(int(target)))}"
         print(f"{verb} {label} ...", flush=True)
         try:
             result = await worker(client, store, settings, target)
@@ -537,14 +544,23 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
             print(f"ERROR {label}: {exc}", file=sys.stderr, flush=True)
             continue
         results.append(result)
-        name = f"@{result.username}" if result.username else f"id {result.tg_id}"
+        # username'd channels keep their bare @username form bit-for-bit (the alias IS the
+        # username); id-form ones get the stored alias appended — re-read after the run so a
+        # freshly assigned name shows up here too.
+        if result.username:
+            name = f"@{result.username}"
+        else:
+            name = f"id {result.tg_id}{alias_suffix(store.channel_alias(result.tg_id))}"
         line = f"  {name}: +{result.new_posts} new post(s)"
         if result.forum_topics or result.thread_stamped:
             line += f" · forum: {result.forum_topics} topic(s), {result.thread_stamped} post(s) stamped"
         if result.senders_cached:
             line += f" · senders: {result.senders_cached} resolved"
-        if result.aliases_filled:
-            line += f" · aliases: {result.aliases_filled}"
+        # the old `· aliases: N` counter became actual names — channel aliases only (topics are
+        # skipped by design; they stay visible via `tgdigest aliases`). Steady-state and
+        # topic-only fills simply print no segment.
+        if not result.username and result.alias_name:
+            line += f" · aliases filled: {result.alias_name}"
         print(line, flush=True)
     return results, failures
 

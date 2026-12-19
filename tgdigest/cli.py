@@ -9,6 +9,7 @@ import os
 import sys
 
 from . import __version__
+from .aliases import alias_suffix
 from .config import ConfigError, Settings, load_settings
 from .db import Store
 from .fetch import (
@@ -181,7 +182,7 @@ def _remove_channels(store: Store, specs: list[str]) -> None:
         )
     for tg_id, row in targets.items():
         store.remove_channel(tg_id)
-        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}"
+        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}{alias_suffix(row['alias'])}"
         print(f"Removed {label} ({row['post_count']} post(s))")
 
 
@@ -340,9 +341,12 @@ async def _list_topics_async(settings: Settings, store: Store, specs: list[int |
                 continue
 
             name = getattr(entity, "title", None) or (f"@{entity.username}" if getattr(entity, "username", None) else str(entity.id))
+            # username-less channels carry their stored alias too — appended after the id paren so
+            # `Nameless Forum (5160) (nameless_forum)` needs no separate lookup (rule 15 display)
+            asuffix = "" if getattr(entity, "username", None) else alias_suffix(store.channel_alias(int(entity.id)))
             topics = await cache_forum_topics(client, entity, store)
             if topics is None:
-                print(f"{name} ({entity.id}): not a forum — no topics to list")
+                print(f"{name} ({entity.id}){asuffix}: not a forum — no topics to list")
                 failures += 1
                 continue
 
@@ -351,7 +355,7 @@ async def _list_topics_async(settings: Settings, store: Store, specs: list[int |
             talias = {int(t["topic_id"]): t["alias"] for t in store.list_topics(int(entity.id))}
             width = max((len(str(t.id)) for t in topics), default=1) + 2
             alias_w = max(max(len(str(a or "—")) for a in talias.values()), 5) + 2
-            print(f"{name} ({entity.id}) — {len(topics)} topic(s):")
+            print(f"{name} ({entity.id}){asuffix} — {len(topics)} topic(s):")
             for t in sorted(topics, key=lambda t: int(t.id)):
                 closed = " [closed]" if getattr(t, "closed", False) else ""
                 n = counts.get(int(t.id), 0)
@@ -444,7 +448,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         )
 
     for (tg_id, tid), row in targets.items():
-        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}"
+        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}{alias_suffix(row['alias'])}"
         title = f" ({row['title']})" if row["title"] else ""
         scope = ""
         if tid is not None:

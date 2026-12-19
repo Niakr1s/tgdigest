@@ -33,7 +33,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .config import Settings
 from .db import Store
@@ -53,11 +53,22 @@ class FillReport:
     evicted: int = 0                   # generated aliases cleared to make room for a username owner
     invalid: int = 0                   # entities whose LLM candidate failed validation/collision checks
     llm_error: str | None = None       # set when generation was attempted but the LLM call failed
+    channel_names: dict[int, str] = field(default_factory=dict)  # tg_id -> alias assigned this run (display only)
 
 
 def valid_alias(candidate: object) -> bool:
     """True when `candidate` is a usable alias token (lowercase [a-z0-9_], 2–40 chars)."""
     return isinstance(candidate, str) and ALIAS_RE.fullmatch(candidate) is not None
+
+
+def alias_suffix(alias: str | None) -> str:
+    """Shared stdout decoration: the stored alias in parens (` (name)`), empty when there is none.
+
+    Every human-facing surface appends this after a numeric id so `id 1335406616 (socks_factory)`
+    reads without a DB lookup; username'd channels keep their bare `@username` form (the alias IS
+    the username — rule 15), so no suffix is ever built for them here.
+    """
+    return f" ({alias})" if alias else ""
 
 
 def username_alias(username: str | None) -> str | None:
@@ -149,6 +160,7 @@ def fill_missing(
             _warn(f"could not assign alias {want!r} to tg{row['tg_id']} ({exc})")
             continue
         by_alias[want] = row
+        report.channel_names[int(row["tg_id"])] = want
         report.channels_filled += 1
 
     # -- reservations + pending queues ---------------------------------------------------------
@@ -259,6 +271,7 @@ def fill_missing(
                 _reject(label, f"assignment failed ({exc})")
             else:
                 reserved[cand] = f"new this-run alias of {chan_disp[tg]}"
+                report.channel_names[tg] = cand
                 report.channels_filled += 1
 
     for tg, tid, key, title in topic_pending:

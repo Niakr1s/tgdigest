@@ -2370,5 +2370,100 @@ dg._chat = real_chat_a
 print("PASS aliases CLI + auto-hook: listing/scoped --fill/validate-all-first/llm_error exit-2;"
       " fetch hook fills usernames+topics best-effort (broken LLM warns, download intact, steady state silent)")
 
+# -- alias next to numeric id on every stdout surface (fetch/update lines, view/remove/topics) ---
+disp_resolve = fmod.resolve_channel
+disp_chat = dg._chat
+disp_start = getattr(fmod, "start_client", None)
+
+# the user's exact case: brand-new username-less channel fetched by raw id — opener honestly bare
+# (nothing stored yet), result line re-reads after fill so it shows id + just-assigned alias and
+# replaces the old `· aliases: N` counter with the actual name (topics skipped by design)
+TG_ID = 5150
+fmod.resolve_channel = make_fake_entity(TG_ID, title="Nameless Group", forum=False)
+id_stub_calls: list[str] = []
+def id_name_stub(s, sys_p, user_c):
+    id_stub_calls.append(user_c)
+    return f"ch-{TG_ID}=nameless_group\n"
+dg._chat = id_name_stub
+
+out_df = io.StringIO()
+with contextlib.redirect_stdout(out_df):
+    res_disp, fails_disp = asyncio.run(fmod.fetch_all(ForumClient([ForumMsg(1, "hello")]), store, settings, [str(TG_ID)]))
+d_txt = out_df.getvalue()
+assert fails_disp == 0 and len(id_stub_calls) == 1, (fails_disp, id_stub_calls, d_txt)
+assert res_disp[0].alias_name == "nameless_group" and res_disp[0].aliases_filled == 1, (res_disp,)
+assert f"Fetching id {TG_ID} ..." in d_txt and f"id {TG_ID} (" not in d_txt.splitlines()[0], \
+    f"opener of a never-stored channel must stay bare: {d_txt!r}"
+assert f"id {TG_ID} (nameless_group): +1 new post(s) · aliases filled: nameless_group" in d_txt, d_txt
+
+# stored username-less catch-up: BOTH lines carry the alias; steady state assigns nothing -> no segment, zero LLM calls
+out_du = io.StringIO()
+with contextlib.redirect_stdout(out_du):
+    res_dup, fails_dup = asyncio.run(fmod.update_all(ForumClient([ForumMsg(2, "again")]), store, settings, [str(TG_ID)]))
+u_txt = out_du.getvalue()
+assert f"Updating id {TG_ID} (nameless_group) ..." in u_txt, u_txt
+assert f"id {TG_ID} (nameless_group): +1 new post(s)" in u_txt and "aliases filled" not in u_txt, u_txt
+assert res_dup[0].alias_name is None and len(id_stub_calls) == 1, (res_dup, id_stub_calls)
+
+# @username surfaces stay bit-for-bit: no parens, no names segment even when this run assigned the alias
+TG_UN = 5151
+fmod.resolve_channel = make_fake_entity(TG_UN, username="dispuser", title="Disp User Group", forum=False)
+out_dn = io.StringIO()
+with contextlib.redirect_stdout(out_dn):
+    res_dn, fails_dn = asyncio.run(fmod.fetch_all(ForumClient([ForumMsg(1, "hi")]), store, settings, ["dispuser"]))
+n_txt = out_dn.getvalue()
+assert f"Fetching @dispuser ..." in n_txt and f"  @dispuser: +1 new post(s)" in n_txt, n_txt
+assert "(disp" not in n_txt and "aliases filled" not in n_txt and len(id_stub_calls) == 1, \
+    f"@username lines must stay unchanged and silent: {n_txt!r}"
+
+# view header keeps BOTH parens for username-less channels (alias paren + title paren)
+out_dv = io.StringIO()
+with contextlib.redirect_stdout(out_dv):
+    rc_dv = cli_mod.main(["view", "--config", "config.toml", "-c", str(TG_ID)])
+assert rc_dv == 0 and f"tg{TG_ID} (nameless_group) (Nameless Group)" in out_dv.getvalue(), out_dv.getvalue()
+
+# topics headers: username-less forum gets its alias after the id paren; a non-forum note likewise
+TG_TF, TG_NF = 5160, 5161
+store.add_channel(TG_TF, None, "Nameless Forum")
+store.set_channel_alias(TG_TF, "nameless_forum")
+store.add_channel(TG_NF, None, "Plain Group")
+store.set_channel_alias(TG_NF, "plain_group")
+topic_holder = {"client": ForumClient(topics=[
+    SimpleNamespace(id=901, title="Chat One", top_message=1, closed=False),
+    SimpleNamespace(id=902, title="Chat Two", top_message=2, closed=True),
+])}
+async def disp_start_client(settings_):
+    return topic_holder["client"]
+fmod.start_client = disp_start_client
+fmod.resolve_channel = make_fake_entity(TG_TF, title="Nameless Forum")  # forum-shaped (default)
+out_dt = io.StringIO()
+with contextlib.redirect_stdout(out_dt):
+    rc_dt = cli_mod.main(["topics", "--config", "config.toml", "-c", str(TG_TF)])
+t_txt = out_dt.getvalue()
+assert rc_dt == 0 and f"Nameless Forum ({TG_TF}) (nameless_forum) — 2 topic(s):" in t_txt, t_txt
+assert f"-c nameless_forum/901" in t_txt, f"example target must use the channel alias: {t_txt}"
+
+topic_holder["client"] = ForumClient(rpc_error=True)  # any RPCError => not a forum
+fmod.resolve_channel = make_fake_entity(TG_NF, title="Plain Group", forum=False)
+err_dnf = io.StringIO()
+out_dn2 = io.StringIO()
+with contextlib.redirect_stdout(out_dn2), contextlib.redirect_stderr(err_dnf):
+    rc_dnf = cli_mod.main(["topics", "--config", "config.toml", "-c", str(TG_NF)])
+assert rc_dnf == 1 and f"Plain Group ({TG_NF}) (plain_group): not a forum" in out_dn2.getvalue(), \
+    (rc_dnf, out_dn2.getvalue(), err_dnf.getvalue())
+
+# remove confirmation carries the alias too — last, since it deletes TG_ID from the shared store
+out_dr = io.StringIO()
+with contextlib.redirect_stdout(out_dr):
+    rc_dr = cli_mod.main(["channels", "--config", "config.toml", "--remove", str(TG_ID)])
+assert rc_dr == 0 and f"Removed tg{TG_ID} (nameless_group)" in out_dr.getvalue(), out_dr.getvalue()
+
+fmod.resolve_channel = disp_resolve
+dg._chat = disp_chat
+if disp_start is not None:
+    fmod.start_client = disp_start
+print("PASS alias-next-to-id stdout: bare opener + named result for raw-id fetches, aliases on both"
+      " update lines, view/remove/topics headers; @username surfaces bit-for-bit unchanged")
+
 store.close()
 print("ALL SMOKE TESTS PASSED")
