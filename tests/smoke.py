@@ -495,18 +495,22 @@ try:
     assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"--fetch must refresh even fresh channels: {fetch_calls}"
     assert "CLI digest body (forced)." in f3.read_text(), "digest regenerated after forced refresh"
 
-    # F) channels listing shows the freshness column
+    # F) channels listing: alias-token columns (no TITLE), freshness retained. No fill has run
+    # yet here, so every row falls back to its @username/tg<id> ident token.
     out_buf = io.StringIO()
     with contextlib.redirect_stdout(out_buf):
         rc = cli_mod.main(["channels", "--config", "config.toml"])
     listing = out_buf.getvalue()
     assert rc == 0 and "LAST FETCH" in listing and "freshchan" in listing and "never" in listing
+    header = listing.splitlines()[0]
+    assert "ALIAS" in header and "TITLE" not in header, header
 
 finally:
     cli_mod._fetch_phase = real_fetch_phase
     dg._chat = real_chat3
 
-print("PASS CLI: offline summarize, refresh-skip, mixed run, unknown channel, forced --fetch, channels list")
+print("PASS CLI: offline summarize, refresh-skip, mixed run, unknown channel, forced --fetch,"
+      " channels list (alias-token header)")
 
 # ------------------------------------------------------ channel removal -----
 TG6 = 1006
@@ -1871,6 +1875,29 @@ with contextlib.redirect_stderr(err_lb), contextlib.redirect_stdout(out_lb):
     rc_lb = cli_mod.main(["aliases", "--config", "config.toml", "--fill", "-c", str(TG_PF3)])
 assert rc_lb == 2 and "LLM unavailable" in err_lb.getvalue() and "ALIAS" in out_lb.getvalue(), (rc_lb, err_lb.getvalue())
 assert store.channel_alias(TG_PF3) is None and store.channel_alias(TG_PF) == "pending_group"
+
+# -- channels listing keys on spec tokens: alias > @username fallback > tg<id> fallback ---------
+store.add_channel(5133, "fallbackuser", None)  # username'd but never filled -> shows @fallbackuser
+out_ch = io.StringIO()
+with contextlib.redirect_stdout(out_ch):
+    rc_ch = cli_mod.main(["channels", "--config", "config.toml"])
+ch_txt = out_ch.getvalue()
+ch_lines = ch_txt.splitlines()
+assert rc_ch == 0, rc_ch
+assert "ALIAS" in ch_lines[0] and "TITLE" not in ch_txt, (ch_lines[0], ch_txt[:200])
+firsts = {ln.split()[0] for ln in ch_lines[1:] if ln.strip()}
+assert "pending_group" in firsts, "username-less channel leads with its generated alias token"
+assert "unfilledchan" in firsts, "username'd channel leads with its alias (== lowercased username)"
+assert "@fallbackuser" in firsts, "unfilled username'd channel falls back to @username"
+assert "tg5120" in firsts, "never-nameable channel falls back to tg<id>"
+assert any("without an alias" in ln for ln in ch_lines), "unfilled channels get a one-line fill hint footer"
+print("PASS channels listing: alias-keyed tokens (alias > @username > tg<id> fallbacks),"
+      " no TITLE column, unfilled-alias footer")
+# Stabilize pass 1 again (deterministic-only): fallbackuser's alias lands now, so the hook
+# contract below still sees an exact report — a pending username'd channel would otherwise be
+# repaired inside that scoped fill and inflate its channels_filled count.
+amod.fill_missing(store, None)
+assert store.channel_alias(5133) == "fallbackuser"
 
 # -- hook contract: a broken LLM never sinks a download; steady state costs zero calls ----
 TG_HK = 5140

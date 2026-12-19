@@ -98,7 +98,8 @@ work with plain `### <id>` headings and zero URLs),
 textless-post skipping, proxy parsing,
 unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), CLI
 end-to-end flows (offline fresh summarize, refresh-failure skip, mixed runs, `--fetch`,
-channel removal atomicity), and download-mode semantics with a fake Telethon client
+channel removal atomicity, the alias-keyed channels listing — token column without TITLE,
+@username/tg<id> fallbacks for unfilled rows, one-line fill-hint footer), and download-mode semantics with a fake Telethon client
 (window fetch → `min_id=0` unbounded + exact limit; catch-up → `min_id=bookmark`, `limit=None`;
 `--limit 0` → unlimited; unknown channel in update → clean error), spec resolution (numeric peer probing user/channel/chat, `-100…` external ids, DM rejection, no-entity errors without Telethon dumps), view output/pipe
 safety (oldest-first, blank-line spacing, media-only skip note, `-M` mode's bare `### <id>` headings

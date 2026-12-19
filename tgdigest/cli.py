@@ -159,6 +159,9 @@ def _remove_channels(store: Store, specs: list[str]) -> None:
 
 
 def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> int:
+    """Channel inventory keyed by spec token: the stored alias when there is one (username'd
+    channels always carry their lowercased username as alias — rule 15), else @username/tg<id>
+    as a typeable fallback. Titles live in `tgdigest aliases`, keeping this table compact."""
     with Store(settings.paths.db) as store:
         if remove_specs:
             _remove_channels(store, remove_specs)
@@ -167,15 +170,20 @@ def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> 
         print("No channels stored yet. Add one with e.g.:  tgdigest fetch --channel some_channel")
         return 0
 
-    name_w = max(len(r["username"] or f"tg{r['tg_id']}") for r in rows) + 2
-    title_w = min(max((len(r["title"] or "") for r in rows), default=5), 48) + 2
-    print(f"{'CHANNEL':<{name_w}} {'TITLE':<{title_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
+    def token(r) -> str:
+        if r["alias"]:
+            return str(r["alias"])
+        return f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}"
+
+    name_w = max(len(token(r)) for r in rows) + 2
+    print(f"{'ALIAS':<{name_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
     for r in rows:
-        name = f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}"
-        title = (r["title"] or "")[:48]
         latest = _fmt_ts(r["latest_post"])
         fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
-        print(f"{name:<{name_w}} {title:<{title_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
+        print(f"{token(r):<{name_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
+    missing = sum(1 for r in rows if not r["alias"])
+    if missing:
+        print(f"\n{missing} channel(s) without an alias — generate with `tgdigest aliases --fill`.")
     return 0
 
 
