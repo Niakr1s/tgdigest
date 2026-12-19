@@ -31,4 +31,5 @@ fetch_limit = 200                # window size for `tgdigest fetch` (newest N po
 # db          = "~/.local/share/tgdigest/tgdigest.db"        # SQLite store (personal data, owner-only)
 # session     = "~/.local/share/tgdigest/tgdigest.session"   # Telegram authorization key — chmod 600 enforced
 # credentials = "~/.config/tgdigest/credentials.toml"        # api_id/api_hash live here (or env vars)
-out_dir = "out"                # digest artifacts; relative to the working directory
+out_dir = "out"                # digest artifacts; relative to the working directory — daily digests
+                               # land in out/<period>/ day folders, --merged files at its root

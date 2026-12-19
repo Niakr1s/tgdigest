@@ -290,16 +290,22 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
     channel part is the stored alias when present (bare username / tg<id> fallback), topic infix
     prefers the topic alias (`_t<topicid>` otherwise). All parts resolve from DB state at call time.
 
-    `merged=True` swaps the period label for the fixed rolling suffix `_merged.md` — one artifact
-    per scope with no date in its name; which window it covers is stated in the header (rule 6).
+    Daily digests live in a per-period subdirectory of out/ — `out/<period.label>/<name>.md`;
+    split-mode labels are plain dates, so that reads as one folder per day. Filenames keep the
+    period suffix too, staying meaningful when copied out of the folder.
+
+    `merged=True` swaps the period label for the fixed rolling suffix `_merged.md` and stays at
+    the out/ root — a rolling artifact has no date and therefore no day folder; which window it
+    covers is stated in the header (rule 6).
     """
     base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
     topic_infix = ""
     if thread_id is not None:
         talias = store.topic_alias(tg_id, thread_id)
         topic_infix = f"_t{talias}" if talias else f"_t{thread_id}"
-    suffix = "merged" if merged else period.label
-    return settings.paths.out_dir / f"{base}{topic_infix}_{suffix}.md"
+    name = f"{base}{topic_infix}_{'merged' if merged else period.label}.md"
+    directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
+    return directory / name
 
 
 def summarize_channel(
@@ -421,12 +427,11 @@ def summarize_channel(
     # and DB state, never on which ids the model happened to cite.
     posts_section = f"## Posts ({len(rows_with_text)})\n\n" + posts_markdown(rows_with_text, senders, sections)
     text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
-    out_dir = settings.paths.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
     # File naming follows the alias contract (rule 9) via the shared helper, so the CLI's
-    # skip-if-exists gate and this writer can never disagree on the target name — period label for
-    # daily digests, fixed `_merged` suffix for --merged scopes.
+    # skip-if-exists gate and this writer can never disagree on the target name — daily digests in
+    # a per-day subdirectory of out/, --merged scopes at its root under the fixed `_merged` name.
     path = output_path(settings, store, tg_id, username, thread_id, period, merged=merged)
+    path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
     path.write_text(text, encoding="utf-8")
 
     print(f"[{scope_label}] digest written to {path}")

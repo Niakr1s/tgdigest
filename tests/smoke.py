@@ -291,7 +291,7 @@ period = Period(
 )
 
 # unreachable LLM -> friendly error, no output file written
-expected_file = settings.paths.out_dir / "testchannel_2026-12-15.md"
+expected_file = settings.paths.out_dir / "2026-12-15" / "testchannel_2026-12-15.md"
 try:
     dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
 except dg.DigestError as exc:
@@ -367,7 +367,8 @@ store.add_channel(TG14, None, "No Name")  # username-less: plain-### headings wo
 store.insert_posts(TG14, [(1, lo, "anon post", None)])
 p_anon = dg.summarize_channel(settings, store, TG14, None, "No Name", period)
 c_anon = p_anon.read_text()
-assert p_anon.name == "tg1014_2026-12-15.md", p_anon.name
+assert p_anon.name == "tg1014_2026-12-15.md" and p_anon.parent == settings.paths.out_dir / "2026-12-15", \
+        f"{p_anon}: daily digests live in per-period subdirectories of out/"
 assert "### 1\n\n*2026-12-15 03:00*" in c_anon, c_anon  # ref locates its heading by plain id...
 assert "t.me" not in c_anon and "](#" not in c_anon, c_anon  # ...with zero URLs/links anywhere
 dg._chat = real_chat
@@ -421,7 +422,7 @@ TG2 = 1002
 store.add_channel(TG2, "mediachannel", "Media Only")
 store.insert_posts(TG2, [(1, "2026-12-15T10:00:00+00:00", "", None)])
 assert dg.summarize_channel(settings, store, TG2, "mediachannel", "Media Only", period) is None
-assert not (settings.paths.out_dir / "mediachannel_2026-12-15.md").exists()
+assert not (settings.paths.out_dir / "2026-12-15" / "mediachannel_2026-12-15.md").exists()
 print("PASS empty period + textless posts skipped")
 
 # ------------------------------------------------------------- post_line -----
@@ -706,7 +707,7 @@ try:
     assert fetch_calls[-1] == ["freshchan"], f"summarize must catch up even freshly fetched channels: {fetch_calls}"
     assert "Period:" in stdout_a and "Catching up" in stdout_a and "generating digest" in stdout_a, \
         f"progress lines missing (period line / catch-up phase / pre-LLM line): {stdout_a!r}"
-    f3 = settings.paths.out_dir / f"freshchan_{ylab}.md"
+    f3 = settings.paths.out_dir / ylab / f"freshchan_{ylab}.md"
     assert f3.is_file() and "CLI digest body." in f3.read_text(), f"missing {f3}"
 
     # B) catch-up yields no result for a channel (per-channel failure) -> skipped with error, rc 1, no file
@@ -718,7 +719,7 @@ try:
         rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "stalechan"])
     assert fetch_calls[-1] == ["stalechan"], f"channel must be caught up first: {fetch_calls}"
     assert rc == 1, f"expected exit 1 for unrefreshable channel, got {rc}"
-    assert not (settings.paths.out_dir / f"stalechan_{ylab}.md").exists(), "no output when refresh failed"
+    assert not (settings.paths.out_dir / ylab / f"stalechan_{ylab}.md").exists(), "no output when refresh failed"
 
     # C) fetch phase dies outright -> the catch-up every target needs never happened: stored posts must
     # NOT be digested; clean error, rc 1, no file (summarizing unrefreshed data would mislead)
@@ -730,7 +731,7 @@ try:
     with contextlib.redirect_stderr(err_bufC):
         rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan2"])
     assert rc == 1, f"expected exit 1 when the refresh dies, got {rc}"
-    assert not (settings.paths.out_dir / f"freshchan2_{ylab}.md").exists(), \
+    assert not (settings.paths.out_dir / ylab / f"freshchan2_{ylab}.md").exists(), \
         "stored posts must NOT be digested while their catch-up failed"
     assert "credentials/proxy" in err_bufC.getvalue(), err_bufC.getvalue()
 
@@ -795,7 +796,7 @@ try:
     stdout_i = out_bufI.getvalue()
     assert rc == 0, f"mixed skip/digest run must exit 0: {stdout_i}{err_bufI.getvalue()}"
     assert fetch_calls[-1] == ["skipmix"], f"only digested targets catch up: {fetch_calls}"
-    fmix = settings.paths.out_dir / f"skipmix_{ylab}.md"
+    fmix = settings.paths.out_dir / ylab / f"skipmix_{ylab}.md"
     assert fmix.is_file() and "CLI digest body (mixed)." in fmix.read_text(), \
         f"{fmix} missing\nstdout: {stdout_i!r}\nstderr: {err_bufI.getvalue()!r}"
     assert "1 digest(s) written, 1 skipped (digest exists)" in stdout_i, stdout_i
@@ -821,8 +822,8 @@ try:
     assert rc == 0 and "Periods: 2 selected day(s)" in stdout_j, f"multi-day opener missing:\n{stdout_j!r}"
     assert fetch_calls[-1] == ["multichan"] and len(fetch_calls) == n_before_j + 1, \
         f"one catch-up must cover the whole window: {fetch_calls[n_before_j:]}"
-    fj1 = settings.paths.out_dir / f"multichan_{d_earlier.isoformat()}.md"
-    fj2 = settings.paths.out_dir / f"multichan_{yday.isoformat()}.md"
+    fj1 = settings.paths.out_dir / d_earlier.isoformat() / f"multichan_{d_earlier.isoformat()}.md"
+    fj2 = settings.paths.out_dir / yday.isoformat() / f"multichan_{yday.isoformat()}.md"
     assert fj1.is_file() and fj2.is_file() and "2 digest(s) written" in stdout_j, \
         f"both days must be digested: {stdout_j!r}"
 
@@ -846,6 +847,8 @@ try:
     stdout_k = out_bufK.getvalue()
     assert rc == 0 and fetch_calls[-1] == ["multichan"], f"merged run must catch up once: {fetch_calls}"
     fm = settings.paths.out_dir / "multichan_merged.md"
+    assert fm.parent == settings.paths.out_dir, \
+        f"{fm}: rolling _merged.md stays at the out/ root (no day folder)"
     assert not (settings.paths.out_dir / f"multichan_{d_earlier.isoformat()}_{yday.isoformat()}.md").exists(), \
         "--merged must NOT write period/range-named files"
     merged_text = fm.read_text() if fm.is_file() else ""
@@ -1460,7 +1463,7 @@ try:
     dg._chat = make_stub("Root (#100) and child (#300).")
     pa = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
                               thread_id=TA, topic_title="Alpha topic")
-    fa = settings.paths.out_dir / f"forumgroup_t{TA}_{period.label}.md"
+    fa = settings.paths.out_dir / period.label / f"forumgroup_t{TA}_{period.label}.md"
     assert pa == fa and fa.is_file(), f"topic digest must land at {fa}"
     ca = caps[-1]
     for frag in ("alpha root", "beta reply", "alpha child"):
@@ -1479,7 +1482,7 @@ try:
     dg._chat = make_stub("Gamma (#200).")
     pb = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
                               thread_id=TB, topic_title="Beta topic")
-    fb = settings.paths.out_dir / f"forumgroup_t{TB}_{period.label}.md"
+    fb = settings.paths.out_dir / period.label / f"forumgroup_t{TB}_{period.label}.md"
     assert pb == fb and fb.is_file()
     for frag in ("gamma root",):
         assert frag in caps[-1]
@@ -1499,7 +1502,7 @@ try:
     # topics ordered by earliest post), NULL-thread posts included & citable; plain channel stays flat
     dg._chat = make_stub("General (#201) plus root (#100).")
     pw = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period)
-    fw = settings.paths.out_dir / f"forumgroup_{period.label}.md"
+    fw = settings.paths.out_dir / period.label / f"forumgroup_{period.label}.md"
     assert pw == fw and fw.is_file()
     cw = caps[-1]
     for frag in ("delta general", "orphan reply", "alpha root", "gamma root"):
@@ -2230,27 +2233,27 @@ print("PASS view via aliases: bare + composite CHANNEL/TOPIC_ALIAS scoping; unkn
 dg._chat = lambda s, sys_p, user_c: "Body (#10)."
 p_av_t = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period,
                               thread_id=710, topic_title="Subscriptions")
-assert p_av_t == settings.paths.out_dir / f"aliasview_tsubs_feed_{period.label}.md" and p_av_t.is_file(), p_av_t
+assert p_av_t == settings.paths.out_dir / period.label / f"aliasview_tsubs_feed_{period.label}.md" and p_av_t.is_file(), p_av_t
 p_av_w = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period)
-assert p_av_w == settings.paths.out_dir / f"aliasview_{period.label}.md" and p_av_w.is_file(), p_av_w
+assert p_av_w == settings.paths.out_dir / period.label / f"aliasview_{period.label}.md" and p_av_w.is_file(), p_av_w
 # topics without an alias fall back to the numeric id infix (bit-for-bit with the old contract)
 store.insert_posts(TG_AV, [(13, "2026-12-15T13:00:00+00:00", "orphan thread post", None)])
 store.conn.execute("UPDATE posts SET thread_id=999 WHERE channel_tg_id=? AND message_id=13", (TG_AV,))
 store.conn.commit()
 p_av_n = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period, thread_id=999)
-assert p_av_n == settings.paths.out_dir / f"aliasview_t999_{period.label}.md" and p_av_n.is_file(), p_av_n
+assert p_av_n == settings.paths.out_dir / period.label / f"aliasview_t999_{period.label}.md" and p_av_n.is_file(), p_av_n
 # channels that can never be named (no username, no title) keep the tg<id> fallback...
 TG_TGFB = 5120
 store.add_channel(TG_TGFB, None, None)
 store.insert_posts(TG_TGFB, [(1, "2026-12-15T10:00:00+00:00", "nameless post", None)])
 p_fb = dg.summarize_channel(settings, store, TG_TGFB, None, None, period)
-assert p_fb == settings.paths.out_dir / f"tg{TG_TGFB}_{period.label}.md" and p_fb.is_file(), p_fb
+assert p_fb == settings.paths.out_dir / period.label / f"tg{TG_TGFB}_{period.label}.md" and p_fb.is_file(), p_fb
 # ...and username'd channels whose alias was never filled keep the bare-username form unchanged
 TG_UNF = 5121
 store.add_channel(TG_UNF, "unfilledchan", "Unfilled")
 store.insert_posts(TG_UNF, [(1, "2026-12-15T11:00:00+00:00", "pre-fill post", None)])
 p_un = dg.summarize_channel(settings, store, TG_UNF, "unfilledchan", "Unfilled", period)
-assert p_un == settings.paths.out_dir / f"unfilledchan_{period.label}.md" and p_un.is_file(), p_un
+assert p_un == settings.paths.out_dir / period.label / f"unfilledchan_{period.label}.md" and p_un.is_file(), p_un
 
 # -- CLI summarize: composite alias spec end-to-end + lenient unknown-topic-alias error ---
 day_label = resolve_periods(flags(day="2026-12-15"))[0].label
@@ -2260,7 +2263,7 @@ out_cs = io.StringIO(); err_cs = io.StringIO()
 with contextlib.redirect_stdout(out_cs), contextlib.redirect_stderr(err_cs):
     # -f: p_av_t above already wrote this scope's file; without it the run skips and writes nothing
     rc_cs = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/subs_feed", "-f"])
-cli_digest = settings.paths.out_dir / f"aliasview_tsubs_feed_{day_label}.md"
+cli_digest = settings.paths.out_dir / day_label / f"aliasview_tsubs_feed_{day_label}.md"
 assert rc_cs == 0 and cli_digest.is_file() and "1 digest(s) written" in out_cs.getvalue(), (rc_cs, out_cs.getvalue())
 out_ce = io.StringIO(); err_ce = io.StringIO()
 with contextlib.redirect_stdout(out_ce), contextlib.redirect_stderr(err_ce):
