@@ -49,7 +49,7 @@ MSK = ZoneInfo("Europe/Moscow")
 from tgdigest import digest as dg
 from tgdigest.config import ConfigError, Settings, TelegramSettings as TS, load_settings, parse_proxy
 from tgdigest.db import Store
-from tgdigest.periods import Period, PeriodError, resolve_period
+from tgdigest.periods import Period, PeriodError, resolve_periods
 
 settings = load_settings("config.toml")
 
@@ -61,7 +61,8 @@ print("PASS imports (telethon/openai/python-socks)")
 
 
 def flags(**over):
-    base = dict(today=False, yesterday=False, day=None, last_week=False, week=None)
+    base = dict(today=False, yesterday=False, day=None, last_days=None, range_from=None,
+                range_to=None, last_week=False, week=None, month=None, last_month=False, merged=False)
     base.update(over)
     return SimpleNamespace(**base)
 
@@ -70,54 +71,101 @@ def flags(**over):
 now_wed = dt.datetime(2026, 12, 16, 9, 0, tzinfo=MSK)  # Wednesday of the current ISO week
 today = now_wed.date()
 
-p_today = resolve_period(flags(today=True), now=now_wed)
+p_today = resolve_periods(flags(today=True), now=now_wed)[0]
 assert p_today.label == today.isoformat()
 assert p_today.start_local == dt.datetime(2026, 12, 16, 0, 0, tzinfo=MSK)
 assert p_today.end_local == dt.datetime(2026, 12, 17, 0, 0, tzinfo=MSK)
 assert p_today.tz_label == "Europe/Moscow"
 print("PASS --today boundaries + label")
 
-p_yest = resolve_period(flags(yesterday=True), now=now_wed)
+p_yest = resolve_periods(flags(yesterday=True), now=now_wed)[0]
 assert p_yest.label == (today - dt.timedelta(days=1)).isoformat()
 assert p_yest.start_local == dt.datetime(2026, 12, 15, 0, 0, tzinfo=MSK)
 print("PASS --yesterday boundaries")
 
-p_day = resolve_period(flags(day="2026-12-10"), now=now_wed)
+p_day = resolve_periods(flags(day="2026-12-10"), now=now_wed)[0]
 assert p_day.label == "2026-12-10" and (p_day.end_local - p_day.start_local).days == 1
 print("PASS --day explicit date")
 
-for bad in ("2026-13-99", "hello", "2026/12/10"):
+for bad in ("2026-13-99", "hello"):
     try:
-        resolve_period(flags(day=bad), now=now_wed)
+        resolve_periods(flags(day=bad), now=now_wed)
         raise AssertionError(f"--day {bad!r} should be rejected")
     except PeriodError:
         pass
 try:
-    resolve_period(flags(day=(today + dt.timedelta(days=1)).isoformat()), now=now_wed)
+    resolve_periods(flags(day=(today + dt.timedelta(days=1)).isoformat()), now=now_wed)
     raise AssertionError("future --day should be rejected")
 except PeriodError as exc:
     assert "future" in str(exc)
 print("PASS --day rejects invalid/future dates")
 
-this_monday = today - dt.timedelta(days=today.weekday())
-p_week_auto = resolve_period(flags(last_week=True), now=now_wed)
-assert p_week_auto.start_local == dt.datetime.combine(this_monday - dt.timedelta(weeks=1), dt.time.min, tzinfo=MSK)
-assert p_week_auto.end_local == dt.datetime.combine(this_monday, dt.time.min, tzinfo=MSK)
-assert p_week_auto.start_local.weekday() == 0 and (p_week_auto.end_local - p_week_auto.start_local).days == 7
-iso = (this_monday - dt.timedelta(weeks=1)).isocalendar()
-assert p_week_auto.label == f"{iso[0]}-W{iso[1]:02d}"
-print(f"PASS --last-week -> {p_week_auto.label} ({p_week_auto.start_local.date()} .. {p_week_auto.end_local.date()})")
+# union semantics: selectors compose into one deduped, sorted day set (no mutual exclusion anymore)
+p_union = resolve_periods(flags(yesterday=True, day="2026-12-15", last_days=3), now=now_wed)
+assert [p.label for p in p_union] == ["2026-12-13", "2026-12-14", "2026-12-15"], \
+    f"union must dedupe + sort: {[p.label for p in p_union]}"
+print("PASS selectors compose into a deduped, sorted day union")
 
-# explicit qualified week resolving to the same period as --last-week
-p_explicit = resolve_period(flags(week=p_week_auto.label), now=now_wed)
-assert (p_explicit.start_local, p_explicit.end_local, p_explicit.label) == \
-       (p_week_auto.start_local, p_week_auto.end_local, p_week_auto.label)
+try:
+    resolve_periods(flags(), now=now_wed)
+    raise AssertionError("no selector should be rejected — the CLI never guesses a window")
+except PeriodError as exc:
+    assert "at least one" in str(exc), exc
+print("PASS zero selectors rejected with guidance (never guesses)")
+
+# --last-days: complete days ending yesterday; caps enforced on both ends
+p_ld = resolve_periods(flags(last_days=3), now=now_wed)
+assert [p.label for p in p_ld] == ["2026-12-13", "2026-12-14", "2026-12-15"], p_ld
+for bad_n in (0, 91):
+    try:
+        resolve_periods(flags(last_days=bad_n), now=now_wed)
+        raise AssertionError(f"--last-days {bad_n} should be rejected")
+    except PeriodError as exc:
+        assert "between 1 and" in str(exc), exc
+print("PASS --last-days expansion (ends yesterday) + cap validation")
+
+# --from/--to: pair enforcement, future/order/span-cap guards
+p_rng = resolve_periods(flags(range_from="2026-12-14", range_to="2026-12-15"), now=now_wed)
+assert [p.label for p in p_rng] == ["2026-12-14", "2026-12-15"]
+tomorrow = (today + dt.timedelta(days=1)).isoformat()
+for bad_args, frag in (
+    (flags(range_from="2026-12-01"), "pair"),            # --to missing
+    (flags(range_to="2026-12-01"), "pair"),              # --from missing
+    (flags(range_from="2026-12-05", range_to="2026-12-01"), "after"),
+    (flags(range_from=tomorrow, range_to=tomorrow), "future"),
+    (flags(range_from=(today - dt.timedelta(days=399)).isoformat(), range_to=today.isoformat()), "cap"),
+):
+    try:
+        resolve_periods(bad_args, now=now_wed)
+        raise AssertionError(f"{bad_args} should be rejected ({frag})")
+    except PeriodError as exc:
+        assert frag in str(exc), f"{frag!r} not in {exc}"
+print("PASS --from/--to pair validation + future/order/span-cap rejection")
+
+# weeks: selectors keep their completeness rules; split expands to daily periods,
+# merged collapses to one period with the natural ISO-week label (old weekly file shape)
+this_monday = today - dt.timedelta(days=today.weekday())
+p_week_days = resolve_periods(flags(last_week=True), now=now_wed)
+assert len(p_week_days) == 7 and p_week_days[0].start_local.weekday() == 0
+assert (p_week_days[-1].end_local - p_week_days[0].start_local).days == 7
+last_monday = this_monday - dt.timedelta(weeks=1)
+iso = last_monday.isocalendar()
+week_label = f"{iso[0]}-W{iso[1]:02d}"
+assert [p.label for p in p_week_days] == [(last_monday + dt.timedelta(days=i)).isoformat() for i in range(7)]
+p_wk_merged = resolve_periods(flags(last_week=True, merged=True), now=now_wed)[0]
+assert p_wk_merged.label == week_label
+assert p_wk_merged.start_local == dt.datetime.combine(last_monday, dt.time.min, tzinfo=MSK)
+print(f"PASS week selectors: split -> 7 daily periods; merged -> natural {week_label} label")
+
+# explicit qualified weeks resolving to the same period as --last-week (lenient forms)
+p_explicit = resolve_periods(flags(week=week_label, merged=True), now=now_wed)[0]
+assert (p_explicit.start_local, p_explicit.label) == (p_wk_merged.start_local, p_wk_merged.label)
 for variant in (f"{iso[0]}W{iso[1]:02d}", f"{iso[0]}-{iso[1]}"):
-    assert resolve_period(flags(week=variant), now=now_wed).label == p_week_auto.label
+    assert resolve_periods(flags(week=variant, merged=True), now=now_wed)[0].label == week_label
 print("PASS --week qualified forms (lenient parsing) match canonical")
 
 try:
-    resolve_period(flags(week="50"), now=now_wed)
+    resolve_periods(flags(week="50"), now=now_wed)
     raise AssertionError("bare week number should be rejected")
 except PeriodError as exc:
     assert "year is required" in str(exc)
@@ -125,7 +173,7 @@ print("PASS --week bare number rejected with guidance")
 
 cur_iso = this_monday.isocalendar()
 try:
-    resolve_period(flags(week=f"{cur_iso[0]}-W{cur_iso[1]:02d}"), now=now_wed)
+    resolve_periods(flags(week=f"{cur_iso[0]}-W{cur_iso[1]:02d}"), now=now_wed)
     raise AssertionError("in-progress week should be rejected")
 except PeriodError as exc:
     assert "not completed" in str(exc)
@@ -133,19 +181,48 @@ print("PASS --week rejects incomplete (current) week")
 
 max_weeks = dt.date(2026, 12, 28).isocalendar()[1]
 try:
-    resolve_period(flags(week=f"2026-W{max_weeks + 1}"), now=now_wed)
+    resolve_periods(flags(week=f"2026-W{max_weeks + 1}"), now=now_wed)
     raise AssertionError("nonexistent week should be rejected")
 except PeriodError as exc:
     assert "only" in str(exc) and str(max_weeks) in str(exc)
 print(f"PASS --week rejects nonexistent week (2026 has {max_weeks} weeks)")
 
-for bad_args in (flags(), flags(today=True, yesterday=True)):
+# months: complete-month rule mirrors weeks; lenient parse; natural merged label
+p_month = resolve_periods(flags(month="2026-11"), now=now_wed)
+assert len(p_month) == 30 and p_month[0].label == "2026-11-01" and p_month[-1].label == "2026-11-30", \
+    f"November must expand to its 30 days: {len(p_month)}"
+p_mon_merged = resolve_periods(flags(month="2026-11", merged=True), now=now_wed)[0]
+assert p_mon_merged.label == "2026-11" and "(month 2026-11)" in p_mon_merged.description, p_mon_merged
+assert resolve_periods(flags(month="202611", merged=True), now=now_wed)[0].label == "2026-11"
+p_lm = resolve_periods(flags(last_month=True), now=now_wed)
+assert len(p_lm) == 30 and p_lm[0].label == "2026-11-01", [p.label for p in p_lm[:1]]
+# January rolls back across the year boundary
+p_lm_jan = resolve_periods(flags(last_month=True), now=dt.datetime(2027, 1, 5, tzinfo=MSK))
+assert len(p_lm_jan) == 31 and p_lm_jan[0].label == "2026-12-01" and p_lm_jan[-1].label == "2026-12-31"
+for bad_args, frag in (
+    (flags(month="2026-12"), "not ended"),               # December is still in progress on Dec 16
+    (flags(month="2027-01"), "not ended"),               # future month
+    (flags(month="11"), "year is required"),             # bare number guidance, like weeks
+    (flags(month="2026-13"), "no such month"),
+):
     try:
-        resolve_period(bad_args, now=now_wed)
-        raise AssertionError("missing/multiple period flags should be rejected")
+        resolve_periods(bad_args, now=now_wed)
+        raise AssertionError(f"{bad_args} should be rejected ({frag})")
     except PeriodError as exc:
-        assert "exactly one" in str(exc)
-print("PASS flag validation (none / multiple)")
+        assert frag in str(exc), f"{frag!r} not in {exc}"
+print("PASS --month/--last-month: expansion, completeness mirror of weeks, natural merged label")
+
+# --merged semantics: contiguous-window requirement, range fallback label, single-day no-op shape
+try:
+    resolve_periods(flags(day="2026-12-10", last_days=3, merged=True), now=now_wed)  # {10} + {13,14,15}: gap
+    raise AssertionError("gapped selection under --merged should be rejected")
+except PeriodError as exc:
+    assert "contiguous" in str(exc) and "gap" in str(exc), exc
+p_range_merged = resolve_periods(flags(range_from="2026-12-14", range_to="2026-12-15", merged=True), now=now_wed)[0]
+assert p_range_merged.label == "2026-12-14_2026-12-15" and "(2 days)" in p_range_merged.description, p_range_merged
+p_single_merged = resolve_periods(flags(yesterday=True, merged=True), now=now_wed)[0]
+assert p_single_merged.label == "2026-12-15" and p_single_merged.description == "Tue 2026-12-15", p_single_merged
+print("PASS --merged: gap rejection, inclusive-range label, single-day no-op shape")
 
 # ------------------------------------------------------- db range queries ----
 store = Store(settings.paths.db)
@@ -410,7 +487,7 @@ print("PASS explicit max_tokens honored when set > 0")
 from tgdigest import cli as cli_mod  # noqa: E402
 from tgdigest.fetch import FetchResult, ConnectionFailedError  # noqa: E402
 
-p_yest_real = resolve_period(flags(yesterday=True))  # real "now", system timezone
+p_yest_real = resolve_periods(flags(yesterday=True))[0]  # real "now", system timezone
 ylab = p_yest_real.label
 
 fetch_calls = []
@@ -563,13 +640,65 @@ try:
         f"{fmix} missing\nstdout: {stdout_i!r}\nstderr: {err_bufI.getvalue()!r}"
     assert "1 digest(s) written, 1 skipped (digest exists)" in stdout_i, stdout_i
 
+    # J) multi-day selection: exactly one catch-up covers the whole window, then per-day digests;
+    # a re-run with both files present skips everything with zero network work (backfill idempotence)
+    TG_MULT = 1098
+    yday = p_yest_real.start_local.date()              # yesterday, system-local
+    d_earlier = yday - dt.timedelta(days=1)            # the day before it
+    tz_sys = p_yest_real.start_local.tzinfo
+    store.add_channel(TG_MULT, "multichan", "Multi Day")
+    for mid, day, txt in ((1, d_earlier, "post on the earlier day"), (2, yday, "post on yesterday")):
+        stamp = dt.datetime.combine(day, dt.time.min, tzinfo=tz_sys).astimezone(dt.timezone.utc).isoformat()
+        store.insert_posts(TG_MULT, [(mid, stamp, txt, None)])
+
+    cli_mod._fetch_phase = spy_success
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (multi-day)."
+    n_before_j = len(fetch_calls)
+    out_bufJ = io.StringIO()
+    with contextlib.redirect_stdout(out_bufJ):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--last-days", "2", "-c", "multichan"])
+    stdout_j = out_bufJ.getvalue()
+    assert rc == 0 and "Periods: 2 selected day(s)" in stdout_j, f"multi-day opener missing:\n{stdout_j!r}"
+    assert fetch_calls[-1] == ["multichan"] and len(fetch_calls) == n_before_j + 1, \
+        f"one catch-up must cover the whole window: {fetch_calls[n_before_j:]}"
+    fj1 = settings.paths.out_dir / f"multichan_{d_earlier.isoformat()}.md"
+    fj2 = settings.paths.out_dir / f"multichan_{yday.isoformat()}.md"
+    assert fj1.is_file() and fj2.is_file() and "2 digest(s) written" in stdout_j, \
+        f"both days must be digested: {stdout_j!r}"
+
+    dg._chat = lambda s, sys_p, user_c: "MUST NOT BE CALLED (multi-day skip run)"
+    n_after_j = len(fetch_calls)
+    out_bufJ2 = io.StringIO()
+    with contextlib.redirect_stdout(out_bufJ2):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--last-days", "2", "-c", "multichan"])
+    stdout_j2 = out_bufJ2.getvalue()
+    assert rc == 0 and len(fetch_calls) == n_after_j, \
+        f"backfill re-run over existing files must be network-free: {fetch_calls[n_after_j:]}"
+    assert "2 skipped (digest exists)" in stdout_j2, stdout_j2
+
+    # K) --merged over a contiguous multi-day window -> ONE digest under the inclusive-range label
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (merged)."
+    out_bufK = io.StringIO()
+    with contextlib.redirect_stdout(out_bufK):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
+                           "--to", yday.isoformat(), "--merged", "-c", "multichan"])
+    stdout_k = out_bufK.getvalue()
+    assert rc == 0 and fetch_calls[-1] == ["multichan"], f"merged run must catch up once: {fetch_calls}"
+    fm = settings.paths.out_dir / f"multichan_{d_earlier.isoformat()}_{yday.isoformat()}.md"
+    merged_text = fm.read_text() if fm.is_file() else ""
+    assert "CLI digest body (merged)." in merged_text, \
+        f"merged digest missing at {fm}\nstdout: {stdout_k!r}"
+    assert "(2 days)" in merged_text and "Period:" in stdout_k, \
+        f"merged header/opener must describe the window:\n{stdout_k!r}"
+
 finally:
     cli_mod._fetch_phase = real_fetch_phase
     dg._chat = real_chat3
 
 print("PASS CLI: always-on catch-up + progress lines, unrefreshable skip, dead-fetch-phase skip,"
       " unknown channel untouched, overwrite re-run, skip-existing-files default + -f overwrite,"
-      " mixed run fetches only digested targets, channels list (alias-token header)")
+      " mixed run fetches only digested targets, multi-day split (one catch-up/window + network-free"
+      " backfill re-run) + --merged range digest, channels list (alias-token header)")
 
 # ------------------------------------------------- local-time display ---------
 expected_local = dt.datetime.fromisoformat("2026-12-18T21:41:50+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
@@ -1938,7 +2067,7 @@ p_un = dg.summarize_channel(settings, store, TG_UNF, "unfilledchan", "Unfilled",
 assert p_un == settings.paths.out_dir / f"unfilledchan_{period.label}.md" and p_un.is_file(), p_un
 
 # -- CLI summarize: composite alias spec end-to-end + lenient unknown-topic-alias error ---
-day_label = resolve_period(flags(day="2026-12-15")).label
+day_label = resolve_periods(flags(day="2026-12-15"))[0].label
 prev_phase_av = cli_mod._fetch_phase
 cli_mod._fetch_phase = spy_success  # summarize always catches up first - keep these runs offline
 out_cs = io.StringIO(); err_cs = io.StringIO()

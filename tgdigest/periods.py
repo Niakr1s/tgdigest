@@ -1,12 +1,22 @@
 """Time-period resolution for digests, in the machine's local timezone.
 
-All periods are half-open intervals [start_local, end_local) of aware local
-midnights. Weeks follow ISO 8601 (Monday–Sunday) and must be *complete*: an
-in-progress or future week is rejected instead of producing a partial digest.
+All periods are half-open intervals [start_local, end_local) of aware local midnights.
+
+Selection model: every time selector contributes calendar *days* to a set; a run digests their
+union (overlapping/repeated selections dedupe). At least one selector is required — the CLI never
+guesses a default window. By default each selected day becomes its own daily period (one digest
+per day); `--merged` collapses a *contiguous* selection into a single period spanning it (a gap
+under --merged is a clean error instead of silently widening the window).
+
+Completeness rules are per selector and survive from the old single-period model: ISO weeks and
+calendar months must be complete (an in-progress or future week/month is rejected, naming its end
+date); plain days may include today, exactly like `--today` always did. Weeks follow ISO 8601
+(Monday–Sunday) and require an explicit year; bare numbers are refused with guidance, never guessed.
 """
 
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import os
 import re
@@ -21,15 +31,21 @@ class PeriodError(Exception):
 
 WEEK_RE = re.compile(r"^(\d{4})-?W?(\d{1,2})$")
 _BARE_WEEK_RE = re.compile(r"^\d{1,3}$")
-_DATE_HELP = "--day expects YYYY-MM-DD (e.g. 2026-12-18)"
-_PERIOD_HELP = "specify exactly one period: --today | --yesterday | --day YYYY-MM-DD | --last-week | --week YYYY-Www"
+MONTH_RE = re.compile(r"^(\d{4})-?(\d{1,2})$")
+_DATE_HELP = "expects YYYY-MM-DD (e.g. 2026-12-18)"
+LAST_DAYS_CAP = 90
+RANGE_SPAN_CAP = 365
+_PERIOD_HELP = (
+    "specify at least one time selector: --today | --yesterday | --day YYYY-MM-DD | "
+    "--last-days N | --from D --to D | --last-week | --week YYYY-Www | --month YYYY-MM | --last-month"
+)
 
 
 @dataclass(frozen=True)
 class Period:
     start_local: dt.datetime  # inclusive, aware local midnight of the first day
     end_local: dt.datetime    # exclusive, aware local midnight after the last day
-    label: str                # output-file part: "2026-12-18" or "2026-W50"
+    label: str                # output-file part: "2026-12-18", "2026-W50", "2026-11" or "2026-12-01_2026-12-07"
     description: str          # human-readable range for the digest header
     tz_label: str             # display name of the timezone used
 
@@ -73,54 +89,81 @@ def _week_label(monday: dt.date) -> str:
     return f"{iso_year}-W{iso_week:02d}"
 
 
-def resolve_period(args, *, now: dt.datetime | None = None) -> Period:
-    """Resolve exactly one of the period flags into a Period.
+def _span_days(first: dt.date, last: dt.date) -> list[dt.date]:
+    """Inclusive list of calendar days from `first` to `last`."""
+    return [first + dt.timedelta(days=i) for i in range((last - first).days + 1)]
 
-    `args` is any object exposing today/yesterday/day/last_week/week attributes
-    (the argparse namespace provides these dests). `now` is injectable for tests;
-    when omitted, the current time in the system timezone is used.
+
+def _iso_date(value, flag: str) -> dt.date:
+    try:
+        return dt.date.fromisoformat(str(value).strip())
+    except ValueError:
+        raise PeriodError(f"invalid {flag} value {value!r}; {_DATE_HELP}") from None
+
+
+def _selected_days(args, today: dt.date) -> list[dt.date]:
+    """Union of the days every selector in `args` contributes, sorted and deduped.
+
+    Pure: takes the anchor date explicitly; all validation errors are PeriodError with a fix in
+    the message (rule 10 style). Any selector that yields zero valid days is impossible — each
+    valid one adds at least one day — so an empty result means nothing was selected.
     """
-    if now is None:
-        tz = local_tz()
-        now = dt.datetime.now(tz)
-    else:
-        tz = now.tzinfo or local_tz()
-    today = now.date()
-
-    choices = {name: getattr(args, name, None) for name in ("today", "yesterday", "day", "last_week", "week")}
-    chosen = [key for key, value in choices.items() if value]
-    if len(chosen) != 1:
-        raise PeriodError(_PERIOD_HELP)
-    kind, value = chosen[0], choices[chosen[0]]
-
     this_monday = today - dt.timedelta(days=today.weekday())
+    days: set[dt.date] = set()
 
-    if kind == "today":
-        start_d, end_d = today, today + dt.timedelta(days=1)
-        label = start_d.isoformat()
-        description = f"{start_d:%a %Y-%m-%d} (today)"
-    elif kind == "yesterday":
-        day = today - dt.timedelta(days=1)
-        start_d, end_d = day, day + dt.timedelta(days=1)
-        label = day.isoformat()
-        description = f"{start_d:%a %Y-%m-%d} (yesterday)"
-    elif kind == "day":
+    if getattr(args, "today", False):
+        days.add(today)
+    if getattr(args, "yesterday", False):
+        days.add(today - dt.timedelta(days=1))
+
+    day_v = getattr(args, "day", None)
+    if day_v:
+        d = _iso_date(day_v, "--day")
+        if d > today:
+            raise PeriodError(f"--day {d} is in the future")
+        days.add(d)
+
+    last_days_v = getattr(args, "last_days", None)
+    if last_days_v is not None:
         try:
-            day = dt.date.fromisoformat(str(value).strip())
-        except ValueError:
-            raise PeriodError(f"invalid --day value {value!r}; {_DATE_HELP}") from None
-        if day > today:
-            raise PeriodError(f"--day {day} is in the future")
-        start_d, end_d = day, day + dt.timedelta(days=1)
-        label = day.isoformat()
-        description = f"{start_d:%a %Y-%m-%d}"
-    elif kind == "last_week":
-        start_d, end_d = this_monday - dt.timedelta(weeks=1), this_monday
-        label = _week_label(start_d)
-        last_day = end_d - dt.timedelta(days=1)
-        description = f"{start_d:%a %Y-%m-%d} – {last_day:%a %Y-%m-%d} (last complete week, ISO {label})"
-    else:  # kind == "week": explicit year required, must be complete
-        spec = str(value).strip()
+            n = int(last_days_v)
+        except (TypeError, ValueError):
+            raise PeriodError(f"--last-days expects a whole number of days, got {last_days_v!r}") from None
+        if not 1 <= n <= LAST_DAYS_CAP:
+            raise PeriodError(f"--last-days must be between 1 and {LAST_DAYS_CAP} — got {n}")
+        for i in range(1, n + 1):  # complete days only: yesterday back to today-N
+            days.add(today - dt.timedelta(days=i))
+
+    from_v = getattr(args, "range_from", None)
+    to_v = getattr(args, "range_to", None)
+    if (from_v is None) != (to_v is None):
+        missing = "--to" if from_v is not None else "--from"
+        raise PeriodError(f"--from/--to are a pair — {missing} is missing "
+                          "(e.g. --from 2026-12-01 --to 2026-12-07)")
+    if from_v:
+        d_from = _iso_date(from_v, "--from")
+        d_to = _iso_date(to_v, "--to")
+        if d_from > today:
+            raise PeriodError(f"--from {d_from} is in the future")
+        if d_to > today:
+            raise PeriodError(f"--to {d_to} is in the future")
+        if d_from > d_to:
+            raise PeriodError(f"--from {d_from} is after --to {d_to}")
+        span = (d_to - d_from).days + 1
+        if span > RANGE_SPAN_CAP:
+            raise PeriodError(
+                f"the range spans {span} days — the cap is {RANGE_SPAN_CAP}; "
+                "narrow it or run it in parts"
+            )
+        days.update(_span_days(d_from, d_to))
+
+    if getattr(args, "last_week", False):
+        monday = this_monday - dt.timedelta(weeks=1)
+        days.update(_span_days(monday, monday + dt.timedelta(days=6)))
+
+    week_v = getattr(args, "week", None)
+    if week_v:
+        spec = str(week_v).strip()
         match = WEEK_RE.match(spec)
         if not match:
             if _BARE_WEEK_RE.match(spec):
@@ -145,16 +188,107 @@ def resolve_period(args, *, now: dt.datetime | None = None) -> Period:
                 f"ISO week {label_now} has not completed yet (it ends on {end_of_target:%Y-%m-%d}) "
                 "— only complete weeks can be summarized"
             )
-        start_d, end_d = monday, monday + dt.timedelta(weeks=1)
-        label = _week_label(start_d)
-        last_day = end_d - dt.timedelta(days=1)
-        description = f"{start_d:%a %Y-%m-%d} – {last_day:%a %Y-%m-%d} (ISO week {label})"
+        days.update(_span_days(monday, monday + dt.timedelta(days=6)))
+
+    month_v = getattr(args, "month", None)
+    if month_v:
+        spec = str(month_v).strip()
+        match = MONTH_RE.match(spec)
+        if not match:
+            if spec.isdigit() and 1 <= int(spec) <= 12:
+                raise PeriodError(
+                    f"--month {spec} is ambiguous — the year is required, "
+                    f"e.g. --month {today.year}-{today.month:02d}"
+                )
+            raise PeriodError(f"invalid --month value {spec!r}; expected YYYY-MM (e.g. 2026-11)")
+        iso_year, month_no = int(match.group(1)), int(match.group(2))
+        try:
+            last_day = dt.date(iso_year, month_no, calendar.monthrange(iso_year, month_no)[1])
+        except ValueError:
+            raise PeriodError(f"invalid --month value {spec!r}; no such month exists") from None
+        if today <= last_day:
+            raise PeriodError(
+                f"{iso_year}-{month_no:02d} has not ended yet (it ends on {last_day:%Y-%m-%d}) "
+                "— only complete months can be summarized"
+            )
+        days.update(_span_days(dt.date(iso_year, month_no, 1), last_day))
+
+    if getattr(args, "last_month", False):
+        first_now = today.replace(day=1)
+        prev_last = first_now - dt.timedelta(days=1)
+        days.update(_span_days(prev_last.replace(day=1), prev_last))
+
+    return sorted(days)
+
+
+def resolve_periods(args, *, now: dt.datetime | None = None) -> list[Period]:
+    """Resolve the day selection in `args` into periods.
+
+    Default (split): one daily Period per selected day, chronological — each gets its own digest
+    file via the usual `<label>` naming (`YYYY-MM-DD`). With `--merged`: a single Period spanning
+    the whole selection; the days must be contiguous, and the label takes its natural form when
+    the window exactly matches one (single day → date, exact ISO week → `YYYY-Www`, exact calendar
+    month → `YYYY-MM`), otherwise an inclusive `first_last` range.
+
+    `args` is any object exposing the selector attributes (today/yesterday/day/last_days/
+    range_from/range_to/last_week/week/month/last_month/merged — missing ones read as unset).
+    `now` is injectable for tests; when omitted, the current time in the system timezone is used.
+    """
+    if now is None:
+        tz = local_tz()
+        now = dt.datetime.now(tz)
+    else:
+        tz = now.tzinfo or local_tz()
+
+    days = _selected_days(args, now.date())
+    if not days:
+        raise PeriodError(_PERIOD_HELP)
 
     tz_label = getattr(tz, "key", None) or (now.strftime("%Z") if now else str(tz))
-    return Period(
-        start_local=_midnight(start_d, tz),
-        end_local=_midnight(end_d, tz),
-        label=label,
-        description=description,
-        tz_label=tz_label,
-    )
+
+    if not getattr(args, "merged", False):
+        return [
+            Period(
+                start_local=_midnight(d, tz),
+                end_local=_midnight(d + dt.timedelta(days=1), tz),
+                label=d.isoformat(),
+                description=f"{d:%a %Y-%m-%d}",
+                tz_label=tz_label,
+            )
+            for d in days
+        ]
+
+    # merged: one period over the whole (contiguous) selection
+    for prev, cur in zip(days, days[1:]):
+        if (cur - prev).days != 1:
+            raise PeriodError(
+                f"--merged needs one contiguous span of days — there is a gap between {prev} and {cur}"
+            )
+    start_d = days[0]
+    last_d = days[-1]
+    end_excl = last_d + dt.timedelta(days=1)
+    n = len(days)
+    base_desc = f"{start_d:%a %Y-%m-%d} – {last_d:%a %Y-%m-%d}"
+
+    if n == 1:
+        label, description = start_d.isoformat(), f"{start_d:%a %Y-%m-%d}"
+    elif n == 7 and start_d.weekday() == 0:
+        label = _week_label(start_d)
+        description = f"{base_desc} (ISO week {label})"
+    elif start_d.day == 1 and end_excl.day == 1 \
+            and (end_excl.year - start_d.year) * 12 + (end_excl.month - start_d.month) == 1:
+        label = f"{start_d.year}-{start_d.month:02d}"
+        description = f"{base_desc} (month {label})"
+    else:
+        label = f"{start_d.isoformat()}_{last_d.isoformat()}"
+        description = f"{base_desc} ({n} days)"
+
+    return [
+        Period(
+            start_local=_midnight(start_d, tz),
+            end_local=_midnight(end_excl, tz),
+            label=label,
+            description=description,
+            tz_label=tz_label,
+        )
+    ]

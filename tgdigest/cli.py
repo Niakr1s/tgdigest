@@ -17,7 +17,7 @@ from .fetch import (
     parse_channel_topic,
     reject_topic_suffixes,
 )
-from .periods import PeriodError, resolve_period
+from .periods import LAST_DAYS_CAP, PeriodError, resolve_periods
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -83,15 +83,28 @@ def _build_parser() -> argparse.ArgumentParser:
 
     summarize = sub.add_parser(
         "summarize", parents=[common],
-        help="write Markdown digests for a time period; targets are caught up "
-             "from Telegram before digesting",
+        help="write Markdown digests for a selection of days; targets are caught up "
+             "from Telegram before digesting. Time selectors combine — each adds its days to the "
+             "selection, overlaps dedupe; at least one is required. Default: one digest per day",
     )
-    group = summarize.add_mutually_exclusive_group(required=True)
-    group.add_argument("--today", action="store_true", help="posts from today (local time)")
-    group.add_argument("--yesterday", action="store_true", help="posts from yesterday (local time)")
-    group.add_argument("--day", metavar="YYYY-MM-DD", help="posts from one specific day, e.g. 2026-12-18")
-    group.add_argument("--last-week", action="store_true", help="the most recent complete ISO week (Mon–Sun, local time)")
-    group.add_argument("--week", metavar="YYYY-Www", help="a specific completed ISO week, year required, e.g. 2026-W50")
+    summarize.add_argument("--today", action="store_true", help="add today's posts (local time)")
+    summarize.add_argument("--yesterday", action="store_true", help="add yesterday's posts (local time)")
+    summarize.add_argument("--day", metavar="YYYY-MM-DD", help="add one specific day, e.g. 2026-12-18")
+    summarize.add_argument(
+        "--last-days", type=int, metavar="N",
+        help=f"add the last N complete days (yesterday back to today-N; 1–{LAST_DAYS_CAP})",
+    )
+    summarize.add_argument("--from", dest="range_from", metavar="YYYY-MM-DD", help="range start (pair with --to)")
+    summarize.add_argument("--to", dest="range_to", metavar="YYYY-MM-DD", help="range end, inclusive (pair with --from)")
+    summarize.add_argument("--last-week", action="store_true", help="add the most recent complete ISO week (Mon–Sun, local time)")
+    summarize.add_argument("--week", metavar="YYYY-Www", help="add a specific completed ISO week, year required, e.g. 2026-W50")
+    summarize.add_argument("--month", metavar="YYYY-MM", help="add a specific completed calendar month, e.g. 2026-11")
+    summarize.add_argument("--last-month", action="store_true", help="add the previous calendar month (always complete)")
+    summarize.add_argument(
+        "--merged", action="store_true",
+        help="write ONE digest spanning the whole selection instead of one per day "
+             "(selection must be contiguous; weeks/months keep their natural file names)",
+    )
     summarize.add_argument(
         "-f", "--force", action="store_true",
         help="regenerate digests even when the output file already exists "
@@ -566,13 +579,16 @@ def _stored_targets(store: Store, specs: list[str]) -> tuple[list[int | str], li
 
 
 def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
-    """Resolve the period, catch up the targets that will actually be digested, then digest them.
+    """Resolve the day selection into periods, catch up the targets that will actually be digested, then digest them.
 
-    A scope whose output file already exists is skipped outright — no fetch, no LLM call — unless
-    `-f`/`--force` asks for regeneration: an existing digest is a user artifact (rule 9). For the
-    rest, refresh is unconditional: message ids are monotonic, so a successful uncapped catch-up
-    guarantees complete stored data for any past period. A channel whose refresh fails (or that was
-    never reachable) is skipped — summarizing partial data would be misleading.
+    Every time selector contributes days to one union; by default each selected day gets its own
+    digest (chronological), and `--merged` collapses a contiguous selection into a single period.
+    A scope whose output file already exists is skipped outright for that period — no fetch, no LLM
+    call — unless `-f`/`--force` asks for regeneration: an existing digest is a user artifact (rule
+    9). A channel enters the catch-up queue only while *some* period still has a missing file for
+    it; one successful uncapped catch-up then guarantees complete stored data for every selected
+    day (message ids are monotonic). A channel whose refresh fails (or that was never reachable) is
+    skipped — summarizing partial data would be misleading.
 
     Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS` suffix to digest a single forum topic
     (thread-filtered); targets dedupe on (channel, resolved topic id), so the same group can be
@@ -584,8 +600,15 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     """
     from .digest import output_path, summarize_channel
 
-    period = resolve_period(args)
-    print(f"Period: {period.description}", flush=True)
+    periods = resolve_periods(args)
+    if len(periods) == 1:
+        print(f"Period: {periods[0].description}", flush=True)
+    else:
+        print(
+            f"Periods: {len(periods)} selected day(s): "
+            f"{periods[0].label} – {periods[-1].label}",
+            flush=True,
+        )
     force = bool(getattr(args, "force", False))
     # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
     # The slot is a numeric topic id (int), an alias token (str), or None for whole-channel runs.
@@ -594,9 +617,11 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     by_id, by_user, by_alias = _snapshot(store)
 
-    # Scopes whose digest file already exists are skipped outright — no fetch, no LLM call — unless
-    # -f. Topic slots that cannot resolve yet (an alias this very run's catch-up may assign) stay in
-    # the work set; the post-refresh loop re-checks existence before writing anyway.
+    # Scopes whose digest file already exists are skipped outright for that period — no fetch, no LLM
+    # call — unless -f. A channel stays in the queue while ANY selected period still lacks its file
+    # (multi-day backfill digests only the missing days). Topic slots that cannot resolve yet (an
+    # alias this very run's catch-up may assign) stay in the work set; the post-refresh loop re-checks
+    # existence before writing anyway.
     to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
     refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
     if explicit_specs:
@@ -616,8 +641,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                     tid = store.topic_id_for_alias(tg_id, tslot)
                     definite = tid is not None  # unresolved alias -> defer to post-refresh resolution
             if definite and not force:
-                if output_path(settings, store, tg_id, row["username"], tid, period).exists():
-                    continue      # scope already digested — exclude it (and its channel) from all work
+                if all(output_path(settings, store, tg_id, row["username"], tid, pe).exists() for pe in periods):
+                    continue      # every selected day already digested — exclude the scope from all work
             if tg_id in queued:
                 continue
             queued.add(tg_id)
@@ -628,8 +653,10 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     else:
         for r in by_id.values():
             tg_id = int(r["tg_id"])
-            if not force and output_path(settings, store, tg_id, r["username"], None, period).exists():
-                continue          # whole-channel digest already on disk — nothing to fetch or regenerate
+            if not force and all(
+                output_path(settings, store, tg_id, r["username"], None, pe).exists() for pe in periods
+            ):
+                continue          # every selected day already digested — nothing to fetch or regenerate
             to_fetch.append(r["username"] or r["tg_id"])
             refresh_targets.add(int(r["tg_id"]))
 
@@ -694,36 +721,37 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         for row in by_id2.values():
             add_target((int(row["tg_id"]), None), row)
 
-    for tg_id, tid, row in targets:
-        # Existence gate again at write time: covers scopes deferred at queueing (topic alias assigned
-        # by this very run's catch-up), so a default run never overwrites anything without -f.
-        if not force:
-            existing = output_path(settings, store, tg_id, row["username"], tid, period)
-            if existing.exists():
-                skipped += 1
-                display = row["title"] or (f"@{row['username']}" if row["username"] else f"tg{tg_id}")
-                print(f"[{display}] {existing} exists — skipping (-f to regenerate)", flush=True)
+    for period in periods:  # chronological; split mode yields one period per selected day
+        for tg_id, tid, row in targets:
+            # Existence gate again at write time: covers scopes deferred at queueing (topic alias assigned
+            # by this very run's catch-up), so a default run never overwrites anything without -f.
+            if not force:
+                existing = output_path(settings, store, tg_id, row["username"], tid, period)
+                if existing.exists():
+                    skipped += 1
+                    display = row["title"] or (f"@{row['username']}" if row["username"] else f"tg{tg_id}")
+                    print(f"[{display}] {existing} exists — skipping (-f to regenerate)", flush=True)
+                    continue
+            if tg_id in refresh_targets and tg_id not in refreshed_ids:
+                failures += 1
+                print(
+                    f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
+                    "but the refresh failed — skipping (re-run after fixing credentials/proxy)",
+                    file=sys.stderr,
+                )
                 continue
-        if tg_id in refresh_targets and tg_id not in refreshed_ids:
-            failures += 1
-            print(
-                f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
-                "but the refresh failed — skipping (re-run after fixing credentials/proxy)",
-                file=sys.stderr,
-            )
-            continue
-        try:
-            topic_title = store.topic_title(tg_id, tid) if tid is not None else None
-            path = summarize_channel(
-                settings, store, tg_id, row["username"], row["title"], period,
-                thread_id=tid, topic_title=topic_title,
-            )
-            if path:
-                digested += 1
-        except Exception as exc:  # noqa: BLE001 — keep going with other targets
-            failures += 1
-            spec_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
-            print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
+            try:
+                topic_title = store.topic_title(tg_id, tid) if tid is not None else None
+                path = summarize_channel(
+                    settings, store, tg_id, row["username"], row["title"], period,
+                    thread_id=tid, topic_title=topic_title,
+                )
+                if path:
+                    digested += 1
+            except Exception as exc:  # noqa: BLE001 — keep going with other targets
+                failures += 1
+                spec_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
+                print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
 
     done = f"Done: {digested} digest(s) written"
     if skipped:
