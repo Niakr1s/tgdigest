@@ -61,6 +61,18 @@ from telethon.tl.types import Channel, Chat  # noqa: F401
 import python_socks  # noqa: F401
 print("PASS imports (telethon/openai/python-socks)")
 
+# --- packaging guard: the version has exactly one home — pyproject must derive, never hardcode --
+import tomllib
+
+with open(Path(__file__).resolve().parent.parent / "pyproject.toml", "rb") as fh:
+    _proj = tomllib.load(fh)
+assert "version" in _proj["project"].get("dynamic", []), "pyproject must declare dynamic version"
+assert "version" not in _proj["project"], "static version key is forbidden — bump tgdigest.__version__ only"
+assert _proj.get("tool", {}).get("setuptools", {}).get("dynamic", {}).get("version") == {"attr": "tgdigest.__version__"}, (
+    "pyproject must read the version from tgdigest.__version__ via [tool.setuptools.dynamic]"
+)
+print("PASS packaging guard: pyproject derives its version from tgdigest.__version__ (single source of truth)")
+
 
 def flags(**over):
     base = dict(today=False, yesterday=False, day=None, last_days=None, range_from=None,

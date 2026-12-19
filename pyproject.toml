@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tgdigest"
-version = "0.1.0"
+dynamic = ["version"]  # single source of truth: tgdigest.__version__ — never hardcode here
 description = "Download new posts from Telegram channels and summarize them with a local LLM (llama.cpp)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,6 +16,11 @@ dependencies = [
 
 [project.scripts]
 tgdigest = "tgdigest.cli:main"
+
+# Version lives exactly once, in tgdigest/__init__.py; setuptools reads it from there so this
+# file can never drift out of sync with `tgdigest --version`. Bump __init__.py only.
+[tool.setuptools.dynamic]
+version = {attr = "tgdigest.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["tgdigest*"]

@@ -110,6 +110,7 @@ per period + scope — later runs skip that day's scope whose file already exist
 ## Conventions
 
 - Python 3.14, stdlib-first (no extra deps without strong reason). Type hints throughout; `from __future__ import annotations` at module top.
+- **Version lives exactly once**: `tgdigest.__version__` in `tgdigest/__init__.py`; `pyproject.toml` declares it dynamic (`[tool.setuptools.dynamic] version = {attr = ...}`) and must never hardcode a number — the smoke suite's packaging guard fails if one creeps back. Bump `__init__.py` only: `tgdigest --version` is current immediately; `pip install -e .` refreshes installed dist metadata whenever you care.
 - Lazy imports for heavy/optional deps (telethon, openai) inside functions — keeps startup fast and unit-testable paths dependency-free.
 - DB migrations are additive and idempotent (`CREATE INDEX IF NOT EXISTS`, `PRAGMA table_info` checks in `_migrate`). Orphaned old tables (e.g. legacy `digest_state`) are left harmless — don't delete user data as a side effect of a refactor.
 - **UTC lives in the DB only; every user-facing timestamp renders system-local** — channels-table
