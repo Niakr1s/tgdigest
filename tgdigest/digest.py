@@ -283,19 +283,23 @@ def posts_markdown(rows, senders=None, sections=None) -> str:
 
 
 def output_path(settings: Settings, store: Store, tg_id: int, username: str | None,
-                thread_id: int | None, period: Period) -> Path:
+                thread_id: int | None, period: Period, *, merged: bool = False) -> Path:
     """Resolve one scope's digest file path — the alias contract (rules 9/15).
 
     Shared by the writer below and the CLI's skip-if-exists gate so both always agree on names:
     channel part is the stored alias when present (bare username / tg<id> fallback), topic infix
     prefers the topic alias (`_t<topicid>` otherwise). All parts resolve from DB state at call time.
+
+    `merged=True` swaps the period label for the fixed rolling suffix `_merged.md` — one artifact
+    per scope with no date in its name; which window it covers is stated in the header (rule 6).
     """
     base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
     topic_infix = ""
     if thread_id is not None:
         talias = store.topic_alias(tg_id, thread_id)
         topic_infix = f"_t{talias}" if talias else f"_t{thread_id}"
-    return settings.paths.out_dir / f"{base}{topic_infix}_{period.label}.md"
+    suffix = "merged" if merged else period.label
+    return settings.paths.out_dir / f"{base}{topic_infix}_{suffix}.md"
 
 
 def summarize_channel(
@@ -308,8 +312,8 @@ def summarize_channel(
     *,
     thread_id: int | None = None,
     topic_title: str | None = None,
-    emit_stdout: bool = False,
-) -> "Path | str | None":
+    merged: bool = False,
+) -> Path | None:
     """Write a Markdown digest of one channel's posts within `period`.
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
@@ -330,13 +334,12 @@ def summarize_channel(
     heading. Nothing is linkified programmatically — citations stay bare and re-runs are fully
     deterministic: contents depend only on period + DB state, never on which ids the model cited.
 
-    `emit_stdout=True` (the `--merged` mode) prints that same Markdown to stdout instead of writing
-    a file: progress lines move to stderr so the pipe stays pure, and the return value is the printed
-    text (truthy marker for callers) or None on an empty period. File mode returns the written path.
+    `merged=True` (the `--merged` CLI mode) writes under the fixed rolling name
+    `<channel_alias>[_t<topic>]_merged.md` instead of a period label: one artifact per scope with no
+    date in its name, governed by the same skip-if-exists/`-f` contract as daily files. Which window
+    it covers is stated in its `- Period:` header line. Returns the written path (None on an empty
+    period) either way.
     """
-    # Where narration goes: stdout in file mode (as always); stderr under emit_stdout so a piped
-    # --merged run carries pure Markdown on stdout only.
-    progress = sys.stderr if emit_stdout else sys.stdout
     label = f"@{username}" if username else f"tg{tg_id}"
     display_title = title or label
     topic_disp = (topic_title or f"#{thread_id}") if thread_id is not None else None
@@ -344,13 +347,13 @@ def summarize_channel(
 
     rows = store.posts_in_range(tg_id, period.start_utc.isoformat(), period.end_utc.isoformat(), thread_id=thread_id)
     if not rows:
-        print(f"[{scope_label}] no posts in period ({period.description})", file=progress)
+        print(f"[{scope_label}] no posts in period ({period.description})")
         return None
 
     rows_with_text = [r for r in rows if (r["text"] or "").strip()]
     skipped_empty = len(rows) - len(rows_with_text)
     if not rows_with_text:
-        print(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize", file=progress)
+        print(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
     # Resolve author identities once per run (pure-DB cache lookups; no network here). Unresolved
@@ -376,8 +379,7 @@ def summarize_channel(
 
     # Progress line before the (slow) model call — without it a run looks silent exactly while
     # the LLM is working. stdout info; errors keep going to stderr (rule 10).
-    print(f"[{scope_label}] {len(rows_with_text)} text post(s) — generating digest ...",
-          file=progress, flush=True)
+    print(f"[{scope_label}] {len(rows_with_text)} text post(s) — generating digest ...", flush=True)
 
     body = _chat(
         settings,
@@ -419,17 +421,13 @@ def summarize_channel(
     # and DB state, never on which ids the model happened to cite.
     posts_section = f"## Posts ({len(rows_with_text)})\n\n" + posts_markdown(rows_with_text, senders, sections)
     text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
-    if emit_stdout:
-        # stdout mode: the digest IS the output — no file, no skip gate, -f meaningless. The text
-        # doubles as the caller's truthy "printed" marker (None above already covers empty periods).
-        sys.stdout.write(text)
-        return text
     out_dir = settings.paths.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     # File naming follows the alias contract (rule 9) via the shared helper, so the CLI's
-    # skip-if-exists gate and this writer can never disagree on the target name.
-    path = output_path(settings, store, tg_id, username, thread_id, period)
+    # skip-if-exists gate and this writer can never disagree on the target name — period label for
+    # daily digests, fixed `_merged` suffix for --merged scopes.
+    path = output_path(settings, store, tg_id, username, thread_id, period, merged=merged)
     path.write_text(text, encoding="utf-8")
 
-    print(f"[{scope_label}] digest written to {path}", file=progress)
+    print(f"[{scope_label}] digest written to {path}")
     return path
