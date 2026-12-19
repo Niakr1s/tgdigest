@@ -417,6 +417,10 @@ assert tail_of(c_zero) == tail_of(c_cx), "tail must not depend on which ids the 
 dg._chat = real_chat
 print("PASS posts tail: every period post appended, citation-independent (deterministic re-runs)")
 
+# prompt-content guard: the substance-over-labels rule must stay in the base prompt (wording pins
+# exist so a rewrite can't silently drop it)
+assert "real substance, not just a label" in dg.SUMMARIZE_SYSTEM_PROMPT
+
 # -- summarizer output language ([digest].language; "auto" default) --------------------------------
 assert settings.digest.language == "auto", "harness config leaves the language at its default"
 lang_p = Path("langcfg.toml")

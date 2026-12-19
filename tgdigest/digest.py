@@ -38,6 +38,10 @@ wants to know what happened. Rules:
   ordered chronologically by first post, and posts within each are chronological.
 - Lead with the most important items; be factual — do not invent anything that is
   not in the posts.
+- Give each heading or bullet real substance, not just a label: state what actually
+  happened in the posts it covers — key facts, claims and decisions, naming people when
+  that matters — so a reader gets the gist without opening any citation. Keep each point
+  tight (a sentence or two); the full posts are appended below anyway.
 - Reference message ids sparingly in parentheses like (#123) so readers can locate
   a post later; cite plain ids only — never write URLs yourself. Anchor links are
   added to your citations programmatically afterwards, and every cited id has its
