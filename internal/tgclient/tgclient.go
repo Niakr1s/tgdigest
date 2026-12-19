@@ -48,6 +48,10 @@ type rpcAPI interface {
 
 var _ rpcAPI = (*tg.Client)(nil)
 
+// RPC exposes the interface slice for sibling packages (fetch orchestration):
+// every helper below accepts it, so those layers stay offline-testable too.
+type RPC = rpcAPI
+
 // New validates settings and builds the client. No network happens here —
 // credentials and proxy are checked up front so a bad config.json fails as a
 // clean ConfigError before any socket is opened. Call Connect to go live.
