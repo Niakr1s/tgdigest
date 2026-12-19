@@ -3,7 +3,6 @@ package tgclient
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,7 +33,7 @@ func (c *Client) Self(ctx context.Context) (id int64, firstName, lastName string
 
 // Login ensures the client is authorized, prompting interactively only when it
 // is not. This mirrors Telethon's client.start() contract: a session that looks
-// authorized locally (stored auth key + user id) is trusted and never re-prompts;
+// authorized locally (a stored authorization key) is trusted and never re-prompts;
 // if the server later rejects that key, the failure surfaces per-target like it
 // always did in Python — no silent re-login loops, no probe RPC guessing.
 //
@@ -52,18 +51,21 @@ func (c *Client) Login(ctx context.Context, in io.Reader, out io.Writer) error {
 	return nil
 }
 
-// sessionLooksAuthorized is the local trust check: a stored blob with an auth key
-// and a known user id counts as authorized until proven otherwise by the server.
+// sessionLooksAuthorized is the local trust check: a stored authorization key
+// counts as authorized until proven otherwise by the server. Parsing goes
+// through gotd's own Loader because its file format is an envelope
+// ({"Version":1,"Data":{...}}), not a flat blob — and UserID/Bot are optional
+// additions inside it: a freshly logged-in session may legitimately lack them
+// until self-resolution persists, so the AuthKey alone is the signal. Demanding
+// a user id here would force an interactive re-login on every single run. If
+// the server later rejects the key, the failure surfaces per-target like it
+// always did in Python — no silent re-login loops, no probe RPC guessing.
 func (c *Client) sessionLooksAuthorized() bool {
-	data, err := newResilientStorage(c.settings.Session).LoadSession(context.Background())
-	if err != nil {
-		return false // missing or foreign-format file: needs login
+	d, err := (&session.Loader{Storage: newResilientStorage(c.settings.Session)}).Load(context.Background())
+	if err != nil || d == nil {
+		return false // missing, foreign-format or version-mismatched file: needs login
 	}
-	var d session.Data
-	if json.Unmarshal(data, &d) != nil {
-		return false
-	}
-	return len(d.AuthKey) > 0 && d.UserID != 0 && !d.Bot
+	return len(d.AuthKey) > 0
 }
 
 // interactiveAuth drives gotd's auth flow from the terminal: phone prompt on a

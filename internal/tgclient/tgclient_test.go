@@ -2,7 +2,6 @@ package tgclient
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -64,10 +63,7 @@ func TestResilientStorageRoundTrip(t *testing.T) {
 		t.Fatalf("missing file = %v, want ErrNotFound", err)
 	}
 
-	blob, err := json.Marshal(session.Data{AuthKey: make([]byte, 256), UserID: 42})
-	if err != nil {
-		t.Fatal(err)
-	}
+	blob := gotdBlob(t, session.Data{AuthKey: make([]byte, 256), UserID: 42})
 	if err := st.StoreSession(context.Background(), blob); err != nil {
 		t.Fatalf("store: %v", err)
 	}
@@ -79,6 +75,25 @@ func TestResilientStorageRoundTrip(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o600 { // the session file holds the account key (rule 11)
 		t.Errorf("session file mode = %v (err %v), want 0600", info.Mode().Perm(), err)
 	}
+}
+
+// gotdBlob produces genuine gotd envelope bytes — {"Version":1,"Data":{...}}, exactly what
+// telegram.Client stores through session.Loader. Test fixtures must match the real wire
+// format: a flat blob unmarshals into an all-zero session.Data (unknown keys are ignored,
+// no error) and silently reads as "unauthorized" — which is precisely the live bug this
+// suite now pins: gotd's envelope hides AuthKey/UserID one level deep, and a freshly
+// logged-in session legitimately has AuthKey but no UserID yet.
+func gotdBlob(t *testing.T, d session.Data) []byte {
+	t.Helper()
+	mem := new(session.StorageMemory)
+	if err := (&session.Loader{Storage: mem}).Save(context.Background(), &d); err != nil {
+		t.Fatal(err)
+	}
+	b, err := mem.Bytes(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func TestResilientStorageQuarantinesForeignFile(t *testing.T) {
@@ -152,18 +167,19 @@ func TestSessionLooksAuthorized(t *testing.T) {
 		}
 		return p
 	}
-	validBlob, _ := json.Marshal(session.Data{AuthKey: make([]byte, 256), UserID: 7})
-
 	cases := []struct {
 		name string
 		data []byte // nil = no file at all
 		want bool
 	}{
-		{"valid session", validBlob, true},
+		{"valid session", gotdBlob(t, session.Data{AuthKey: make([]byte, 256), UserID: 7}), true},
+		// Regression (live bug): a freshly logged-in session carries AuthKey but no UserID yet —
+		// gotd persists the id only once self-resolution runs. The old gate demanded both fields
+		// AND misread the envelope's nesting, so every run after login re-prompted for credentials.
+		{"key without user id", gotdBlob(t, session.Data{AuthKey: make([]byte, 16)}), true},
+		{"user id without key", gotdBlob(t, session.Data{UserID: 7}), false},
 		{"missing", nil, false},
 		{"foreign junk", []byte("SQLite format 3"), false},
-		{"key without user id", mustJSON(session.Data{AuthKey: make([]byte, 16)}), false},
-		{"user id without key", mustJSON(session.Data{UserID: 7}), false},
 	}
 	for _, c := range cases {
 		path := ""
@@ -177,14 +193,6 @@ func TestSessionLooksAuthorized(t *testing.T) {
 			t.Errorf("%s: authorized = %v, want %v", c.name, got, c.want)
 		}
 	}
-}
-
-func mustJSON(v session.Data) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	return b
 }
 
 // ---------------------------------------------------------------------------
