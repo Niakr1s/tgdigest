@@ -5,6 +5,7 @@ __pycache__/
 
 # secrets & local data — never commit these
 config.toml
+config.json
 tgdigest.session*
 tgdigest.db*
 out/

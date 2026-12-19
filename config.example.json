@@ -1,0 +1,23 @@
+{
+  "telegram": {
+    "api_id": 0,
+    "api_hash": "",
+    "proxy": ""
+  },
+  "llm": {
+    "base_url": "http://localhost:8080/v1",
+    "model": "local-model",
+    "temperature": 0.2,
+    "max_tokens": 0,
+    "timeout_seconds": 180
+  },
+  "digest": {
+    "per_post_char_limit": 0,
+    "fetch_limit": 200
+  },
+  "paths": {
+    "db": "tgdigest.db",
+    "session": "tgdigest.session",
+    "out_dir": "out"
+  }
+}
