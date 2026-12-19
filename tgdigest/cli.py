@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import datetime as dt
 import os
 import sys
@@ -102,8 +103,9 @@ def _build_parser() -> argparse.ArgumentParser:
     summarize.add_argument("--last-month", action="store_true", help="add the previous calendar month (always complete)")
     summarize.add_argument(
         "--merged", action="store_true",
-        help="write ONE digest spanning the whole selection instead of one per day "
-             "(selection must be contiguous; weeks/months keep their natural file names)",
+        help="print ONE digest spanning the whole selection to stdout instead of writing one file "
+             "per day (selection must be contiguous; no file is written, progress narration moves to "
+             "stderr so the output pipes cleanly, and -f does not apply)",
     )
     summarize.add_argument(
         "-f", "--force", action="store_true",
@@ -582,7 +584,9 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     """Resolve the day selection into periods, catch up the targets that will actually be digested, then digest them.
 
     Every time selector contributes days to one union; by default each selected day gets its own
-    digest (chronological), and `--merged` collapses a contiguous selection into a single period.
+    digest (chronological), and `--merged` collapses a contiguous selection into a single period printed to stdout — no file is
+    ever written for it, its narration routes to stderr so the pipe stays pure Markdown, and with
+    nothing cached there is no skip gate (`-f` does not apply).
     A scope whose output file already exists is skipped outright for that period — no fetch, no LLM
     call — unless `-f`/`--force` asks for regeneration: an existing digest is a user artifact (rule
     9). A channel enters the catch-up queue only while *some* period still has a missing file for
@@ -601,13 +605,17 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     from .digest import output_path, summarize_channel
 
     periods = resolve_periods(args)
+    merged = bool(getattr(args, "merged", False))
+    # A --merged run prints the digest itself to stdout — every informational line then routes to
+    # stderr so a piped run carries pure Markdown. File mode narrates on stdout as always.
+    info = sys.stderr if merged else sys.stdout
     if len(periods) == 1:
-        print(f"Period: {periods[0].description}", flush=True)
+        print(f"Period: {periods[0].description}", flush=True, file=info)
     else:
         print(
             f"Periods: {len(periods)} selected day(s): "
             f"{periods[0].label} – {periods[-1].label}",
-            flush=True,
+            flush=True, file=info,
         )
     force = bool(getattr(args, "force", False))
     # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
@@ -621,7 +629,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     # call — unless -f. A channel stays in the queue while ANY selected period still lacks its file
     # (multi-day backfill digests only the missing days). Topic slots that cannot resolve yet (an
     # alias this very run's catch-up may assign) stay in the work set; the post-refresh loop re-checks
-    # existence before writing anyway.
+    # # existence before writing anyway. Under `--merged` there is no file to check against
+    # — every resolved target works on every run.
     to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
     refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
     if explicit_specs:
@@ -640,7 +649,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 else:
                     tid = store.topic_id_for_alias(tg_id, tslot)
                     definite = tid is not None  # unresolved alias -> defer to post-refresh resolution
-            if definite and not force:
+            if definite and not force and not merged:
                 if all(output_path(settings, store, tg_id, row["username"], tid, pe).exists() for pe in periods):
                     continue      # every selected day already digested — exclude the scope from all work
             if tg_id in queued:
@@ -653,7 +662,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     else:
         for r in by_id.values():
             tg_id = int(r["tg_id"])
-            if not force and all(
+            if not force and not merged and all(
                 output_path(settings, store, tg_id, r["username"], None, pe).exists() for pe in periods
             ):
                 continue          # every selected day already digested — nothing to fetch or regenerate
@@ -662,9 +671,14 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     refreshed_ids: set[int] = set()
     if to_fetch:
-        print(f"Catching up {len(to_fetch)} channel(s) from Telegram before summarizing ...", flush=True)
+        print(f"Catching up {len(to_fetch)} channel(s) from Telegram before summarizing ...", flush=True, file=info)
         try:
-            results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
+            if merged:
+                # the fetch layer narrates on stdout; under --merged that narration moves to stderr
+                with contextlib.redirect_stdout(sys.stderr):
+                    results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
+            else:
+                results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
             for res in results:
                 refreshed_ids.add(int(res.tg_id))
         except Exception as exc:  # noqa: BLE001 — e.g. missing credentials / proxy down; keep going with fresh channels
@@ -724,8 +738,9 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     for period in periods:  # chronological; split mode yields one period per selected day
         for tg_id, tid, row in targets:
             # Existence gate again at write time: covers scopes deferred at queueing (topic alias assigned
-            # by this very run's catch-up), so a default run never overwrites anything without -f.
-            if not force:
+            # by this very run's catch-up), so a default run never overwrites anything without -f. Under
+            # --merged nothing is ever written, so there is nothing to gate.
+            if not force and not merged:
                 existing = output_path(settings, store, tg_id, row["username"], tid, period)
                 if existing.exists():
                     skipped += 1
@@ -742,21 +757,21 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 continue
             try:
                 topic_title = store.topic_title(tg_id, tid) if tid is not None else None
-                path = summarize_channel(
+                result = summarize_channel(
                     settings, store, tg_id, row["username"], row["title"], period,
-                    thread_id=tid, topic_title=topic_title,
+                    thread_id=tid, topic_title=topic_title, emit_stdout=merged,
                 )
-                if path:
+                if result:
                     digested += 1
             except Exception as exc:  # noqa: BLE001 — keep going with other targets
                 failures += 1
                 spec_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
                 print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
 
-    done = f"Done: {digested} digest(s) written"
+    done = f"Done: {digested} digest(s) {'printed to stdout' if merged else 'written'}"
     if skipped:
         done += f", {skipped} skipped (digest exists)"
-    print(done + f", {failures} error(s).")
+    print(done + f", {failures} error(s).", file=info)
     return 1 if failures else 0
 
 

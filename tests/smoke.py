@@ -676,20 +676,26 @@ try:
         f"backfill re-run over existing files must be network-free: {fetch_calls[n_after_j:]}"
     assert "2 skipped (digest exists)" in stdout_j2, stdout_j2
 
-    # K) --merged over a contiguous multi-day window -> ONE digest under the inclusive-range label
+    # K) --merged prints ONE digest to stdout — no file ever; every progress/info line (opener,
+    # catch-up phase, pre-LLM note, Done) moves to stderr so a piped run carries pure Markdown
     dg._chat = lambda s, sys_p, user_c: "CLI digest body (merged)."
-    out_bufK = io.StringIO()
-    with contextlib.redirect_stdout(out_bufK):
+    out_bufK = io.StringIO(); err_bufK = io.StringIO()
+    with contextlib.redirect_stdout(out_bufK), contextlib.redirect_stderr(err_bufK):
         rc = cli_mod.main(["summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
                            "--to", yday.isoformat(), "--merged", "-c", "multichan"])
-    stdout_k = out_bufK.getvalue()
+    stdout_k = out_bufK.getvalue(); stderr_k = err_bufK.getvalue()
     assert rc == 0 and fetch_calls[-1] == ["multichan"], f"merged run must catch up once: {fetch_calls}"
     fm = settings.paths.out_dir / f"multichan_{d_earlier.isoformat()}_{yday.isoformat()}.md"
-    merged_text = fm.read_text() if fm.is_file() else ""
-    assert "CLI digest body (merged)." in merged_text, \
-        f"merged digest missing at {fm}\nstdout: {stdout_k!r}"
-    assert "(2 days)" in merged_text and "Period:" in stdout_k, \
-        f"merged header/opener must describe the window:\n{stdout_k!r}"
+    assert not fm.exists(), "--merged must never write a file"
+    assert "CLI digest body (merged)." in stdout_k and stdout_k.lstrip().startswith("#"), \
+        f"stdout must carry the pure digest Markdown:\n{stdout_k!r}"
+    # progress lines sit at column 0 (the digest's own "- Period:" header line does not); none may
+    # leak into the pipe
+    leaked = [ln for ln in stdout_k.splitlines() if ln.startswith(("Period:", "Catching up", "Done:", "["))]
+    assert not leaked, f"progress lines leaked into the stdout pipe: {leaked!r}\n{stdout_k!r}"
+    assert "(2 days)" in stdout_k, f"digest header must describe the merged window:\n{stdout_k!r}"
+    assert "Period:" in stderr_k and "1 digest(s) printed" in stderr_k and "generating digest" in stderr_k, \
+        f"merged-run narration belongs on stderr:\n{stderr_k!r}"
 
 finally:
     cli_mod._fetch_phase = real_fetch_phase
@@ -698,7 +704,7 @@ finally:
 print("PASS CLI: always-on catch-up + progress lines, unrefreshable skip, dead-fetch-phase skip,"
       " unknown channel untouched, overwrite re-run, skip-existing-files default + -f overwrite,"
       " mixed run fetches only digested targets, multi-day split (one catch-up/window + network-free"
-      " backfill re-run) + --merged range digest, channels list (alias-token header)")
+      " backfill re-run) + --merged printing pure Markdown to stdout (progress on stderr, no file created), channels list (alias-token header)")
 
 # ------------------------------------------------- local-time display ---------
 expected_local = dt.datetime.fromisoformat("2026-12-18T21:41:50+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
