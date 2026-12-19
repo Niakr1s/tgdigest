@@ -1630,7 +1630,7 @@ assert "ch-6102\tПриватная Группа" in chat_calls[0], "prompt line
 assert fs.channel_alias(FU1) == "bosschan" and fs.channel_alias(FU3) is None, "username owner wins over the squatter"
 assert fs.channel_alias(FU4) == "topicgroup" and fs.channel_alias(FU2) == "private_group"
 assert fs.topic_id_for_alias(FU4, "subscriptions") == 701 and fs.topic_alias(FU4, 702) is None
-assert "duplicates" in err_a.getvalue(), f"collision rejection must warn on stderr: {err_a.getvalue()}"
+assert "already taken" in err_a.getvalue() and "topic #701" in err_a.getvalue(), f"collision rejection must name the holder: {err_a.getvalue()}"
 
 # LLM failure never raises out of a fill run — deterministic parts still land, llm_error reports the rest
 fs.add_channel(FU5, None, "Ещё одна группа")  # fresh pending entity for the generation pass
@@ -1666,8 +1666,42 @@ assert fs.topic_title(FU4, 701) == "Подписки v2" and fs.list_topics(FU4)
 assert all(t["alias"] is None for t in fs.list_topics(FU4) if int(t["topic_id"]) == 703), "fresh topics start NULL"
 dg._chat = real_chat_a
 fs.close(); fill_p.unlink(); ss.close(); scope_p.unlink()
-print("PASS aliases.fill_missing: batched generation, username==alias eviction priority, reserved/collision rejections,"
+print("PASS aliases.fill_missing: batched generation, username==alias eviction priority, collision rejections naming their source,"
       " scoped fills with whole-DB repair, llm_error contract, alias survival across replace_topics")
+
+# -- own-title candidates land; collisions name their source ----------------------------------
+# Regression pin: the old reserved set included every topic title's lowercase form, so an entity
+# whose obvious alias equals its own title ("v2rayNG" -> v2rayng) could never be named — retrying
+# `--fill` collided with itself forever. Titles reserve nothing now; usernames/aliases still do.
+self_p = Path("aliases_self.db")
+st_self = Store(self_p)
+ST_FORUM, ST_HANDLE, ST_PEND = 6301, 6302, 6303
+st_self.add_channel(ST_FORUM, "toolsforum", "Tools Forum")    # forum; its topics get LLM names
+ft_iso3 = dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc).isoformat()
+st_self.replace_topics(ST_FORUM, [(801, "v2rayNG", None, False, ft_iso3),
+                                  (802, "OpenConnect", None, False, ft_iso3)])
+st_self.add_channel(ST_HANDLE, "karing", "Karing Guide")      # stored username string stays reserved
+st_self.add_channel(ST_PEND, None, "Another VPN Thing")       # pending username-less channel
+def self_stub(s, sys_p, user_c):
+    return ("tp-6301-801=v2rayng\n"             # equals its own title's lowercase form -> must land now
+            "tp-6301-802=openconnect_client\n"  # distinct valid name -> lands too
+            "ch-6303=karing\n")                 # squats the stored username @karing -> rejected, source named
+dg._chat = self_stub
+err_st = io.StringIO()
+with contextlib.redirect_stderr(err_st):
+    rep_self = amod.fill_missing(st_self, settings)
+# pass 1: both username'd channels take their username aliases; pass 2: both topics land, the
+# username-squatting channel candidate is rejected with its holder named.
+assert st_self.topic_alias(ST_FORUM, 801) == "v2rayng", "own-title alias must no longer self-collide"
+assert st_self.topic_alias(ST_FORUM, 802) == "openconnect_client"
+assert st_self.channel_alias(ST_PEND) is None and rep_self.invalid == 1, rep_self
+txt_st = err_st.getvalue()
+assert "already taken" in txt_st and "username @karing" in txt_st, f"rejection must name the holder: {txt_st}"
+assert "v2rayng" not in txt_st, "an accepted own-title alias must not warn at all"
+dg._chat = real_chat_a
+st_self.close(); self_p.unlink()
+print("PASS alias reservations: titles no longer block (own-title candidates land);"
+      " username/alias collisions rejected naming their source")
 
 # -- resolver precedence + spec surface (shared store) ----------------------------------
 TG_DUP_U, TG_DUP_A = 5101, 5102

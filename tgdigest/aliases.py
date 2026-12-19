@@ -10,8 +10,11 @@ Numeric peer ids (`-c 2068969949`) are unfriendly in commands; an alias is a sta
   and regenerated on the next fill pass — username == alias always wins.
 - Everything else (username-less channels, forum topics) gets a concise English name from its
   title via one batched LLM call. Candidates are validated in code ([a-z0-9_], 2–40) — never
-  trusted raw — and rejected when they duplicate a stored username, title or existing alias; a
-  rejection leaves the entity NULL with a stderr warning, retryable by re-running `--fill`.
+  trusted raw — and rejected when they collide with a reserved token: any stored username (an
+  alias equal to someone's handle would be shadowed by it in spec resolution) or an existing /
+  same-run channel alias. Titles reserve nothing — naming an entity after its own title is the
+  whole point of generation; a rejection leaves the entity NULL with a stderr warning naming
+  what holds the token, retryable by re-running `--fill`.
 - Uniqueness: channel aliases are globally unique (a partial unique index enforces it), topic
   aliases only within their own channel. Existing aliases are kept as-is — fill adds missing ones
   and repairs username-priority violations; it never renames what already works.
@@ -98,9 +101,11 @@ def fill_missing(
     2. LLM-generated (scoped to `tg_ids` when given): queued entities without aliases —
        username-less channels with a title, and topics with a title — go into ONE batched call.
        With `settings=None` this pass is skipped entirely (deterministic-only fill). Candidates
-       are checked against the reserved set (all stored usernames, channel/topic titles, existing
-       channel aliases) plus per-channel topic uniqueness; rejections leave entities NULL with a
-       stderr warning. Entities without a title are skipped — there is nothing to name them after.
+       are checked against the reserved tokens (all stored usernames + existing channel aliases,
+       plus names accepted earlier in this same run) plus per-channel topic uniqueness; titles
+       reserve nothing — an entity may take its own title's obvious lowercase form. Rejections
+       leave entities NULL with a stderr warning naming what holds the token. Entities without a
+       title are skipped — there is nothing to name them after.
     """
     report = FillReport()
     rows = store.list_channels()
@@ -133,38 +138,40 @@ def fill_missing(
         by_alias[want] = row
         report.channels_filled += 1
 
-    # -- reserved set + pending queues --------------------------------------------------------
+    # -- reservations + pending queues ---------------------------------------------------------
     # Re-read after pass 1 (it may have rewritten aliases this run) so reservation/queueing see
-    # current state. One pass over all stored channels: usernames, titles and topic titles join
-    # the reserved set globally (a generated alias may never duplicate *any* of them), while the
-    # generation queue and per-channel alias bookkeeping are scoped to `tg_ids` when given.
+    # current state. One pass over all stored channels: usernames and existing channel aliases
+    # become globally reserved tokens, each mapped to a human-readable source for diagnostics.
+    # Titles deliberately reserve NOTHING — naming an entity after its own title is the whole
+    # point of generation (the old self-title reservation made trivially-titled entities such as
+    # "v2rayNG" permanently unnameable). Topic aliases reserve only within their own channel;
+    # the generation queue and per-channel bookkeeping are scoped to `tg_ids` when given.
     rows = store.list_channels()
-    reserved: set[str] = set()
+    reserved: dict[str, str] = {}                   # token -> what holds it (diagnostic source)
     chan_pending: list[tuple[int, str, str]] = []   # (tg_id, key, title)
     topic_pending: list[tuple[int, int, str, str]] = []  # (tg_id, topic_id, key, title)
-    tp_taken: dict[int, set[str]] = {}              # per-channel topic aliases already stored
+    tp_taken: dict[int, dict[str, str]] = {}        # per-channel stored topic aliases -> source
     chan_disp: dict[int, str] = {}                  # context label for the prompt's topic lines
     for r in rows:
         tg = int(r["tg_id"])
         title = (r["title"] or "").strip()
         if title:
-            reserved.add(title.lower())
             chan_disp[tg] = title
         elif r["username"]:
             chan_disp[tg] = f"@{r['username']}"
         else:
             chan_disp[tg] = f"id {tg}"
         if r["username"]:
-            reserved.add(str(r["username"]).lower())  # usernames are spoken for even before pass 1 lands them as aliases
+            # usernames are spoken for even before pass 1 lands them as aliases — an alias equal
+            # to a handle would be shadowed by it in spec resolution (numeric > username > alias)
+            reserved.setdefault(str(r["username"]).lower(), f"username @{r['username']}")
         if r["alias"]:
-            reserved.add(str(r["alias"]))  # kept aliases are spoken for too — generation never squats on them
+            # kept aliases are spoken for too — generation never squats on them
+            reserved.setdefault(str(r["alias"]), f"existing alias of {chan_disp[tg]}")
         trows = store.list_topics(tg)
         for t in trows:
-            ttitle = (t["title"] or "").strip()
-            if ttitle:
-                reserved.add(ttitle.lower())
             if t["alias"] is not None:
-                tp_taken.setdefault(tg, set()).add(str(t["alias"]))
+                tp_taken.setdefault(tg, {})[str(t["alias"])] = f"existing alias of topic #{int(t['topic_id'])}"
         if scoped is not None and tg not in scoped:
             continue
         if not r["username"] and not r["alias"]:
@@ -203,9 +210,8 @@ def fill_missing(
         report.invalid += 1
         _warn(f"no alias for {label} ({reason}) — retry with `tgdigest aliases --fill`")
 
-    # Channels first: they draw from the globally reserved pool and reserve their accepted names
+    # Channels first: they draw from the global reservations and add their accepted names to them
     # before topics are checked, so a generated topic can never squat on a fresh channel name.
-    ch_pool = set(reserved)
     for tg, key, title in chan_pending:
         cand = offered.get(key)
         label = f"channel {chan_disp[tg]}"
@@ -213,36 +219,36 @@ def fill_missing(
             _reject(label, "the model returned nothing for it")
         elif not ALIAS_RE.fullmatch(cand):
             _reject(label, f"{cand!r} is not [a-z0-9_] of 2–40 chars")
-        elif cand in ch_pool:
-            _reject(label, f"{cand!r} duplicates a username, title or existing alias")
+        elif cand in reserved:
+            _reject(label, f"{cand!r} is already taken — {reserved[cand]}")
         else:
             try:
                 store.set_channel_alias(tg, cand)
-            except sqlite3.IntegrityError as exc:  # pool check makes this impossible single-process; guard anyway
+            except sqlite3.IntegrityError as exc:  # reservation check makes this impossible single-process; guard anyway
                 _reject(label, f"assignment failed ({exc})")
             else:
-                ch_pool.add(cand)
+                reserved[cand] = f"new this-run alias of {chan_disp[tg]}"
                 report.channels_filled += 1
 
     for tg, tid, key, title in topic_pending:
         cand = offered.get(key)
-        # Per-channel uniqueness + every global rule: ch_pool already holds the reserved set plus
-        # channel aliases accepted earlier *in this same run* — a topic may never squat on those.
-        pool = tp_taken.setdefault(tg, set()) | ch_pool
+        # Per-channel uniqueness + every global rule: `reserved` holds the stored usernames/aliases
+        # plus channel aliases accepted earlier *in this same run* — a topic may never squat on
+        # those; its own channel's stored/same-run topic aliases are checked too (same namespace).
         label = f"topic #{tid} of {chan_disp[tg]}"
         if not cand:
             _reject(label, "the model returned nothing for it")
         elif not ALIAS_RE.fullmatch(cand):
             _reject(label, f"{cand!r} is not [a-z0-9_] of 2–40 chars")
-        elif cand in pool:
-            _reject(label, f"{cand!r} duplicates a username, title or existing alias")
+        elif (src := tp_taken.get(tg, {}).get(cand) or reserved.get(cand)) is not None:
+            _reject(label, f"{cand!r} is already taken — {src}")
         else:
             try:
                 store.set_topic_alias(tg, tid, cand)
             except sqlite3.IntegrityError as exc:  # two topics of one channel claiming the same name
                 _reject(label, f"assignment failed ({exc})")
             else:
-                tp_taken[tg].add(cand)
+                tp_taken.setdefault(tg, {})[cand] = f"new this-run alias of topic #{tid}"
                 report.topics_filled += 1
 
     return report
