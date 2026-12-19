@@ -14,6 +14,27 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+// Self returns the authorized account's id and display name through a live
+// connection — the narration source for `login`, mirroring Python's
+// client.get_me(). Requires Connect to have succeeded first.
+func (c *Client) Self(ctx context.Context) (id int64, firstName, lastName string, err error) {
+	err = c.inner.Run(ctx, func(ctx context.Context) error {
+		api := c.inner.API()
+		users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUserSelf{}})
+		if err != nil {
+			return err
+		}
+		for _, u := range users {
+			if v, ok := u.(*tg.User); ok {
+				id, firstName, lastName = v.ID, v.FirstName, v.LastName
+				return nil
+			}
+		}
+		return errors.New("could not resolve the authorized user")
+	})
+	return id, firstName, lastName, err
+}
+
 // Login ensures the client is authorized, prompting interactively only when it
 // is not. This mirrors Telethon's client.start() contract: a session that looks
 // authorized locally (stored auth key + user id) is trusted and never re-prompts;

@@ -230,6 +230,27 @@ func resolveSenders(ctx context.Context, api tgclient.RPC, st *store.Store, ids 
 	return st.CacheSenders(rows)
 }
 
+// CacheForumTopics enumerates a forum group's topics live and refreshes their cached metadata
+// (titles, top messages, closed flags) in one pass. Returns nil when the chat is not a forum —
+// only server RPC errors mean that; transport/local problems propagate so callers decide whether
+// they are fatal. Shared by fetch-time thread stamping and the `topics` command so both paths
+// cache identically (mirrors Python's fetch.cache_forum_topics).
+func CacheForumTopics(ctx context.Context, api tgclient.RPC, st *store.Store, ent *tgclient.Entity) ([]tgclient.Topic, error) {
+	topics, err := tgclient.EnumerateForumTopics(ctx, api, ent.InputPeer())
+	if err != nil || topics == nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	rows := make([]store.TopicInsert, 0, len(topics))
+	for _, t := range topics {
+		rows = append(rows, store.TopicInsert{TopicID: t.ID, Title: t.Title, TopMessage: t.TopMessage, Closed: t.Closed, FetchedAt: now})
+	}
+	if err := st.ReplaceTopics(ent.TgID, rows); err != nil {
+		return nil, err
+	}
+	return topics, nil
+}
+
 // stampThreads attributes forum-topic membership to the posts just downloaded. No-op for non-forums;
 // resolution is local — a post's thread follows its reply chain up until an ancestor points at a topic
 // id (every message in a topic chains there). Chain links come from this batch first, then from stored
@@ -255,22 +276,13 @@ func stampThreads(ctx context.Context, api tgclient.RPC, st *store.Store, ent *t
 		return 0, 0, nil
 	}
 
-	topics, err := tgclient.EnumerateForumTopics(ctx, api, ent.InputPeer())
+	topics, err := CacheForumTopics(ctx, api, st, ent)
 	if err != nil {
 		return 0, 0, err // network problem: fail loudly rather than silently skip stamping
 	}
 	if topics == nil {
 		fmt.Fprintf(os.Stderr, "warning: id %d looks like a forum but its topics could not be listed — posts stored without thread stamps\n", ent.TgID)
 		return 0, 0, nil
-	}
-
-	now := time.Now().UTC()
-	rows := make([]store.TopicInsert, 0, len(topics))
-	for _, t := range topics {
-		rows = append(rows, store.TopicInsert{TopicID: t.ID, Title: t.Title, TopMessage: t.TopMessage, Closed: t.Closed, FetchedAt: now})
-	}
-	if err := st.ReplaceTopics(ent.TgID, rows); err != nil {
-		return 0, 0, err
 	}
 
 	topicIDs := make(map[int64]bool, len(topics))

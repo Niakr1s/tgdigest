@@ -39,6 +39,14 @@ func AuthorLabel(u *store.UserRow, senderID int64) string {
 	return fmt.Sprintf("unknown(%d)", senderID)
 }
 
+// ChannelSenderRow is the pseudo users-cache row for a channel's host chat itself — broadcast
+// posts and anonymous forum admins are authored by their own channel/chat, and GetUsers cannot
+// fetch channel peers (no RPC needed either: the identity already lives in channels). Username
+// wins over title exactly like any other cached sender, so AuthorLabel reads it unchanged.
+func ChannelSenderRow(username, title *string) store.UserRow {
+	return store.UserRow{Username: username, Title: title}
+}
+
 // nonEmpty keeps the non-nil, non-empty members of first/last name for joining.
 func nonEmpty(a, b *string) []string {
 	var out []string

@@ -176,12 +176,7 @@ func SummarizeChannel(ctx context.Context, settings config.Settings, st *store.S
 		}
 		senders = cached
 		if idSet[tgID] { // channel-as-sender: identity already lives in channels, no RPC possible or needed
-			row := store.UserRow{Title: title}
-			if username != nil && *username != "" {
-				u := *username
-				row.Username = &u
-			}
-			senders[tgID] = row
+			senders[tgID] = ChannelSenderRow(username, title)
 		}
 	}
 

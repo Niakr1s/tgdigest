@@ -22,7 +22,7 @@ const topicPageSize = 100
 // skipping stamping (mirrors Python fetch.enumerate_forum_topics). The generous
 // 200-page cap and short-page/repeat guards come over verbatim.
 func EnumerateForumTopics(ctx context.Context, api rpcAPI, peer tg.InputPeerClass) ([]Topic, error) {
-	var topics []Topic
+	topics := make([]Topic, 0) // success path is always non-nil — a zero-topic forum lists as empty, not "not a forum"
 	seen := make(map[int64]bool)
 	offsetTopic := 0
 
