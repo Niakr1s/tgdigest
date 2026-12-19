@@ -336,6 +336,10 @@ def summarize_channel(
         if sections:
             n_topics = len({int(_row_thread_id(r)) for r in rows_with_text if _row_thread_id(r) is not None})
 
+    # Progress line before the (slow) model call — without it a run looks silent exactly while
+    # the LLM is working. stdout info; errors keep going to stderr (rule 10).
+    print(f"[{scope_label}] {len(rows_with_text)} text post(s) — generating digest ...", flush=True)
+
     body = _chat(
         settings,
         SUMMARIZE_SYSTEM_PROMPT,
@@ -346,7 +350,10 @@ def summarize_channel(
     # appended posts section below for readers to jump to, but nothing is linkified programmatically
 
     # -- write output file ------------------------------------------------------
-    run_now = dt.datetime.now(dt.timezone.utc)
+    # Generation stamp renders in system-local time: the database stores UTC only, every
+    # user-facing surface converts — and the header even declares "times shown in {tz}", so a
+    # UTC stamp here would contradict its own document.
+    run_now = dt.datetime.now().astimezone()
     out_dir = settings.paths.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     # File naming follows the alias contract (rule 9): the channel part is its stored alias when
@@ -377,7 +384,7 @@ def summarize_channel(
         f"(message ids {rows[0]['message_id']}–{rows[-1]['message_id']})"
         + (f", skipped {skipped_empty} without text" if skipped_empty else "")
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
-        f"- Generated: {run_now:%Y-%m-%d %H:%M} UTC · model `{settings.llm.model}`\n\n---\n\n"
+        f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
     # The digest always ends with the full posts section for this period — the same markdown
     # rendering `view -M` prints (topic-grouped on forum-shaped whole-channel runs), so citations

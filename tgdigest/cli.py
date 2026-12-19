@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
 import os
 import sys
 
@@ -82,8 +83,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     summarize = sub.add_parser(
         "summarize", parents=[common],
-        help="write Markdown digests for a time period; channels whose data is older "
-             "than the period are refreshed from Telegram first",
+        help="write Markdown digests for a time period; targets are caught up "
+             "from Telegram before digesting",
     )
     group = summarize.add_mutually_exclusive_group(required=True)
     group.add_argument("--today", action="store_true", help="posts from today (local time)")
@@ -91,10 +92,6 @@ def _build_parser() -> argparse.ArgumentParser:
     group.add_argument("--day", metavar="YYYY-MM-DD", help="posts from one specific day, e.g. 2026-12-18")
     group.add_argument("--last-week", action="store_true", help="the most recent complete ISO week (Mon–Sun, local time)")
     group.add_argument("--week", metavar="YYYY-Www", help="a specific completed ISO week, year required, e.g. 2026-W50")
-    summarize.add_argument(
-        "--fetch", action="store_true",
-        help="force-refresh target channels from Telegram even when they already look fresh",
-    )
 
     al = sub.add_parser(
         "aliases", parents=[cfg],
@@ -127,10 +124,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _fmt_ts(value: str | None) -> str:
-    """Compact 'YYYY-MM-DD HH:MM' display for a stored ISO timestamp."""
+    """Compact 'YYYY-MM-DD HH:MM' display of a stored timestamp, in system-local time.
+
+    The database stores UTC-aware timestamps only; every user-facing surface converts them to
+    the machine's timezone (same rendering as digest post stamps). Legacy naive values are read
+    as UTC; unparseable strings are shown verbatim rather than guessed at.
+    """
     if not value:
         return "-"
-    return value.replace("T", " ")[:16]
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return value.replace("T", " ")[:16]
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
 def _remove_channels(store: Store, specs: list[str]) -> None:
@@ -554,12 +562,13 @@ def _stored_targets(store: Store, specs: list[str]) -> tuple[list[int | str], li
 
 
 def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
-    """Resolve the period, refresh channels whose data may be incomplete, then digest each target.
+    """Resolve the period, catch every target up from Telegram, then digest each one.
 
-    A channel is refreshed when it was never fetched or hasn't been fetched since the
-    end of the period (message ids are monotonic, so one fetch after a period ends
-    guarantees that period's posts are all stored). Channels that still need refresh
-    but couldn't be refreshed are skipped — summarizing partial data would be misleading.
+    Refresh is unconditional: message ids are monotonic, so a successful uncapped catch-up
+    guarantees complete stored data for any past period — and skipping it based on
+    `last_fetched_at` bookkeeping only made correct runs look like silent failures. A channel
+    whose refresh fails (or that was never reachable) is skipped — summarizing partial data
+    would be misleading.
 
     Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS` suffix to digest a single forum topic
     (thread-filtered); targets dedupe on (channel, resolved topic id), so the same group can be
@@ -570,10 +579,9 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     pseudo-spec: NULL-thread posts only appear here, as the leading "No topic" section.
     """
     from .digest import summarize_channel
-    from .periods import is_stale
 
     period = resolve_period(args)
-    force = bool(getattr(args, "fetch", False))
+    print(f"Period: {period.description}", flush=True)
     # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
     # The slot is a numeric topic id (int), an alias token (str), or None for whole-channel runs.
     parsed: list[tuple[int | str, int | str | None]] = [parse_channel_topic(s) for s in (getattr(args, "channel", None) or [])]
@@ -581,7 +589,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     by_id, by_user, by_alias = _snapshot(store)
 
-    # Which channels need a Telegram round-trip before their data can be trusted?
+    # Every resolved known channel gets an uncapped catch-up before digesting — no staleness gate.
     to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
     refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
     if explicit_specs:
@@ -593,20 +601,18 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             if row is None or tg_id in queued:
                 continue
             queued.add(tg_id)
-            if force or is_stale(row["last_fetched_at"], period.end_local):
-                # Hand the fetch phase something Telethon can resolve live (username/peer id),
-                # never an alias string — aliases are a database-side spec surface only.
-                to_fetch.append(row["username"] or tg_id)  # forced refresh or stale data → uncapped catch-up first
-                refresh_targets.add(tg_id)
+            # Hand the fetch phase something Telethon can resolve live (username/peer id),
+            # never an alias string — aliases are a database-side spec surface only.
+            to_fetch.append(row["username"] or tg_id)  # uncapped catch-up, every run
+            refresh_targets.add(tg_id)
     else:
         for r in by_id.values():
-            if force or is_stale(r["last_fetched_at"], period.end_local):
-                to_fetch.append(r["username"] or r["tg_id"])
-                refresh_targets.add(int(r["tg_id"]))
+            to_fetch.append(r["username"] or r["tg_id"])
+            refresh_targets.add(int(r["tg_id"]))
 
     refreshed_ids: set[int] = set()
     if to_fetch:
-        print(f"Catching up {len(to_fetch)} channel(s) from Telegram before summarizing ...")
+        print(f"Catching up {len(to_fetch)} channel(s) from Telegram before summarizing ...", flush=True)
         try:
             results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
             for res in results:
@@ -614,7 +620,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         except Exception as exc:  # noqa: BLE001 — e.g. missing credentials / proxy down; keep going with fresh channels
             print(
                 f"ERROR catching up {len(to_fetch)} channel(s): {exc} — check credentials/proxy "
-                "or run `tgdigest update`/`tgdigest fetch` first; stale channels will be skipped",
+                "or run `tgdigest update`/`tgdigest fetch` first; unrefreshable channels will be skipped",
                 file=sys.stderr,
             )
 

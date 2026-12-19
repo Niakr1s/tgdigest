@@ -49,7 +49,7 @@ MSK = ZoneInfo("Europe/Moscow")
 from tgdigest import digest as dg
 from tgdigest.config import ConfigError, Settings, TelegramSettings as TS, load_settings, parse_proxy
 from tgdigest.db import Store
-from tgdigest.periods import Period, PeriodError, is_stale, resolve_period
+from tgdigest.periods import Period, PeriodError, resolve_period
 
 settings = load_settings("config.toml")
 
@@ -146,14 +146,6 @@ for bad_args in (flags(), flags(today=True, yesterday=True)):
     except PeriodError as exc:
         assert "exactly one" in str(exc)
 print("PASS flag validation (none / multiple)")
-
-# ------------------------------------------------------------- is_stale ------
-period_end = dt.datetime(2026, 12, 16, 0, 0, tzinfo=MSK)  # = 2026-12-15T21:00Z
-assert is_stale(None, period_end) is True                                    # never fetched
-assert is_stale("2026-12-15T20:00:00+00:00", period_end) is True             # before period end (23:00 MSK < 00:00 MSK)
-assert is_stale("2026-12-15T21:30:00+00:00", period_end) is False            # after period end (00:30 MSK next day)
-assert is_stale("garbage", period_end) is True                               # unparseable -> stale (safe side)
-print("PASS is_stale freshness rule")
 
 # ------------------------------------------------------- db range queries ----
 store = Store(settings.paths.db)
@@ -427,7 +419,7 @@ real_chat3 = dg._chat
 
 
 async def spy_ok(settings_, store_, spec_list, **kw):
-    """Fetch phase that runs but refreshes nothing (simulates per-channel fetch errors)."""
+    """Catch-up runs but yields no result for any channel - as if every download failed."""
     fetch_calls.append(list(spec_list))
     return [], len(spec_list)
 
@@ -438,42 +430,72 @@ async def spy_raises(settings_, store_, specs, **kw):
     raise ConnectionFailedError("Could not reach Telegram (simulated)")
 
 
+async def spy_success(settings_, store_, spec_list, **kw):
+    """Catch-up that succeeds for every queued channel with zero new posts.
+
+    Resolves each queued spec back to its stored row so _run_summarize's refresh
+    bookkeeping sees the channels as refreshed and digestion proceeds - an offline-safe
+    stand-in for a real Telegram round-trip.
+    """
+    fetch_calls.append(list(spec_list))
+    rows = store_.list_channels()
+    by_user = {(r["username"] or "").lower(): r for r in rows if r["username"]}
+    by_id = {int(r["tg_id"]): r for r in rows}
+    results = []
+    for s in spec_list:
+        row = by_user.get(str(s).lower()) if isinstance(s, str) else by_id.get(int(s))
+        tg = int(row["tg_id"]) if row is not None else 0
+        results.append(FetchResult(
+            tg_id=tg, username=row["username"] if row else None,
+            title=row["title"] if row else None, new_posts=0,
+        ))
+    return results, 0
+
+
 dg._chat = lambda s, sys_p, user_c: "CLI digest body."
 
 try:
-    # A) fresh channel -> summarized straight from SQLite; NO fetch phase at all
+    # A) summarize ALWAYS catches up first - even a channel fetched seconds ago; progress lines print
     TG3 = 1003
     store.add_channel(TG3, "freshchan", "Fresh Channel")
     store.insert_posts(TG3, [(1, p_yest_real.start_utc.isoformat(), "post inside yesterday's window", None)])
     store.touch_fetched(TG3, dt.datetime.now(dt.timezone.utc).isoformat())
-    cli_mod._fetch_phase = spy_ok
-    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
+    cli_mod._fetch_phase = spy_success
+    out_bufA = io.StringIO()
+    with contextlib.redirect_stdout(out_bufA):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
+    stdout_a = out_bufA.getvalue()
     assert rc == 0, f"expected exit 0 for fresh channel, got {rc}"
-    assert not fetch_calls, "fresh channel must NOT trigger the Telegram fetch phase"
+    assert fetch_calls[-1] == ["freshchan"], f"summarize must catch up even freshly fetched channels: {fetch_calls}"
+    assert "Period:" in stdout_a and "Catching up" in stdout_a and "generating digest" in stdout_a, \
+        f"progress lines missing (period line / catch-up phase / pre-LLM line): {stdout_a!r}"
     f3 = settings.paths.out_dir / f"freshchan_{ylab}.md"
     assert f3.is_file() and "CLI digest body." in f3.read_text(), f"missing {f3}"
 
-    # B) never-fetched channel, refresh returns nothing -> skipped with error, rc 1, no file
+    # B) catch-up yields no result for a channel (per-channel failure) -> skipped with error, rc 1, no file
     TG4 = 1004
     store.add_channel(TG4, "stalechan", None)
+    cli_mod._fetch_phase = spy_ok
     err_buf = io.StringIO()
     with contextlib.redirect_stderr(err_buf):
         rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "stalechan"])
-    assert fetch_calls[-1] == ["stalechan"], f"stale channel must be fetched first: {fetch_calls}"
+    assert fetch_calls[-1] == ["stalechan"], f"channel must be caught up first: {fetch_calls}"
     assert rc == 1, f"expected exit 1 for unrefreshable channel, got {rc}"
     assert not (settings.paths.out_dir / f"stalechan_{ylab}.md").exists(), "no output when refresh failed"
 
-    # C) mixed run: fetch phase dies outright; fresh channel still digested, stale skipped
+    # C) fetch phase dies outright -> the catch-up every target needs never happened: stored posts must
+    # NOT be digested; clean error, rc 1, no file (summarizing unrefreshed data would mislead)
     TG5 = 1005
     store.add_channel(TG5, "freshchan2", "Fresh Channel 2")
     store.insert_posts(TG5, [(7, p_yest_real.start_utc.isoformat(), "another post in window", None)])
-    store.touch_fetched(TG5, dt.datetime.now(dt.timezone.utc).isoformat())
     cli_mod._fetch_phase = spy_raises
-    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan2", "-c", "stalechan"])
-    assert rc == 1, f"expected exit 1 (one skipped channel), got {rc}"
-    f5 = settings.paths.out_dir / f"freshchan2_{ylab}.md"
-    assert f5.is_file() and "CLI digest body." in f5.read_text(), f"fresh channel must still be digested: {f5}"
-    assert not (settings.paths.out_dir / f"stalechan_{ylab}.md").exists(), "stale channel skipped"
+    err_bufC = io.StringIO()
+    with contextlib.redirect_stderr(err_bufC):
+        rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan2"])
+    assert rc == 1, f"expected exit 1 when the refresh dies, got {rc}"
+    assert not (settings.paths.out_dir / f"freshchan2_{ylab}.md").exists(), \
+        "stored posts must NOT be digested while their catch-up failed"
+    assert "credentials/proxy" in err_bufC.getvalue(), err_bufC.getvalue()
 
     # D) unknown explicit channel -> never touches the network; clean error, rc 1
     n_calls_before_d = len(fetch_calls)
@@ -484,16 +506,12 @@ try:
     assert "not in the database" in err_buf2.getvalue(), err_buf2.getvalue()
     assert len(fetch_calls) == n_calls_before_d, "unknown channel must not trigger a fetch phase"
 
-    # E) --fetch forces refresh of a fresh channel; successful fetch -> digest regenerated (overwrite)
-    async def spy_forced(settings_, store_, spec_list, **kw):
-        fetch_calls.append(list(spec_list))
-        return [FetchResult(tg_id=TG3, username="freshchan", title="Fresh Channel", new_posts=0)], 0
-    cli_mod._fetch_phase = spy_forced
-    mtime_before = f3.stat().st_mtime_ns
-    dg._chat = lambda s, sys_p, user_c: "CLI digest body (forced)."
-    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "--fetch"])
-    assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"--fetch must refresh even fresh channels: {fetch_calls}"
-    assert "CLI digest body (forced)." in f3.read_text(), "digest regenerated after forced refresh"
+    # E) re-run with a successful catch-up regenerates the digest (overwrite; different model output)
+    cli_mod._fetch_phase = spy_success
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (again)."
+    rc = cli_mod.main(["summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
+    assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"every summarize run catches up first: {fetch_calls}"
+    assert "CLI digest body (again)." in f3.read_text(), "digest regenerated on re-run"
 
     # F) channels listing: alias-token columns (no TITLE), freshness retained. No fill has run
     # yet here, so every row falls back to its @username/tg<id> ident token.
@@ -509,8 +527,19 @@ finally:
     cli_mod._fetch_phase = real_fetch_phase
     dg._chat = real_chat3
 
-print("PASS CLI: offline summarize, refresh-skip, mixed run, unknown channel, forced --fetch,"
-      " channels list (alias-token header)")
+print("PASS CLI: always-on catch-up + progress lines, unrefreshable skip, dead-fetch-phase skip,"
+      " unknown channel untouched, overwrite re-run, channels list (alias-token header)")
+
+# ------------------------------------------------- local-time display ---------
+expected_local = dt.datetime.fromisoformat("2026-12-18T21:41:50+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
+got_local = cli_mod._fmt_ts("2026-12-18T21:41:50.211160+00:00")
+assert got_local == expected_local, \
+    f"stored UTC must render system-local (day-crossing case): {got_local!r} != {expected_local!r}"
+assert cli_mod._fmt_ts(None) == "-" and cli_mod._fmt_ts("") == "-", "empty stamps stay '-'"
+naive_expected = dt.datetime.fromisoformat("2026-12-18T21:41:50").replace(tzinfo=dt.timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+assert cli_mod._fmt_ts("2026-12-18T21:41:50") == naive_expected, "legacy naive stamps are read as UTC"
+assert cli_mod._fmt_ts("garbage") == "garbage", "unparseable values shown verbatim, never guessed at"
+print("PASS _fmt_ts renders stored timestamps system-local (UTC lives in the DB only)")
 
 # ------------------------------------------------------ channel removal -----
 TG6 = 1006
@@ -535,7 +564,14 @@ n_posts = store.conn.execute("SELECT COUNT(*) FROM posts WHERE channel_tg_id = ?
 assert n_posts == 0, f"posts must cascade-delete via FK, {n_posts} left behind"
 assert out_buf3.getvalue().count("Removed @removable") == 1, "duplicate specs must dedupe to one removal"
 
-# numeric-id-only removal; digest files in out/ are NOT touched by removal
+# numeric-id-only removal; digest files in out/ are NOT touched by removal. First give the doomed
+# channel a real digest artifact (pure-DB, stubbed model) so its deletion proves written digests
+# survive as user artifacts (rules 9/12).
+dg_prev_chat = dg._chat
+dg._chat = lambda s, sys_p, user_c: "kept body."
+f5 = dg.summarize_channel(settings, store, TG5, "freshchan2", "Fresh Channel 2", p_yest_real)
+dg._chat = dg_prev_chat
+assert f5 is not None and f5.is_file(), "fixture digest must exist before removal"
 with contextlib.redirect_stdout(io.StringIO()):
     rc = cli_mod.main(["channels", "--config", "config.toml", "--remove", str(TG5)])
 assert rc == 0 and not any(r["tg_id"] == TG5 for r in store.list_channels()), "numeric-id removal failed"
@@ -1143,19 +1179,16 @@ try:
     assert "*forumposter(3151) → #100 ·" in smv, f"in-thread replies keep their bare arrows: {smv}"
     assert "](#" not in smv, "-M view must contain zero anchor links"
 
-    # -- CLI summarize: fresh forum digest runs offline; whole-channel prompt is grouped and no hint prints
+    # -- CLI summarize: forum digest runs offline; catch-up always precedes it (spy resolves the
+    # queued channel), whole-channel prompt is grouped and no hint prints
     fetch_calls = []
 
-    async def spy_hint(*a, **kw):
-        fetch_calls.append(a)
-        return [], 0
-
-    cli_mod._fetch_phase = spy_hint
+    cli_mod._fetch_phase = spy_success
     dg._chat = make_stub("Mixed body.")
     out_sh = io.StringIO()
     with contextlib.redirect_stdout(out_sh):
         rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "forumgroup"])
-    assert rc == 0 and not fetch_calls, f"fresh forum must not trigger a fetch phase: {fetch_calls}"
+    assert rc == 0 and fetch_calls[-1] == ["forumgroup"], f"catch-up must run before digesting: {fetch_calls}"
     sh = out_sh.getvalue()
     assert "is a forum" not in sh and "note:" not in sh, f"per-topic hint is gone (digest is grouped now): {sh}"
     cw2 = caps[-1]
@@ -1165,7 +1198,9 @@ try:
     out_sh2 = io.StringIO()
     with contextlib.redirect_stdout(out_sh2):
         rc = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", f"forumgroup/{TA}"])
-    assert rc == 0 and "--- Topic:" not in caps[-1], "topic-scoped CLI run stays flat, no sections"
+    assert rc == 0 and fetch_calls[-1] == ["forumgroup"], \
+        f"topic-scoped run must still catch up at channel level: {fetch_calls}"
+    assert "--- Topic:" not in caps[-1], "topic-scoped CLI run stays flat, no sections"
 
     # -- topics command: live listing + cache, dedupe across spec forms, stored-only validation
     fmod.resolve_channel = make_fake_entity(TG_FORUM, username="forumgroup", title="Forum Group")
@@ -1819,6 +1854,8 @@ assert p_un == settings.paths.out_dir / f"unfilledchan_{period.label}.md" and p_
 
 # -- CLI summarize: composite alias spec end-to-end + lenient unknown-topic-alias error ---
 day_label = resolve_period(flags(day="2026-12-15")).label
+prev_phase_av = cli_mod._fetch_phase
+cli_mod._fetch_phase = spy_success  # summarize always catches up first - keep these runs offline
 out_cs = io.StringIO(); err_cs = io.StringIO()
 with contextlib.redirect_stdout(out_cs), contextlib.redirect_stderr(err_cs):
     rc_cs = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/subs_feed"])
@@ -1827,6 +1864,7 @@ assert rc_cs == 0 and cli_digest.is_file() and "1 digest(s) written" in out_cs.g
 out_ce = io.StringIO(); err_ce = io.StringIO()
 with contextlib.redirect_stdout(out_ce), contextlib.redirect_stderr(err_ce):
     rc_ce = cli_mod.main(["summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/zzz_missing"])
+cli_mod._fetch_phase = prev_phase_av
 assert rc_ce == 1 and "no topic with alias" in err_ce.getvalue(), (rc_ce, err_ce.getvalue())
 print("PASS digest filenames: <channel_alias>[_t<topic_alias>]_<period>.md with tg<id>/username/_t<topicid> fallbacks;"
       " CLI composite summarize works; unknown topic alias skips cleanly (exit 1)")

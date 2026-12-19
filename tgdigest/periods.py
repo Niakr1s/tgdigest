@@ -73,23 +73,6 @@ def _week_label(monday: dt.date) -> str:
     return f"{iso_year}-W{iso_week:02d}"
 
 
-def is_stale(last_fetched_at: str | None, period_end_local: dt.datetime) -> bool:
-    """True when a channel hasn't been fetched since the period ended (or ever).
-
-    Message ids are monotonic per channel, so one incremental fetch made at/after
-    the period end guarantees every post of that period is in the database.
-    """
-    if not last_fetched_at:
-        return True
-    try:
-        fetched = dt.datetime.fromisoformat(last_fetched_at)
-    except ValueError:
-        return True  # unparseable → treat as stale (safe side)
-    if fetched.tzinfo is None:
-        fetched = fetched.replace(tzinfo=dt.timezone.utc)
-    return fetched < period_end_local
-
-
 def resolve_period(args, *, now: dt.datetime | None = None) -> Period:
     """Resolve exactly one of the period flags into a Period.
 
