@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import sys
 from pathlib import Path
 
@@ -38,8 +39,9 @@ wants to know what happened. Rules:
 - Lead with the most important items; be factual — do not invent anything that is
   not in the posts.
 - Reference message ids sparingly in parentheses like (#123) so readers can locate
-  a post later; cite plain ids only — never write URLs yourself. Every cited id has
-  its own `### <id>` heading in the posts section appended after your digest.
+  a post later; cite plain ids only — never write URLs yourself. Anchor links are
+  added to your citations programmatically afterwards, and every cited id has its
+  own `### <id>` heading in the posts section appended after your digest.
 - Never include a list of the posts: every post of the period is appended
   programmatically after your digest anyway. Your output is thematic
   headings and bullets only.
@@ -215,6 +217,28 @@ def _collapse_blank_lines(text: str) -> str:
     return "\n".join(line for line in text.split("\n") if line.strip())
 
 
+# Bare `#<id>` message mentions, guarded so URL fragments (`page#123`, t.me/c/… links) and
+# id-glued words stay untouched: the lookbehind refuses a match when the token is preceded by
+# alphanumerics, underscore, `#` or `/`. The bracket alternative catches exact `[#42]` citations
+# (the model's own ref style) so they collapse into one clean link instead of nesting brackets;
+# grouped citations like `(#3, #4)` simply link per token. Single sub pass — generated links are
+# never rescanned.
+_MD_MENTION_RE = re.compile(r"\[#(\d+)\]|(?<![0-9A-Za-z_/#])#(\d+)")
+
+
+def _md_links(text: str) -> str:
+    """Linkify bare `#<id>` mentions for markdown surfaces (rule 9).
+
+    Every mention becomes a clickable in-file anchor `[#42](#42)` that jumps to the post's own
+    `### 42` heading; bracket-form refs `[#42]` become exactly that, without nested brackets.
+    Ungated by design: invented/out-of-period refs become inert links rather than staying bare —
+    resolution depends on the reader's viewer (local previews slug numeric headings plainly;
+    GitHub rewrites them, so anchors there won't jump). Render-time only: prompts and plain view
+    never see link syntax, storage is untouched. No external URLs are ever generated.
+    """
+    return _MD_MENTION_RE.sub(lambda m: f"[#{m.group(1) or m.group(2)}](#{m.group(1) or m.group(2)})", text)
+
+
 def post_line(row, per_post_char_limit: int, senders=None) -> str:
     """One entry line: `[#id | author | timestamp]` (+ text). The author segment is omitted for
     legacy NULL-sender rows; unresolved stamped senders show `unknown(<id>)`. `senders` maps peer
@@ -254,17 +278,18 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, send
 def _markdown_block(r, senders) -> str:
     """One `-M`-style post entry: bare `### <id>` heading (post structure — digests keep them as
     plain anchors readers can search/jump to by id), an italic author·timestamp line with real
-    replies rendered as `→ #<target>` (bare text, never a markdown link; topic-root chains hidden
+    replies rendered as a linkified anchor (`→ [#<target>](#<target>)`; topic-root chains hidden
     via _display_reply); author omitted entirely for legacy NULL-sender rows — then the post text
-        with interior blank lines collapsed (`_collapse_blank_lines`, same normalization the prompt and
-        plain view use). No truncation (per_post_char_limit is a prompt knob)."""
+    with interior blank lines collapsed (`_collapse_blank_lines`, same normalization the prompt and
+    plain view use) and `#<id>` mentions linkified (`_md_links`, rule 9). No truncation
+    (per_post_char_limit is a prompt knob)."""
     mid = int(r["message_id"])
     sid = _row_sender_id(r)
     lab = author_label((senders or {}).get(sid), sid) if sid is not None else None
     reply = _display_reply(r)
-    who = f"{lab} → #{reply}" if (lab and reply is not None) else lab
+    who = f"{lab} → [#{reply}](#{reply})" if (lab and reply is not None) else lab
     stamp = f"{who} · {_format_date(r['date'])}" if who else _format_date(r["date"])
-    body = _collapse_blank_lines(r["text"] or "").strip()
+    body = _md_links(_collapse_blank_lines(r["text"] or "").strip())
     return f"### {mid}\n\n*{stamp}*\n\n{body}"
 
 
@@ -274,8 +299,9 @@ def posts_markdown(rows, senders=None, sections=None) -> str:
 
     Flat (plain channel / topic-scoped): entries oldest-first. Forum-shaped whole-channel runs
     pass `sections` from forum_sections() and get H2 topic headings above their entries (NULL
-    bucket first, topics by earliest post) — the same grouping the prompt uses. Reply targets are
-    always bare `#<id>` text; nothing is linkified."""
+    bucket first, topics by earliest post) — the same grouping the prompt uses. Reply targets and
+    body mentions are linkified anchors (`_md_links`, rule 9); section labels keep bare topic ids
+    (`## Topic: <title> (#<tid>)` — a topic id is not a message id)."""
     if not sections:
         return "\n\n".join(_markdown_block(r, senders) for r in rows)
     parts = [f"## Topic: {lab}\n\n" + "\n\n".join(_markdown_block(r, senders) for r in grp) for lab, grp in sections]
@@ -392,9 +418,13 @@ def summarize_channel(
         SUMMARIZE_SYSTEM_PROMPT,
         _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
     )
-    # summary body passes through as the model wrote it — no post-processing. Citations are bare
-    # `#<id>` refs by convention; every in-period text post has a `### <id>` heading in the
-    # appended posts section below for readers to jump to, but nothing is linkified programmatically
+    # summary body passes through as the model wrote it — except mention linkification: bare
+    # `#<id>` citations become clickable in-file anchors (`_md_links`, rule 9). Every in-period
+    # text post has a `### <id>` heading in the appended posts section below for readers to jump
+    # to; invented/out-of-period refs turn into inert links rather than staying bare. No URLs and
+    # no external links are ever generated, and the transform is deterministic — tails stay
+    # citation-independent (see rule 9).
+    body = _md_links(body)
 
     # -- write output file ------------------------------------------------------
     # Generation stamp renders in system-local time: the database stores UTC only, every

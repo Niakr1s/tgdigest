@@ -399,10 +399,10 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     Plain mode shares digest formatting ([#id | author | local timestamp] — author omitted on
     legacy NULL-sender rows, blank line between posts). Markdown mode adds structure for
     glow/less: an H1 channel header and a bare `### <id>` heading per post with an italic
-    author·timestamp line (real replies render as `author → #<target>`, bare text — topic-root
+    author·timestamp line (real replies render as linkified anchors `author → [#<target>](#<target>)` — topic-root
     chains are hidden, see digest._display_reply) — the very shape digests append as their posts
-    section, via the shared digest.posts_markdown renderer; post text keeps its own markdown unescaped (channels already contain Markdown — rendering it is the point) but renders through the shared normalizer, so interior blank lines inside one message collapse on every surface. Nothing here
-    linkifies ids: anchors are gone on purpose, headings stay plain structure.
+    section, via the shared digest.posts_markdown renderer; post text keeps its own markdown unescaped (channels already contain Markdown — rendering it is the point) but renders through the shared normalizer, so interior blank lines inside one message collapse on every surface. `#<id>` mentions linkify to in-file anchors
+    (`digest._md_links`, rule 9); plain mode stays bare text everywhere.
 
     Whole-channel views of forum-shaped data are grouped by topic stamp: a "No topic" section
     first, then one section per topic ordered by earliest post (`--- Topic: <label> ---` in
@@ -488,8 +488,9 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
 
         if markdown:
             # Shared renderer with the digest's appended posts section (digest.posts_markdown):
-            # bare-`### <id>` headings, italic author·reply·timestamp lines with replies as bare
-            # `→ #target` text; topic groups get H2 headings. Nothing is linkified.
+            # bare-`### <id>` headings, italic author·reply·timestamp lines with replies as
+            # linkified anchors `→ [#target](#target)`; topic groups get H2 headings. Body
+            # mentions linkify too (_md_links); plain mode stays bare (rule 9).
             print(f"# {head}")
             print(posts_markdown(kept, senders, sections))  # headings delimit posts/topics; no --- separators
         else:

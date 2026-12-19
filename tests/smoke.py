@@ -322,7 +322,14 @@ assert path2 == expected_file and len(calls) == 2
 dg._chat = real_chat
 print("PASS single-pass digest written + overwrite on re-run")
 
-# -- digest posts tail (citation-independent, zero links) -----------------------
+# -- digest posts tail (citation-independent, linkified mentions) -----------------------
+# mention-linkification units first (pure function, rule 9): URL fragments and glued ids stay bare
+assert dg._md_links("see #42 now") == "see [#42](#42) now"
+assert dg._md_links("(#3, #4)") == "([#3](#3), [#4](#4))"     # grouped citations link per token
+assert dg._md_links("[#7]") == "[#7](#7)"                     # bracket ref collapses — no nested brackets
+_guarded = "page#123 and https://t.me/c/1/2#9 stay bare"
+assert dg._md_links(_guarded) == _guarded, "URL fragments must never linkify"
+
 def cite_chat(s, system_prompt, user_content):
     return ("Big news (#1) and bracket ref [#2]; out-of-period (#3), "
             "grouped (#3, #4) and invented (#999) refs all pass through verbatim.")
@@ -330,22 +337,21 @@ def cite_chat(s, system_prompt, user_content):
 dg._chat = cite_chat
 path3 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
 c3 = path3.read_text()
-# summary body passes through exactly as the model wrote it — no post-processing at all:
-assert "(#1)" in c3 and "[#2]" in c3, c3           # refs kept verbatim...
-assert "(#3)" in c3 and "(#999)" in c3, c3         # ...including out-of-period/invented ones
-assert "(#3, #4)" in c3, c3
-assert "](#" not in c3, "digests must contain no markdown anchor links anywhere"
-assert "[#1](#1)" not in c3 and "[#2](#2)" not in c3, c3
+# the summary body keeps its wording but every #<id> mention becomes an in-file anchor link (rule 9):
+assert "[#1](#1)" in c3, c3                        # paren ref keeps its parens around the link
+assert "[#2](#2)" in c3 and "[[#2]" not in c3, c3  # bracket ref becomes exactly one clean link
+assert "([#3](#3), [#4](#4))" in c3, c3            # grouped citations link per token, punctuation kept
+assert "[#999](#999)" in c3, c3                    # invented refs become inert links too (ungated by design)
 assert "https://t.me/testchannel/" not in c3, "digest refs must not contain external post URLs"
 # tail: the digest ALWAYS ends with every period post (not just cited ones), rendered like view -M —
-# `## Posts (<N>)` heading + bare `### <id>` entries (plain structure, never generated links)
+# `## Posts (<N>)` heading + bare `### <id>` entries (plain structure; mentions/links live in bodies)
 assert "\n\n---\n\n## Posts (2)\n\n" in c3, c3
 assert "### 1\n\n*2026-12-15 03:00*\n\nexactly at start — included" in c3, c3
 assert "### 2\n\n*2026-12-15 15:00*" in c3 and "mid-period — included" in c3, c3
-assert "](#" not in c3, c3
+assert "\n### 999" not in c3, "no heading is ever generated for an uncited/invented id"
 assert "exactly at end — excluded" not in c3, "posts section must be period-scoped"
 dg._chat = real_chat
-print("PASS digest posts tail: verbatim citation passthrough, zero anchor links")
+print("PASS digest posts tail: mention linkification (paren/bracket/grouped/invented), headings bare, no external URLs")
 
 # mixed channel: media-only post counted but absent from prompt and tail; its id never rendered
 TG13 = 1013
@@ -359,8 +365,8 @@ p_mix = dg.summarize_channel(settings, store, TG13, "mixchan", "Mixed", period)
 c_mix = p_mix.read_text()
 assert "## Posts (1)" in c_mix and "text survives" in c_mix, c_mix
 assert "skipped 1 without text" in c_mix, c_mix
-assert "(#2)" not in c_mix.replace("[#2]", ""), "media-only post id must not be rendered as a heading/ref target"
-assert "](#" not in c_mix and "https://t.me/mixchan/" not in c_mix, c_mix
+assert "### 2" not in c_mix, "media-only post must never render as a tail heading"
+assert "[#999](#999)" in c_mix and "https://t.me/mixchan/" not in c_mix, c_mix   # mentions link; no external URLs ever generated
 
 TG14 = 1014
 store.add_channel(TG14, None, "No Name")  # username-less: plain-### headings work without any public URL
@@ -370,7 +376,7 @@ c_anon = p_anon.read_text()
 assert p_anon.name == "tg1014_2026-12-15.md" and p_anon.parent == settings.paths.out_dir / "2026-12-15", \
         f"{p_anon}: daily digests live in per-period subdirectories of out/"
 assert "### 1\n\n*2026-12-15 03:00*" in c_anon, c_anon  # ref locates its heading by plain id...
-assert "t.me" not in c_anon and "](#" not in c_anon, c_anon  # ...with zero URLs/links anywhere
+assert "t.me" not in c_anon and "[#999](#999)" in c_anon, c_anon  # ...no external URLs; username-less channels get clickable refs too
 dg._chat = real_chat
 print("PASS media-only exclusion from tail + username-less channels get headings too")
 
@@ -391,7 +397,7 @@ p_cx = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", peri
 c_cx = p_cx.read_text()
 assert "## Posts (2)" in c_cx and "### 1\n\n*2026-12-15 03:00*\n\ncited post text" in c_cx, c_cx
 assert "uncited in-period post" in c_cx and "### 2" in c_cx, "the tail holds every period post, cited or not"
-assert "(#1)" in c_cx and "](#" not in c_cx, "citations stay bare — no generated links"
+assert "[#1](#1)" in c_cx, "citation links to its own ### heading (rule 9)"
 
 def no_cite_chat(s, system_prompt, user_content):
     return "Nothing notable today — quiet day."
@@ -1471,13 +1477,14 @@ try:
     for frag in ("gamma root", "delta general", "orphan reply"):
         assert frag not in ca, f"topic A prompt must not leak other topics/general: {frag!r}"
     assert "--- Topic:" not in ca, "topic-scoped prompts stay flat — no section headers"
+    assert "](#" not in ca, "prompts never see link syntax — linkification is render-time only"
     ta_content = fa.read_text()
     assert "- Topic: Alpha topic" in ta_content
     assert "Posts in period: 4" in ta_content and "skipped 1 without text" in ta_content
     assert "### 100" in ta_content and "### 300" in ta_content and "### 200" not in ta_content
     # flat tail holds every topic-local text post (cited or not) — the uncited #101 is included now
     assert "## Posts (3)" in ta_content, "topic tail counts topic-local text posts only"
-    assert "beta reply" in ta_content and "(#100)" in ta_content, "citations pass through verbatim into the tail"
+    assert "beta reply" in ta_content and "[#100](#100)" in ta_content, "citations linkify into anchors (rule 9)"
 
     dg._chat = make_stub("Gamma (#200).")
     pb = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
@@ -1521,8 +1528,10 @@ try:
     tbt = w_content.index("## Topic: Beta topic (#502)")
     assert t0 < tat < tbt, f"tail topic sections must be NULL-first then earliest-post order: {t0}, {tat}, {tbt}"
     assert "### 201" in w_content and "delta general" in w_content, "NULL-bucket posts live in the tail too"
-    assert "(#201)" in w_content and "](#" not in w_content, \
-        "citations stay bare — no generated anchor links anywhere in the digest"
+    assert "[#201](#201)" in w_content, "summary citations linkify to their headings (rule 9)"
+    # topic section labels keep bare topic ids — a `(#501)` label is NOT a message mention:
+    assert "## Topic: Alpha topic (#501)" in w_content and "[#501]" not in w_content, \
+        f"topic labels must never linkify: {w_content[:400]}"
 
     # -- forum_sections unit pins: plain rows -> None (bit-for-bit flat), uncached topic -> "#tid" fallback
     secs = dg.forum_sections(store.channel_posts(TG_FORUM), {TA: "Alpha topic", TB: "Beta topic"})
@@ -1572,13 +1581,13 @@ try:
 
     # topic-root chains hidden end-to-end: root #100 stores reply_to==thread_id==TA (bookkeeping),
     # so no arrow renders despite having a stamped author; real replies (#101→#100, #300→#100)
-    # still show `→ #target`, bare text.
+    # render as linkified anchors `→ [#target](#target)` on this markdown surface.
     root_block = smv[smv.index("### 100"):smv.index("### 101")]
     assert "*forumroot(3150) ·" in root_block and "→" not in root_block, \
         f"-M topic roots must render arrow-free even with a stamped author: {root_block!r}"
     assert "beta reply → #100 ·" not in smv  # beta's author is forumposter(3151): check by poster shape below
-    assert "*forumposter(3151) → #100 ·" in smv, f"in-thread replies keep their bare arrows: {smv}"
-    assert "](#" not in smv, "-M view must contain zero anchor links"
+    assert "*forumposter(3151) → [#100](#100) ·" in smv, f"in-thread replies render as anchor links: {smv}"
+    assert "→ #100 ·" not in smv, "no bare reply arrows remain on the -M surface"
 
     # -- CLI summarize: forum digest runs offline; catch-up always precedes it (spy resolves the
     # queued channel), whole-channel prompt is grouped and no hint prints
@@ -1906,8 +1915,8 @@ try:
     assert "[#50 | bcasttest(3205) |" in cap["content"], cap["content"]
     assert "### 50\n\n*bcasttest(3205) ·" in p_bc.read_text(), "tail shows channel-as-sender too"
 
-    # -- reply attribution: `author → #target` on replies (prompt lines + plain view), anchor in -M,
-    # orphans stay bare, legacy NULL-sender rows drop it. Non-forum channel: links recorded, no threads.
+    # -- reply attribution: `author → #target` on replies (prompt lines + plain view stay bare),
+    # linkified anchors on -M/digest markdown; orphans link like any target, legacy NULL-sender rows drop it. Non-forum channel: links recorded, no threads.
     SENDER_TG6 = 3207
     store.add_channel(SENDER_TG6, "replychan", None)
     fmod.resolve_channel = make_fake_resolve(SENDER_TG6, username="replychan")
@@ -1941,8 +1950,9 @@ try:
     with contextlib.redirect_stdout(out_rm):
         rc_rm = cli_mod.main(["view", "--config", "config.toml", "-M", "-c", "replychan"])
     rm_txt = out_rm.getvalue()
-    assert "*Bob Builder(3111) → #70 ·" in rm_txt, f"-M shows real replies as bare `→ #target`: {rm_txt}"
-    assert "*alice(3110) → #999 ·" in rm_txt and "](#" not in rm_txt, "-M output contains no anchor links at all"
+    assert "*Bob Builder(3111) → [#70](#70) ·" in rm_txt, f"-M shows real replies as anchor links: {rm_txt}"
+    assert "*alice(3110) → [#999](#999) ·" in rm_txt and "→ #70 ·" not in rm_txt and "→ #999 ·" not in rm_txt, \
+        "-M linkifies every reply target — orphans included (inert links by design)"
 
     # topic-root chains are hidden at render time: reply_to == thread_id is Telegram's bookkeeping
     # link from a thread root to its own topic (the very chain _stamp_threads walks), never shown.
@@ -1958,7 +1968,7 @@ try:
     assert "*alice(3110) ·" in plain_md and "\u2192" not in plain_md, \
         f"-M/tail must hide topic-anchor arrows too: {plain_md}"
     show_md = dg.posts_markdown([stamped(902, 70, 501)], alice)
-    assert "*alice(3110) \u2192 #70 ·" in show_md, "real replies inside a thread still show the arrow"
+    assert "*alice(3110) → [#70](#70) ·" in show_md, "real replies inside a thread still render their anchor link"
     assert dg._display_reply(stamped(903, 501, None)) == 501, \
         "same id with no thread stamp is still a real reply (gating must compare against thread_id)"
 
