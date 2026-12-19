@@ -16,23 +16,20 @@ import (
 
 // Self returns the authorized account's id and display name through a live
 // connection — the narration source for `login`, mirroring Python's
-// client.get_me(). Requires Connect to have succeeded first.
+// client.get_me(). Requires Connect to have succeeded first. The call goes
+// straight through the API client: gotd forbids Run on an already-started
+// client ("client is driven by Start"), and Connect starts it.
 func (c *Client) Self(ctx context.Context) (id int64, firstName, lastName string, err error) {
-	err = c.inner.Run(ctx, func(ctx context.Context) error {
-		api := c.inner.API()
-		users, err := api.UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUserSelf{}})
-		if err != nil {
-			return err
+	users, err := c.inner.API().UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUserSelf{}})
+	if err != nil {
+		return 0, "", "", err
+	}
+	for _, u := range users {
+		if v, ok := u.(*tg.User); ok {
+			return v.ID, v.FirstName, v.LastName, nil
 		}
-		for _, u := range users {
-			if v, ok := u.(*tg.User); ok {
-				id, firstName, lastName = v.ID, v.FirstName, v.LastName
-				return nil
-			}
-		}
-		return errors.New("could not resolve the authorized user")
-	})
-	return id, firstName, lastName, err
+	}
+	return 0, "", "", errors.New("could not resolve the authorized user")
 }
 
 // Login ensures the client is authorized, prompting interactively only when it
