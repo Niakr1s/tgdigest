@@ -1627,6 +1627,9 @@ with contextlib.redirect_stderr(err_a):
 assert rep.channels_filled == 3 and rep.topics_filled == 1 and rep.invalid == 1 and rep.evicted == 1, rep
 assert len(chat_calls) == 1, f"generation must be ONE batched call, got {len(chat_calls)}"
 assert "ch-6102\tПриватная Группа" in chat_calls[0], "prompt lines carry <key>\\t<title>"
+# the prompt carries taken-name context so proposals avoid collisions up front:
+assert "bosschan" in chat_calls[0] and "topicgroup" in chat_calls[0], "taken usernames/aliases must be listed as context"
+assert "Topic Group: (none)" in chat_calls[0], "channels with pending topics get their per-channel topic-alias list"
 assert fs.channel_alias(FU1) == "bosschan" and fs.channel_alias(FU3) is None, "username owner wins over the squatter"
 assert fs.channel_alias(FU4) == "topicgroup" and fs.channel_alias(FU2) == "private_group"
 assert fs.topic_id_for_alias(FU4, "subscriptions") == 701 and fs.topic_alias(FU4, 702) is None
@@ -1702,6 +1705,34 @@ dg._chat = real_chat_a
 st_self.close(); self_p.unlink()
 print("PASS alias reservations: titles no longer block (own-title candidates land);"
       " username/alias collisions rejected naming their source")
+
+# -- topic aliases are exclusive WITHIN one channel only — the same name may live in two groups --
+x_p = Path("aliases_cross.db")
+st_x = Store(x_p)
+XF_A, XF_B = 6311, 6312
+ft_iso4 = dt.datetime(2026, 12, 18, tzinfo=dt.timezone.utc).isoformat()
+st_x.add_channel(XF_A, "forum_a", None)   # username'd channels need no title; topics to be named do
+st_x.replace_topics(XF_A, [(901, "News", None, False, ft_iso4), (902, "News", None, False, ft_iso4)])
+st_x.add_channel(XF_B, "forum_b", None)
+st_x.replace_topics(XF_B, [(903, "News", None, False, ft_iso4)])
+def cross_stub(s, sys_p, user_c):
+    return ("tp-6311-901=news\n"   # first of the same-name pair in channel A -> lands
+            "tp-6311-902=news\n"   # same channel again -> rejected (exclusive within one channel)
+            "tp-6312-903=news\n")  # different channel, same name -> lands (per-channel scope only)
+dg._chat = cross_stub
+err_x = io.StringIO()
+with contextlib.redirect_stderr(err_x):
+    rep_x = amod.fill_missing(st_x, settings)
+# list_channels orders by COALESCE(title, username) and topics by topic_id, so the offer order is
+# deterministic: 901 lands first in A, 902 collides with it, B's 903 reuses the name across groups.
+assert st_x.topic_alias(XF_A, 901) == "news" and st_x.topic_alias(XF_B, 903) == "news", \
+    "the same topic alias must be accepted in two different channels"
+assert st_x.topic_alias(XF_A, 902) is None and rep_x.invalid == 1, (rep_x, err_x.getvalue())
+txt_x = err_x.getvalue()
+assert "already taken" in txt_x and "topic #901" in txt_x, f"intra-channel dupe must name its holder: {txt_x}"
+dg._chat = real_chat_a
+st_x.close(); x_p.unlink()
+print("PASS topic alias scope: exclusive within one channel only — same name lands in two channels, rejected within one")
 
 # -- resolver precedence + spec surface (shared store) ----------------------------------
 TG_DUP_U, TG_DUP_A = 5101, 5102

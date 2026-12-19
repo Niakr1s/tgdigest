@@ -21,8 +21,11 @@ Numeric peer ids (`-c 2068969949`) are unfriendly in commands; an alias is a sta
 - Automatic filling (the fetch/update hook) is best-effort: an unreachable LLM warns on stderr
   and never sinks the download. Steady state costs zero extra calls since only NULLs are queued.
 
-The LLM call reuses digest._chat (lazy import, so tests can stub it); no new config keys, and
-the proxy rule is untouched — this is llama.cpp traffic, direct like every other LLM call.
+The LLM call reuses digest._chat (lazy import, so tests can stub it); its prompt carries the
+taken-name context — every stored username and channel alias plus each pending channel's in-use
+topic aliases — with the uniqueness rules in the system prompt, so proposals avoid collisions up
+front; code-side validation remains the backstop. No new config keys, and the proxy rule is
+untouched — this is llama.cpp traffic, direct like every other LLM call.
 """
 
 from __future__ import annotations
@@ -72,13 +75,21 @@ def username_alias(username: str | None) -> str | None:
 
 ALIAS_SYSTEM_PROMPT = """\
 You name Telegram channels and forum topics for a digest tool's command-line specs.
-Each input line is "<key>\t<title>"; titles may be in any language (often Russian).
-For every line, propose one short English alias following these rules strictly:
+The input begins with sections listing names that are already taken, then one line per entity to
+name as "<key>\t<title>"; titles may be in any language (often Russian). For every entity line,
+propose one short English alias following these rules strictly:
 - lowercase letters, digits and underscores only ([a-z0-9_]); 2 to 40 characters;
 - concise: prefer 1–3 words joined by underscores, e.g. subscriptions, dev_news, socks_factory;
 - translate the title's meaning into English — do not transliterate it;
-- never use spaces, #, @ or any character outside [a-z0-9_].
-Answer format: exactly one line per input key, as "<key>=<alias>". No explanations, no extra lines."""
+- never use spaces, #, @ or any character outside [a-z0-9_];
+- NEVER propose a name listed as taken in the input — those are spoken for and get rejected;
+- channel aliases must be globally unique: avoid every taken username and channel alias, and do
+  not give two channels the same name within your answer;
+- topic aliases are exclusive WITHIN their own channel only — topics of different channels MAY
+  share a name. For each topic line, avoid its own channel's listed in-use aliases plus any taken
+  username or channel alias, and do not repeat a name you give to another topic of the same
+  channel within your answer. Reusing one name across different channels is allowed.
+Answer format: exactly one line per entity key, as "<key>=<alias>". No explanations, no extra lines."""
 
 
 def _warn(message: str) -> None:
@@ -99,7 +110,9 @@ def fill_missing(
        username == alias priority. This runs everywhere because it repairs a global invariant;
        in steady state it touches nothing.
     2. LLM-generated (scoped to `tg_ids` when given): queued entities without aliases —
-       username-less channels with a title, and topics with a title — go into ONE batched call.
+       username-less channels with a title, and topics with a title — go into ONE batched call whose
+       prompt lists every taken username/alias plus each pending channel's in-use topic aliases
+       (uniqueness rules live in the system prompt), so proposals avoid collisions up front.
        With `settings=None` this pass is skipped entirely (deterministic-only fill). Candidates
        are checked against the reserved tokens (all stored usernames + existing channel aliases,
        plus names accepted earlier in this same run) plus per-channel topic uniqueness; titles
@@ -148,6 +161,8 @@ def fill_missing(
     # the generation queue and per-channel bookkeeping are scoped to `tg_ids` when given.
     rows = store.list_channels()
     reserved: dict[str, str] = {}                   # token -> what holds it (diagnostic source)
+    taken_usernames: set[str] = set()               # prompt context — handles never reusable as aliases
+    taken_aliases: set[str] = set()                 # prompt context — existing channel aliases (global namespace)
     chan_pending: list[tuple[int, str, str]] = []   # (tg_id, key, title)
     topic_pending: list[tuple[int, int, str, str]] = []  # (tg_id, topic_id, key, title)
     tp_taken: dict[int, dict[str, str]] = {}        # per-channel stored topic aliases -> source
@@ -165,9 +180,11 @@ def fill_missing(
             # usernames are spoken for even before pass 1 lands them as aliases — an alias equal
             # to a handle would be shadowed by it in spec resolution (numeric > username > alias)
             reserved.setdefault(str(r["username"]).lower(), f"username @{r['username']}")
+            taken_usernames.add(str(r["username"]).lower())
         if r["alias"]:
             # kept aliases are spoken for too — generation never squats on them
             reserved.setdefault(str(r["alias"]), f"existing alias of {chan_disp[tg]}")
+            taken_aliases.add(str(r["alias"]))
         trows = store.list_topics(tg)
         for t in trows:
             if t["alias"] is not None:
@@ -188,14 +205,28 @@ def fill_missing(
 
     from .digest import _chat  # lazy: keeps the heavy dep out of import time and stays stubbable
 
-    prompt_lines = [f"{key}\t{title}" for _tg, key, title in chan_pending]
-    prompt_lines += [
+    # Context first: everything already spoken for, so proposals avoid the collisions that
+    # code-side validation would otherwise reject. The per-channel topic lists cover exactly the
+    # channels with pending topics; "(none)" keeps the shape predictable. Topic aliases are only
+    # exclusive WITHIN a channel — the system prompt says cross-channel reuse is allowed.
+    context_lines = [
+        "Taken usernames (never use as an alias):",
+        ", ".join(sorted(taken_usernames)) or "(none)",
+        "Taken channel aliases (globally unique — never reuse):",
+        ", ".join(sorted(taken_aliases)) or "(none)",
+        "Topic aliases in use per channel (unique within that channel only, may repeat across channels):",
+    ]
+    for tg in sorted({tg for tg, _tid, _key, _title in topic_pending}):
+        used = ", ".join(sorted(tp_taken.get(tg, {}))) or "(none)"
+        context_lines.append(f"  {chan_disp[tg]}: {used}")
+    entity_lines = [f"{key}\t{title}" for _tg, key, title in chan_pending]
+    entity_lines += [
         f"{key}\t{title} (forum topic of {chan_disp[tg]})"
         for tg, _tid, key, title in topic_pending
     ]
 
     try:
-        raw = _chat(settings, ALIAS_SYSTEM_PROMPT, "\n".join(prompt_lines))
+        raw = _chat(settings, ALIAS_SYSTEM_PROMPT, "\n".join(context_lines) + "\n\n" + "\n".join(entity_lines))
     except Exception as exc:  # noqa: BLE001 — best-effort contract: never raise out of a fill run
         report.llm_error = f"{type(exc).__name__}: {exc}"
         return report
