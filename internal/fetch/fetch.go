@@ -12,10 +12,39 @@ import (
 	"sort"
 	"time"
 
+	"tgdigest/internal/aliases"
 	"tgdigest/internal/config"
 	"tgdigest/internal/store"
 	"tgdigest/internal/tgclient"
 )
+
+// chatFn supplies the batched LLM generation call for the post-download alias fill (rule 15's
+// best-effort hook). nil disables title-based naming — deterministic username aliases still land,
+// since pass 1 is pure-DB. The CLI sets this once at startup with the digest layer's llama.cpp
+// client; tests stub/reset it directly. This mirrors Python's lazy `digest._chat` import seam:
+// heavy dependency stays out of the fetch path and testable without it.
+var chatFn aliases.ChatFunc
+
+// SetChat installs the LLM seam used by the alias fill hook (nil = deterministic-only fill).
+func SetChat(fn aliases.ChatFunc) { chatFn = fn }
+
+// fillAliases is the best-effort sibling of sender resolution: a scoped FillMissing after one
+// channel's download. An unreachable LLM only warns — it never sinks a download, and untouched
+// NULLs simply retry on the next run or `tgdigest aliases --fill`. Returns channels+topics filled;
+// evictions and rejected candidates are repair accounting, not this channel's wins (Python's
+// _fill_aliases counts exactly the same two fields).
+func fillAliases(ctx context.Context, st *store.Store, tgID int64) int {
+	report, err := aliases.FillMissing(ctx, st, []int64{tgID}, chatFn)
+	if err != nil { // FillMissing is built not to raise on LLM trouble; only storage failures land here
+		fmt.Fprintf(os.Stderr, "warning: alias fill failed (%v) — run `tgdigest aliases --fill` later\n", err)
+		return 0
+	}
+	if report.LLMError != "" {
+		fmt.Fprintf(os.Stderr, "warning: aliases could not be generated (%s) — posts are stored fine; "+
+			"retry later with `tgdigest aliases --fill`\n", report.LLMError)
+	}
+	return report.ChannelsFilled + report.TopicsFilled
+}
 
 // Result is one channel's outcome of a download run (FetchResult in Python).
 type Result struct {
@@ -52,6 +81,7 @@ func FetchChannel(ctx context.Context, api tgclient.RPC, st *store.Store, settin
 	return Result{
 		TgID: ent.TgID, Username: ent.Username, Title: ent.Title,
 		NewPosts: newPosts, ForumTopics: topicsCached, ThreadStamped: stamped, SendersCached: sendersCached,
+		AliasesFilled: fillAliases(ctx, st, ent.TgID), // best-effort hook; never fails the import
 	}, nil
 }
 
@@ -86,6 +116,7 @@ func UpdateChannel(ctx context.Context, api tgclient.RPC, st *store.Store, setti
 	return Result{
 		TgID: tgID, Username: ent.Username, Title: ent.Title,
 		NewPosts: newPosts, ForumTopics: topicsCached, ThreadStamped: stamped, SendersCached: sendersCached,
+		AliasesFilled: fillAliases(ctx, st, tgID), // best-effort hook; never fails the catch-up
 	}, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"tgdigest/internal/aliases"
 	"tgdigest/internal/config"
 	"tgdigest/internal/store"
 	"tgdigest/internal/tgclient"
@@ -582,7 +583,7 @@ func TestRunTargetsNarrationDedupeAndFailures(t *testing.T) {
 	if len(results) != 1 || results[0].NewPosts != 2 || results[0].SendersCached != 2 {
 		t.Errorf("results = %+v", results)
 	}
-	wantOut := "Fetching @socksfactory ...\n  @socksfactory: +2 new post(s) · senders: 2 resolved\n"
+	wantOut := "Fetching @socksfactory ...\n  @socksfactory: +2 new post(s) · senders: 2 resolved · aliases: 1\n"
 	if stdout != wantOut {
 		t.Errorf("stdout = %q, want %q", stdout, wantOut)
 	}
@@ -634,7 +635,7 @@ func TestRunTargetsDefaultToStoredChannels(t *testing.T) {
 	if len(results) != 1 || results[0].NewPosts != 0 {
 		t.Fatalf("default run = %+v", results)
 	}
-	if stdout != "Fetching @socksfactory ...\n  @socksfactory: +0 new post(s)\n" {
+	if stdout != "Fetching @socksfactory ...\n  @socksfactory: +0 new post(s) · aliases: 1\n" {
 		t.Errorf("stdout = %q", stdout)
 	}
 }
@@ -643,12 +644,119 @@ func TestRunTargetsBadSpecIsFatalBeforeAnyOutput(t *testing.T) {
 	st := newStore(t)
 	api := &fakeAPI{} // any RPC would be a fake failure; normalization must die first
 
-	stdout, _ := captureStd(t, func() {})
-	_, failures, err := FetchAll(context.Background(), api, st, settingsWith(0), []string{"@"})
-	if err == nil || !config.IsConfigError(err) || failures != 0 {
-		t.Errorf("bad spec = (%v, %d), want fatal ConfigError", err, failures)
+	var failures int
+	var runErr error
+	stdout, _ := captureStd(t, func() {
+		_, failures, runErr = FetchAll(context.Background(), api, st, settingsWith(0), []string{"@"})
+	})
+	if runErr == nil || !config.IsConfigError(runErr) || failures != 0 {
+		t.Errorf("bad spec = (%v, %d), want fatal ConfigError", runErr, failures)
 	}
 	if stdout != "" {
 		t.Errorf("narration leaked before validation: %q", stdout)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// alias fill hook (best-effort sibling of sender resolution)
+// ---------------------------------------------------------------------------
+
+// useChat installs the package's LLM seam for one test and restores it afterwards.
+func useChat(t *testing.T, fn aliases.ChatFunc) {
+	t.Helper()
+	old := chatFn
+	chatFn = fn
+	t.Cleanup(func() { chatFn = old })
+}
+
+// stubProbeChannel makes the numeric-spec channel probe (probe 2) hit for id with this title.
+func stubProbeChannel(f *fakeAPI, id int64, title string) {
+	f.chansFn = func(_ context.Context, req []tg.InputChannelClass) (tg.MessagesChatsClass, error) {
+		for _, c := range req {
+			if ic, ok := c.(*tg.InputChannel); ok && ic.ChannelID == id {
+				return &tg.MessagesChats{Chats: []tg.ChatClass{&tg.Channel{ID: id, Title: title, AccessHash: 7}}}, nil
+			}
+		}
+		return nil, errors.New("fake: unexpected channel probe")
+	}
+}
+
+func TestFillHookNamesUsernamelessChannel(t *testing.T) {
+	st := newStore(t)
+	api := &fakeAPI{}
+	stubProbeChannel(api, 555, "Nameless News") // numeric spec, no username on the wire
+	api.history = historyOf(msg(1, nil, nil))   // sender-free post: keeps this test about aliases
+
+	calls := 0
+	var content string
+	useChat(t, func(_ context.Context, _, c string) (string, error) {
+		calls++
+		content = c
+		return "ch-555=nameless_news\n", nil
+	})
+
+	var res Result
+	var runErr error
+	_, stderr := captureStd(t, func() {
+		res, runErr = FetchChannel(context.Background(), api, st, settingsWith(0), tgclient.ChannelSpec{Numeric: true, ID: 555})
+	})
+	if runErr != nil {
+		t.Fatalf("fetch: %v", runErr)
+	}
+	if res.AliasesFilled != 1 || calls != 1 {
+		t.Errorf("result = %+v (chat calls %d), want 1 alias from one batched call", res, calls)
+	}
+	if !strings.Contains(content, "ch-555\tNameless News") {
+		t.Errorf("prompt entity line missing:\n%s", content)
+	}
+	got, _ := st.ChannelAlias(555)
+	if got == nil || *got != "nameless_news" {
+		t.Errorf("stored alias = %v, want nameless_news", got)
+	}
+	if stderr != "" {
+		t.Errorf("unexpected stderr: %q", stderr)
+	}
+
+	// Steady state: the alias exists now => zero generation calls on re-fetch.
+	calls = 0
+	res2, err := FetchChannel(context.Background(), api, st, settingsWith(0), tgclient.ChannelSpec{Numeric: true, ID: 555})
+	if err != nil || res2.AliasesFilled != 0 || calls != 0 {
+		t.Errorf("steady state = %+v (calls %d, err %v), want 0/0", res2, calls, err)
+	}
+}
+
+func TestFillHookBrokenLLMWarnsButDownloadSurvives(t *testing.T) {
+	st := newStore(t)
+	api := &fakeAPI{}
+	stubProbeChannel(api, 555, "Nameless News")
+	api.history = historyOf(msg(1, nil, nil))
+
+	useChat(t, func(_ context.Context, _, _ string) (string, error) {
+		return "", errors.New("llama.cpp: connection refused")
+	})
+
+	var res Result
+	var runErr error
+	_, stderr := captureStd(t, func() {
+		res, runErr = FetchChannel(context.Background(), api, st, settingsWith(0), tgclient.ChannelSpec{Numeric: true, ID: 555})
+	})
+
+	if runErr != nil { // an unreachable LLM must never sink the download
+		t.Fatalf("fetch failed on broken alias fill: %v", runErr)
+	}
+	if res.NewPosts != 1 || res.AliasesFilled != 0 {
+		t.Errorf("result = %+v, want the post stored and no aliases counted", res)
+	}
+	for _, want := range []string{"aliases could not be generated", "connection refused", "--fill"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q: %q", want, stderr)
+		}
+	}
+	got, _ := st.ChannelAlias(555)
+	if got != nil {
+		t.Errorf("alias assigned despite LLM failure: %q", *got)
+	}
+	if len(postsOf(t, st, 555)) != 1 {
+		t.Error("posts must survive a failed alias fill")
 	}
 }
