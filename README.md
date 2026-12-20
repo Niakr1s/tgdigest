@@ -78,60 +78,62 @@ If Telegram is unreachable you get a clean `error: Could not reach Telegram — 
 
 ## Workflow
 
+Every command lives under its provider namespace (`telegram` today); cross-provider top-level commands come later, when there are providers to span.
+
 ```bash
 # one-time interactive login (prompts for phone number + code; session reused afterwards)
-tgdigest login
+tgdigest telegram login
 
 # FETCH — window import: the newest N posts per channel (N = --limit, else [digest].fetch_limit; 0 = unlimited).
 # Works on new and existing channels alike; re-running just re-syncs the same recent window.
-tgdigest fetch -c some_channel             # add or refresh one channel (@username, t.me link, or numeric id)
-tgdigest fetch -c other --limit 50         # newest 50 posts only
-tgdigest fetch                             # re-sync every stored channel's window
+tgdigest telegram fetch -c some_channel      # add or refresh one channel (@username, t.me link, or numeric id)
+tgdigest telegram fetch -c other --limit 50  # newest 50 posts only
+tgdigest telegram fetch                      # re-sync every stored channel's window
 
 # UPDATE — catch-up: everything missing since each channel's last sync, uncapped.
 # Run this as often as you like (cron-friendly); it's what keeps digests complete.
-tgdigest update                            # all stored channels
-tgdigest update -c some_channel            # or specific ones; unknown channels fail with a hint
+tgdigest telegram update                     # all stored channels
+tgdigest telegram update -c some_channel     # or specific ones; unknown channels fail with a hint
 
 # VIEW — read a channel's stored posts straight from SQLite, oldest first, to stdout.
 # Pure-DB: never fetches, never summarizes. Media-only posts are skipped (counted in the header).
-tgdigest view -c some_channel              # repeatable; plain text, pipe long output to `less`
-tgdigest view -c some_channel --markdown | glow -w 100 | less -R   # rendered Markdown (-M)
+tgdigest telegram view -c some_channel       # repeatable; plain text, pipe long output to `less`
+tgdigest telegram view -c some_channel --markdown | glow -w 100 | less -R   # rendered Markdown (-M)
 
 # summarize — time selectors COMBINE: each adds its days to one selection (overlaps dedupe).
 # Default output is one digest per selected day; --merged writes ONE rolling digest per channel:
 # out/<channel>_merged.md (fixed name, no date) — refresh it with -f whenever you like.
-tgdigest summarize --yesterday                 # yesterday in your local timezone
-tgdigest summarize --today                     # today so far (partial)
-tgdigest summarize --day 2026-12-18            # any specific past day
-tgdigest summarize --last-days 7               # one digest per day, last 7 complete days
-tgdigest summarize --from 2026-12-01 --to 2026-12-07   # explicit inclusive day range
-tgdigest summarize --last-week                 # the most recent complete Mon–Sun week (daily)
-tgdigest summarize --week 2026-W50 --merged    # that week into the rolling out/<channel>_merged.md
-tgdigest summarize --month 2026-11             # a specific completed calendar month
-tgdigest summarize --last-month                # the previous month (always complete)
+tgdigest telegram summarize --yesterday              # yesterday in your local timezone
+tgdigest telegram summarize --today                  # today so far (partial)
+tgdigest telegram summarize --day 2026-12-18         # any specific past day
+tgdigest telegram summarize --last-days 7            # one digest per day, last 7 complete days
+tgdigest telegram summarize --from 2026-12-01 --to 2026-12-07   # explicit inclusive day range
+tgdigest telegram summarize --last-week              # the most recent complete Mon–Sun week (daily)
+tgdigest telegram summarize --week 2026-W50 --merged # that week into the rolling out/<channel>_merged.md
+tgdigest telegram summarize --month 2026-11          # a specific completed calendar month
+tgdigest telegram summarize --last-month             # the previous month (always complete)
 
 # FORUM GROUPS — chats with "topics"/"subchats": list them, then target one topic instead of the mix
-tgdigest topics -c 2068969949                  # live listing + cached titles; stored channels only
-tgdigest summarize --yesterday -c 2068969949/10942   # digest a single forum topic (numeric id...)
-tgdigest view -c socks_factory/subscriptions          # ...or the topic's alias — see ALIASES below
+tgdigest telegram topics -c 2068969949               # live listing + cached titles; stored channels only
+tgdigest telegram summarize --yesterday -c 2068969949/10942   # digest a single forum topic (numeric id...)
+tgdigest telegram view -c socks_factory/subscriptions         # ...or the topic's alias — see ALIASES below
 
 # ALIASES — short names for specs: channels get their username, private chats/topics get an LLM-named token
-tgdigest aliases                               # list stored channels/topics and their aliases
-tgdigest aliases --fill                        # generate the missing ones (one batched LLM call)
-tgdigest view -c socks_factory                 # any stored alias works wherever @username/id does
+tgdigest telegram aliases                            # list stored channels/topics and their aliases
+tgdigest telegram aliases --fill                     # generate the missing ones (one batched LLM call)
+tgdigest telegram view -c socks_factory              # any stored alias works wherever @username/id does
 
 # what's stored, and how fresh?
-tgdigest channels
+tgdigest telegram channels
 
 # remove a channel you no longer care about (deletes its stored posts too)
-tgdigest channels --remove some_channel     # repeatable; @username, t.me link or numeric id
+tgdigest telegram channels --remove some_channel     # repeatable; @username, t.me link or numeric id
 ```
 
 - **`fetch` = window, `update` = catch-up.** `fetch` always grabs the newest N posts regardless of what's stored (idempotent re-sync, and the way you *add* channels). `update` pulls every post newer than a channel's bookmark with no cap — message ids are monotonic, so one successful update after a period ends guarantees that period is complete. Typical setup: cron runs `update` several times a day; `fetch -c new_channel` when adding channels.
 - **`view` just reads the database.** It prints stored text posts oldest-first, one blank line between them, full text with no truncation; media-only posts are skipped but counted in the header. Each post shows its author — plain mode as `[#id | author(<tg id>) | local timestamp]`, `-M`/`--markdown` as an `H1` channel header plus a bare `### <id>` heading and an italic author·timestamp line per post (the exact rendering digests append as their posts section — one shared renderer). Posts that reply to another message carry `→ #<target id>` right after the author in plain mode and a clickable anchor `→ [#<target>](#<target>)` on markdown surfaces (`-M`, digest tails), and forum thread roots never show either (a post replying to its own topic id is Telegram's bookkeeping link, not a conversation). The summarizer receives the same reply marker so it can recognize questions-and-answers within a stream. Post text passes through (Markdown already in a post renders as-is); on markdown surfaces bare `#<id>` mentions also become clickable in-file anchors pointing at each post's own heading. It never fetches and never calls the LLM, so it works offline and instantly; to see newer posts, run `update` first.
 - **Sender attribution is automatic and cheap.** Every downloaded post is stamped with its poster's peer id, and identities (username / display name / channel title) are resolved in batched `GetUsers` calls — only for senders never seen before, so repeat fetches cost zero extra RPCs. Identities are cached once and deliberately *not* refreshed: a renamed or deleted account keeps showing its originally-resolved name ("Deleted Account" included), which keeps attribution stable forever. Authors appear as `Username(<id>)` (e.g. `durov(777000)`) or `Display Name (<id>)`; unresolvable peers show `unknown(<id>)`, and posts stored before this feature (no sender recorded) simply render without an author segment — a window re-fetch (`fetch -c <channel>`, or `--limit 0` for full history) heals them in one pass. In broadcast channels every post is authored by the channel itself; that repetition is shown as-is and the summarizer is told not to read it as multiple speakers. Failed resolution only warns on stderr — the download succeeds, and the next fetch retries those ids.
-- **Import depth:** the window size of your *first* fetch decides how far back history goes for a channel — `update` only ever moves forward from the bookmark. Want a channel's full history? `tgdigest fetch -c some_channel --limit 0` (unlimited window), or `channels --remove` + re-fetch with a bigger limit.
+- **Import depth:** the window size of your *first* fetch decides how far back history goes for a channel — `update` only ever moves forward from the bookmark. Want a channel's full history? `tgdigest telegram fetch -c some_channel --limit 0` (unlimited window), or `channels --remove` + re-fetch with a bigger limit.
 - **No `-c` = every stored channel** (for fetch/update/summarize). Summarize time selectors compose: each adds its days to one union and at least one must be given — the CLI never guesses a default window. An unknown channel in `update` is a clean error, exit 2 — nothing is updated.
 - **Forum groups ("topics"/"subchats") need no setup.** When `fetch`/`update` downloads a group whose chats have topics enabled, every post is automatically stamped with its topic (resolved from reply chains — no extra scans per topic). Whole-group `view` and digest runs are **topic-grouped**: posts appear under one section per topic ordered by earliest post ("No topic" first for posts that belong to no thread), and the summarizer receives that grouping too, so it keeps threads distinct instead of blending them. There is no "general" pseudo-spec — unthreaded posts only appear in the whole-group output, as its leading section. `topics -c CHANNEL` lists a stored group's topics live (and caches their titles + aliases); `summarize/view -c CHANNEL/TOPIC_ID` or `-c CHANNEL/TOPIC_ALIAS` then scopes to one topic, writing/reading only that topic's posts (`out/<period>/<channel_alias>_t<topic_alias>_<period>.md` inside its day folder, falling back to `_t<topicid>` for topics without an alias). Topic ids are plain numbers from `topics`. Closed topics keep their history and stay digestible; non-forum channels are completely unaffected (flat chronological output, bit-for-bit as before). `fetch`, `update` and `channels --remove` work on whole channels only — a `/TOPIC…` suffix there is a clean error, exit 2.
 - **Summarize always catches up what it digests:** every target channel that still has a missing digest file gets one uncapped catch-up from Telegram before the LLM runs — once per channel, covering all selected days (message ids are monotonic, so one successful catch-up makes the whole window complete). A scope whose output file already exists is skipped outright with zero network calls; `-f`/`--force` regenerates and overwrites existing digests.
@@ -141,7 +143,7 @@ tgdigest channels --remove some_channel     # repeatable; @username, t.me link o
 - **Weeks and months are strict:** only *complete* ISO weeks (Mon–Sun) and calendar months can be summarized; an in-progress/future one is rejected with the date it ends on. Plain days stay permissive — `--today` is allowed (partial), but a future `--day`/range end is refused. All boundaries are local-timezone midnights (system timezone; timestamps in digests are shown local).
 - **Empty periods** print a message and write no file (exit 0). Posts without text (media-only) never reach the LLM.
 - **Channel specs:** `@username`, a `t.me/...` link, a numeric peer id — or any stored alias (below) — for channels, public and private groups alike (any chat your account is in). Group ids without usernames work too: plain numeric peer ids resolve as channel *or* basic-group peers automatically, and the `-100…` external supergroup form is accepted (`fetch -c=-100123456789` — equals-sign because argparse reads a leading dash as an option). `view`/`summarize` additionally accept `CHANNEL/TOPIC_ID` / `CHANNEL/TOPIC_ALIAS` for forum groups. DMs/bot chats are not supported.
-- **Aliases:** short, lowercase `[a-z0-9_]` spec names so you rarely need numbers or long usernames. Channels with a username always carry it as their alias; private groups and forum topics get a concise English name generated from their title by your local LLM — automatically after every `fetch`/`update` (best-effort: if the server is down, posts still import and a warning tells you to retry), or on demand with `tgdigest aliases --fill`. Aliases are globally unique per channel (topics: per group), validated in code against usernames/titles/existing aliases, and work everywhere specs do — including digest filenames (`out/2026-12-18/socks_factory_tsubscriptions_2026-12-18.md`). `tgdigest aliases` lists everything and what's still missing; fill never renames existing aliases. Numeric ids on progress lines and headers carry the alias right beside them (`id 1335406616 (socks_factory)`), so you rarely need to remember numbers.
+- **Aliases:** short, lowercase `[a-z0-9_]` spec names so you rarely need numbers or long usernames. Channels with a username always carry it as their alias; private groups and forum topics get a concise English name generated from their title by your local LLM — automatically after every `fetch`/`update` (best-effort: if the server is down, posts still import and a warning tells you to retry), or on demand with `tgdigest telegram aliases --fill`. Aliases are globally unique per channel (topics: per group), validated in code against usernames/titles/existing aliases, and work everywhere specs do — including digest filenames (`out/2026-12-18/socks_factory_tsubscriptions_2026-12-18.md`). `tgdigest telegram aliases` lists everything and what's still missing; fill never renames existing aliases. Numeric ids on progress lines and headers carry the alias right beside them (`id 1335406616 (socks_factory)`), so you rarely need to remember numbers.
 - **Removing channels:** `channels --remove` is atomic — every spec is validated first, so one unknown name removes *nothing* (clean error, exit 2). Removal deletes the channel's posts via SQLite cascade; digests already written in `out/` are kept as your artifacts. Re-adding a channel later starts fetching from scratch (window size per `fetch`).
 
 ## Notes & troubleshooting
@@ -159,7 +161,7 @@ tgdigest/
 ├── config.example.toml   # copy to ~/.config/tgdigest/config.toml (credentials live separately)
 ├── pyproject.toml
 └── tgdigest/
-    ├── cli.py            # CLI entry point (login / fetch / update / topics / view / summarize / aliases / channels)
+    ├── cli.py            # CLI entry point (provider namespaces — telegram login/fetch/update/topics/view/summarize/aliases/channels)
     ├── config.py         # TOML + env-var configuration
     ├── db.py             # SQLite schema, migrations, date-range queries, forum-topic + sender + alias caches
     ├── periods.py        # local-timezone period resolution (days, ISO weeks, completeness rules)

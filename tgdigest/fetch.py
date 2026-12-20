@@ -3,10 +3,10 @@
 The Bot API cannot read arbitrary channels, so tgdigest logs in with a regular
 account (api_id/api_hash from https://my.telegram.org). Two download modes:
 
-- window   (`tgdigest fetch`): the newest `fetch_limit` posts of each target channel —
+- window   (`tgdigest telegram fetch`): the newest `fetch_limit` posts of each target channel —
   whether it is stored already or not. Upserts dedupe, so re-runs are safe.
   `--limit 0` means an unlimited window (full history import).
-- catch-up (`tgdigest update`): every post newer than the channel's stored bookmark,
+- catch-up (`tgdigest telegram update`): every post newer than the channel's stored bookmark,
   uncapped. Message ids are monotonic, so one successful catch-up made at/after a
   period's end guarantees that period is complete — provided the channel's initial
   import reached back far enough (window depth decides that; see README).
@@ -64,7 +64,7 @@ def parse_channel_topic(spec: str) -> tuple[int | str, int | str | None]:
             raise ConfigError(
                 f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID or "
                 f"CHANNEL/TOPIC_ALIAS, where the topic part is a numeric id or an alias of "
-                f"[a-z0-9_] (2–40 chars); list a group's topics with `tgdigest topics -c CHANNEL`"
+                f"[a-z0-9_] (2–40 chars); list a group's topics with `tgdigest telegram topics -c CHANNEL`"
             )
         return chan_part, int(topic_part) if topic_part.isdigit() else tp
     return s, None
@@ -79,7 +79,7 @@ def reject_topic_suffixes(specs: list[str], command: str) -> None:
             raise ConfigError(
                 f"{command} works on whole channels — {raw!r} carries a /topic suffix. "
                 f"Topics are stored automatically with their channel; per-topic digests use "
-                f"`summarize -c CHANNEL/TOPIC_ID`"
+                f"`telegram summarize -c CHANNEL/TOPIC_ID`"
             )
 
 
@@ -458,7 +458,7 @@ def _fill_aliases(store: Store, settings: Settings, tg_id: int) -> tuple[int, st
     Deterministic username aliases need no LLM and always land; title-based ones (username-less
     channels, freshly enumerated topics) go through one batched call when anything is missing.
     Sibling of the sender-resolution contract: an unreachable LLM only warns — it never sinks a
-    download, and untouched NULLs simply retry on the next run or `tgdigest aliases --fill`.
+    download, and untouched NULLs simply retry on the next run or `tgdigest telegram aliases --fill`.
 
     Returns (total assigned this run, this channel's own alias name if one was just given) — the
     name feeds the result line; topic-only fills have no channel name and report None.
@@ -466,12 +466,12 @@ def _fill_aliases(store: Store, settings: Settings, tg_id: int) -> tuple[int, st
     try:
         report = fill_missing(store, settings, [tg_id])
     except Exception as exc:  # noqa: BLE001 — fill_missing is built not to raise; belt-and-braces anyway
-        print(f"warning: alias fill failed ({exc}) — run `tgdigest aliases --fill` later", file=sys.stderr)
+        print(f"warning: alias fill failed ({exc}) — run `tgdigest telegram aliases --fill` later", file=sys.stderr)
         return 0, None
     if report.llm_error:
         print(
             f"warning: aliases could not be generated ({report.llm_error}) — posts are stored fine; "
-            "retry later with `tgdigest aliases --fill`",
+            "retry later with `tgdigest telegram aliases --fill`",
             file=sys.stderr,
         )
     return report.channels_filled + report.topics_filled, report.channel_names.get(tg_id)
@@ -496,7 +496,7 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
     """Catch-up: every post newer than the channel's stored bookmark, uncapped.
 
     The channel must already be in the database; an unknown (or empty) channel is a
-    clean ConfigError pointing at `fetch`, never an implicit full-history pull.
+    clean ConfigError pointing at `telegram fetch`, never an implicit full-history pull.
     """
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
@@ -508,7 +508,7 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
         label = f"@{username}" if username else f"id {tg_id}{alias_suffix(store.channel_alias(tg_id))}"
         raise ConfigError(
             f"channel {label} has no stored posts — import a window first with "
-            f"`tgdigest fetch -c <spec>` (update only catches up channels you already have)"
+            f"`tgdigest telegram fetch -c <spec>` (update only catches up channels you already have)"
         )
 
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
@@ -557,7 +557,7 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
         if result.senders_cached:
             line += f" · senders: {result.senders_cached} resolved"
         # the old `· aliases: N` counter became actual names — channel aliases only (topics are
-        # skipped by design; they stay visible via `tgdigest aliases`). Steady-state and
+        # skipped by design; they stay visible via `tgdigest telegram aliases`). Steady-state and
         # topic-only fills simply print no segment.
         if not result.username and result.alias_name:
             line += f" · aliases filled: {result.alias_name}"

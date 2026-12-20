@@ -24,7 +24,7 @@ timeout_seconds = 180
 
 [digest]
 per_post_char_limit = 0          # 0 = off; >0 truncates very long posts before sending
-fetch_limit = 200                # window size for `tgdigest fetch` (newest N posts per channel; 0 = unlimited)
+fetch_limit = 200                # window size for `tgdigest telegram fetch` (newest N posts per channel; 0 = unlimited)
 
 [paths]
 # Every key is optional — ~ expands. Uncomment to override the built-in XDG defaults:

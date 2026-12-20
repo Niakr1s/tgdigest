@@ -12,11 +12,17 @@ server. Pipeline: Telethon fetch → SQLite → one LLM pass per channel per per
 .venv/bin/tgdigest --help                     # CLI entry point
 
 # manual verification (no automated test suite is committed; see Testing below)
-.venv/bin/tgdigest channels
-.venv/bin/tgdigest summarize --yesterday -c <channel>
+.venv/bin/tgdigest telegram channels
+.venv/bin/tgdigest telegram summarize --yesterday -c <channel>
 ```
 
-CLI surface: `login`, `fetch [-c SPEC]... [--limit N]` (window import),
+CLI surface — provider namespaces: every command is Telegram-specific today, so they all live under
+`tgdigest telegram ...`. Nested subparsers reuse dest="command" (argparse overwrites the group name
+with the leaf as parsing descends) while `set_defaults(provider=...)` stamps the provider next to it,
+so dispatch knows both — future namespaces (`board` …) can never collide on shared leaf names. The
+restructure was a clean cut: bare top-level forms are gone (argparse rejects them, exit 2); the top
+level keeps only --version/--config until cross-provider commands arrive. Within `telegram`:
+`login`, `fetch [-c SPEC]... [--limit N]` (window import),
 `update [-c SPEC]...` (uncapped catch-up of stored channels),
 `topics -c SPEC` (repeatable, required; live forum-topic listing + title cache, stored
 channels only — unknown spec is a clean error before any network work; lists each topic's
@@ -96,8 +102,8 @@ name, governed by exactly the same skip-if-exists/`-f` contract as daily files (
 selection must be contiguous (a gap is a clean error, never a silently widened window); which
 window it covers is stated in its header.
 7. **Textless posts stay in SQLite but never reach the LLM prompt.** Media-only posts are stored (they count in headers) but filtered before prompting.
-8. **Two download modes with distinct contracts — don't blur them.** `fetch` = *window*: always the newest N posts (`--limit`, else `[digest].fetch_limit`; 0 = unlimited) regardless of stored state; it's how channels get added, and re-runs are idempotent upserts. `update` = *catch-up*: everything newer than a channel's bookmark, uncapped, **stored channels only** — an unknown spec is a clean error pointing at `fetch -c`, never an implicit full-history pull. Summarize **catches up everything it digests**: a scope whose output file already exists is skipped outright — no fetch, no LLM call — unless `-f`/`--force` asks for regeneration (an existing digest is a user artifact; rule 9). Every remaining resolved known target gets an uncapped catch-up (never a window import), once per
-channel for the whole multi-day selection, before its digests are built, and the run narrates itself on stdout (`Period:`/`Periods:` opener, `Catching up …` phase lines from the fetch layer, then a flushed pre-LLM `[scope] N text post(s) — generating digest ...` line so long model calls are never silent); a target whose refresh fails is skipped with an error and its stored data is left undigested. Unknown specs are still never auto-imported (clean hint → `fetch -c`). The completeness invariant is what makes the blanket catch-up cheap to trust: ids are monotonic, so one successful *catch-up* at/after a period's end ⇒ that period complete — scoped by import depth (a channel's history starts at its first fetch window; full backfill = `fetch --limit 0` or remove + re-fetch). Don't weaken any of this (window stays an explicit import op; catch-ups are never capped).
+8. **Two download modes with distinct contracts — don't blur them.** `fetch` = *window*: always the newest N posts (`--limit`, else `[digest].fetch_limit`; 0 = unlimited) regardless of stored state; it's how channels get added, and re-runs are idempotent upserts. `update` = *catch-up*: everything newer than a channel's bookmark, uncapped, **stored channels only** — an unknown spec is a clean error pointing at `telegram fetch -c`, never an implicit full-history pull. Summarize **catches up everything it digests**: a scope whose output file already exists is skipped outright — no fetch, no LLM call — unless `-f`/`--force` asks for regeneration (an existing digest is a user artifact; rule 9). Every remaining resolved known target gets an uncapped catch-up (never a window import), once per
+channel for the whole multi-day selection, before its digests are built, and the run narrates itself on stdout (`Period:`/`Periods:` opener, `Catching up …` phase lines from the fetch layer, then a flushed pre-LLM `[scope] N text post(s) — generating digest ...` line so long model calls are never silent); a target whose refresh fails is skipped with an error and its stored data is left undigested. Unknown specs are still never auto-imported (clean hint → `telegram fetch -c`). The completeness invariant is what makes the blanket catch-up cheap to trust: ids are monotonic, so one successful *catch-up* at/after a period's end ⇒ that period complete — scoped by import depth (a channel's history starts at its first fetch window; full backfill = `telegram fetch --limit 0` or remove + re-fetch). Don't weaken any of this (window stays an explicit import op; catch-ups are never capped).
 9. **Deterministic, idempotent output.** `out/<period>/<channel>_YYYY-MM-DD.md` for days — one subdirectory per period label
 (split-mode labels are plain dates, so this reads as a folder per day; filenames keep their period suffix so they stay
 meaningful when copied out of the folder) — plus the rolling `<channel_alias>[_t<topic>]_merged.md` under `--merged`, which stays at the
@@ -145,7 +151,8 @@ default; missing-everywhere / bad --config / bad $TGDIGEST_CONFIG errors name th
 credentials-file loading with env-var precedence + world-readable warning + leftover-[telegram]
 api_id/api_hash migration error, owner-only session/DB hardening under a fake XDG home,
 unreachable-LLM/proxy error paths, LLM request shape (`max_tokens` omission), CLI
-end-to-end flows (always-on catch-up with stdout progress pins — Period line / phase lines /
+end-to-end flows (provider namespaces pinned — every command nested under `telegram` and the bare
+legacy forms rejected with argparse exit 2; always-on catch-up with stdout progress pins — Period line / phase lines /
 pre-LLM digest line, default-skip of existing digest files (no fetch/LLM, file untouched) + `-f` overwrite
 regeneration + mixed run fetching only the digested targets, multi-day split runs (one catch-up
 for the whole window, network-free backfill re-run over existing files) and the `--merged` rolling

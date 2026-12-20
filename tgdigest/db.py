@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS idx_posts_channel_date ON posts(channel_tg_id, date);
 
 -- Forum-topic metadata for group chats ("channels with subchats"). Titles are cached here so
--- digests/view stay pure-DB; populated by fetch (thread stamping) and `tgdigest topics`.
+-- digests/view stay pure-DB; populated by fetch (thread stamping) and `tgdigest telegram topics`.
 CREATE TABLE IF NOT EXISTS topics (
     tg_id       INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
     topic_id    INTEGER NOT NULL,           -- the anchor iter_messages(reply_to=...) accepts

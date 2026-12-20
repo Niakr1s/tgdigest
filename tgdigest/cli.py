@@ -1,4 +1,6 @@
-"""Command line interface: tgdigest login | fetch | update | topics | view | summarize | aliases | channels."""
+"""Command line interface — provider namespaces. Every command is Telegram-specific today and lives
+under `tgdigest telegram ...`; top-level cross-provider commands arrive later, when there are
+providers to span (dispatch carries the provider next to the leaf command)."""
 
 from __future__ import annotations
 
@@ -40,9 +42,22 @@ def _build_parser() -> argparse.ArgumentParser:
              "CHANNEL/TOPIC_ID or CHANNEL/TOPIC_ALIAS to digest a single forum topic",
     )
 
-    sub.add_parser("login", parents=[cfg], help="create or refresh the Telegram session")
+    # Provider namespace: every command is Telegram-specific today, so they all live under
+    # `tgdigest telegram ...`. The nested subparsers reuse dest="command" — argparse overwrites
+    # the group name with the leaf command as parsing descends — while set_defaults(provider=...)
+    # survives alongside it, so dispatch knows BOTH the provider and the leaf: future namespaces
+    # (board ...) can never collide on shared leaf names. Bare `telegram` exits 2 with usage; the
+    # old bare top-level forms are gone — a clean cut, no deprecation shims.
+    tg = sub.add_parser(
+        "telegram",
+        help="Telegram provider: login, fetch, update, topics, view, summarize, aliases, channels",
+    )
+    tg.set_defaults(provider="telegram")
+    tg_sub = tg.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    fetch = sub.add_parser(
+    tg_sub.add_parser("login", parents=[cfg], help="create or refresh the Telegram session")
+
+    fetch = tg_sub.add_parser(
         "fetch", parents=[common],
         help="window import: download the newest posts of each target channel into the database "
              "(size = --limit or [digest].fetch_limit; 0 = unlimited)",
@@ -50,23 +65,23 @@ def _build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("--limit", type=int, metavar="N",
                        help="how many newest posts per channel for this run (overrides [digest].fetch_limit; 0 = unlimited)")
 
-    sub.add_parser(
+    tg_sub.add_parser(
         "update", parents=[common],
         help="catch-up: download every post missing since each stored channel's last sync — uncapped. "
-             "Channels not in the database fail with a hint (use `fetch -c` to import them first)",
+             "Channels not in the database fail with a hint (use `telegram fetch -c` to import them first)",
     )
 
-    topics = sub.add_parser(
+    topics = tg_sub.add_parser(
         "topics", parents=[cfg],
         help="list a forum group's topics (subchats) live and cache their titles; "
-             "use an id or alias as in `summarize/view -c CHANNEL/TOPIC_ID` / `-c CHANNEL/TOPIC_ALIAS`",
+             "use an id or alias as in `telegram summarize/view -c CHANNEL/TOPIC_ID` / `-c CHANNEL/TOPIC_ALIAS`",
     )
     topics.add_argument(
         "-c", "--channel", action="append", required=True, metavar="SPEC",
         help="forum group to list (@username, t.me link or numeric id), repeatable; at least one required",
     )
 
-    view = sub.add_parser(
+    view = tg_sub.add_parser(
         "view", parents=[cfg],
         help="print a channel's stored text posts to stdout, oldest first "
              "(media-only posts are skipped but counted; read-only — never fetches)",
@@ -82,7 +97,7 @@ def _build_parser() -> argparse.ArgumentParser:
              "timestamp) for glow/less; post text is passed through verbatim, never escaped",
     )
 
-    summarize = sub.add_parser(
+    summarize = tg_sub.add_parser(
         "summarize", parents=[common],
         help="write Markdown digests for a selection of days; targets are caught up "
              "from Telegram before digesting. Time selectors combine — each adds its days to the "
@@ -113,7 +128,7 @@ def _build_parser() -> argparse.ArgumentParser:
              "(default: targets whose digest file is present are skipped)",
     )
 
-    al = sub.add_parser(
+    al = tg_sub.add_parser(
         "aliases", parents=[cfg],
         help="list stored channels/topics with their spec aliases; --fill generates the missing ones "
              "with the local LLM (username'd channels always get their username as alias)",
@@ -131,7 +146,7 @@ def _build_parser() -> argparse.ArgumentParser:
              "repeatable; default: everything stored. Channel-level only — no /TOPIC suffixes",
     )
 
-    ch = sub.add_parser(
+    ch = tg_sub.add_parser(
         "channels", parents=[cfg],
         help="list stored channels with post counts and freshness info; --remove deletes one",
     )
@@ -178,7 +193,7 @@ def _remove_channels(store: Store, specs: list[str]) -> None:
     if unknown:
         raise ConfigError(
             f"no such stored channel(s): {', '.join(sorted(set(unknown)))} — nothing removed "
-            "(see `tgdigest channels` for what is stored)"
+            "(see `tgdigest telegram channels` for what is stored)"
         )
     for tg_id, row in targets.items():
         store.remove_channel(tg_id)
@@ -189,13 +204,13 @@ def _remove_channels(store: Store, specs: list[str]) -> None:
 def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> int:
     """Channel inventory keyed by spec token: the stored alias when there is one (username'd
     channels always carry their lowercased username as alias — rule 15), else @username/tg<id>
-    as a typeable fallback. Titles live in `tgdigest aliases`, keeping this table compact."""
+    as a typeable fallback. Titles live in `tgdigest telegram aliases`, keeping this table compact."""
     with Store(settings.paths.db) as store:
         if remove_specs:
             _remove_channels(store, remove_specs)
         rows = store.list_channels()
     if not rows:
-        print("No channels stored yet. Add one with e.g.:  tgdigest fetch --channel some_channel")
+        print("No channels stored yet. Add one with e.g.:  tgdigest telegram fetch --channel some_channel")
         return 0
 
     def token(r) -> str:
@@ -211,7 +226,7 @@ def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> 
         print(f"{token(r):<{name_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
     missing = sum(1 for r in rows if not r["alias"])
     if missing:
-        print(f"\n{missing} channel(s) without an alias — generate with `tgdigest aliases --fill`.")
+        print(f"\n{missing} channel(s) without an alias — generate with `tgdigest telegram aliases --fill`.")
     return 0
 
 
@@ -241,7 +256,7 @@ def _cmd_aliases(settings: Settings, store: Store, specs: list[str] | None = Non
         if unknown:  # validate all first — a partial scope fills nothing at all
             raise ConfigError(
                 f"no such stored channel(s): {', '.join(sorted(set(unknown)))} — "
-                "(see `tgdigest channels` for what is stored)"
+                "(see `tgdigest telegram channels` for what is stored)"
             )
         scoped = ids
 
@@ -276,7 +291,7 @@ def _print_alias_listing(store: Store, rows: list) -> None:
     """Pure-DB alias listing: one row per channel (identity + alias + title), then each forum
     group's topics with the `CHANNEL/TOPIC_ALIAS` suffix they can be targeted with."""
     if not rows:
-        print("No channels stored yet. Add one with e.g.:  tgdigest fetch --channel some_channel")
+        print("No channels stored yet. Add one with e.g.:  tgdigest telegram fetch --channel some_channel")
         return
 
     def ident(r) -> str:
@@ -306,7 +321,7 @@ def _print_alias_listing(store: Store, rows: list) -> None:
             print(f"  {alias:<{tw}}{(t['title'] or '')[:60]}  #{t['topic_id']}")
 
     if missing:
-        print(f"\n{missing} entit(y/ies) without an alias — generate with `tgdigest aliases --fill`.")
+        print(f"\n{missing} entit(y/ies) without an alias — generate with `tgdigest telegram aliases --fill`.")
 
 
 def _with_limit(settings: Settings, limit: int | None) -> Settings:
@@ -367,7 +382,7 @@ async def _list_topics_async(settings: Settings, store: Store, specs: list[int |
                 chan_tok = store.channel_alias(int(entity.id)) or getattr(entity, "username", None) or str(entity.id)
                 example = min(topics, key=lambda t: (-counts.get(int(t.id), 0), int(t.id)))
                 topic_tok = talias.get(int(example.id)) or str(example.id)
-                print(f"  digest one with: summarize/view -c CHANNEL/TOPIC_ALIAS, e.g. -c {chan_tok}/{topic_tok}")
+                print(f"  digest one with: telegram summarize/view -c CHANNEL/TOPIC_ALIAS, e.g. -c {chan_tok}/{topic_tok}")
     finally:
         await client.disconnect()
     return 1 if failures else 0
@@ -381,7 +396,7 @@ def _cmd_topics(settings: Settings, store: Store, specs: list[str]) -> int:
     if unknown:
         raise ConfigError(
             f"not in the database: {', '.join(sorted(set(unknown)))} — nothing listed. "
-            "Import one first with `tgdigest fetch -c <spec>` (topics only lists stored channels)"
+            "Import one first with `tgdigest telegram fetch -c <spec>` (topics only lists stored channels)"
         )
     return asyncio.run(_list_topics_async(settings, store, targets))
 
@@ -444,7 +459,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         problems.extend(bad_topics)
         raise ConfigError(
             f"{'; '.join(problems)} — nothing shown. "
-            "Import one first with `tgdigest fetch -c <spec>`; topic aliases come from `tgdigest topics -c CHANNEL`"
+            "Import one first with `tgdigest telegram fetch -c <spec>`; topic aliases come from `tgdigest telegram topics -c CHANNEL`"
         )
 
     for (tg_id, tid), row in targets.items():
@@ -683,7 +698,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         except Exception as exc:  # noqa: BLE001 — e.g. missing credentials / proxy down; keep going with fresh channels
             print(
                 f"ERROR catching up {len(to_fetch)} channel(s): {exc} — check credentials/proxy "
-                "or run `tgdigest update`/`tgdigest fetch` first; unrefreshable channels will be skipped",
+                "or run `tgdigest telegram update`/`tgdigest telegram fetch` first; unrefreshable channels will be skipped",
                 file=sys.stderr,
             )
 
@@ -710,7 +725,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 spec_label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
                 print(
                     f"ERROR {spec_label}: not in the database — skipping. "
-                    f"Import it first with `tgdigest fetch -c {chan_spec}`",
+                    f"Import it first with `tgdigest telegram fetch -c {chan_spec}`",
                     file=sys.stderr,
                 )
                 continue
@@ -725,7 +740,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                         failures += 1
                         print(
                             f"ERROR {chan_spec}: no topic with alias {tslot!r} in that channel — skipping "
-                            f"(list topics and their aliases with `tgdigest topics -c {chan_spec}`)",
+                            f"(list topics and their aliases with `tgdigest telegram topics -c {chan_spec}`)",
                             file=sys.stderr,
                         )
                         continue
@@ -776,6 +791,18 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
 def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
+    # Provider dispatch: each namespace stamps its own `provider` via set_defaults while the leaf
+    # command overwrites args.command as parsing descends — both are known here. Only `telegram`
+    # exists today; future providers (board ...) add their own branch without touching this one,
+    # and same-named leaves across namespaces can never collide.
+    provider = getattr(args, "provider", None)
+    if provider == "telegram":
+        return _run_telegram(settings, args)
+    raise ConfigError(f"unknown provider {provider!r}")  # argparse guards this; defensive only
+
+
+def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
+    """Dispatch for the telegram namespace — args.command is the leaf name (login/fetch/...)."""
 
     if args.command == "channels":
         return _cmd_channels(settings, getattr(args, "remove", None))
@@ -788,7 +815,7 @@ def _run(args: argparse.Namespace) -> int:
         if args.command == "view":
             specs = getattr(args, "channel", None) or []
             if not specs:  # required=True normally guarantees this; belt-and-braces
-                raise ConfigError("no channel given — use `tgdigest view -c <spec>`")
+                raise ConfigError("no channel given — use `tgdigest telegram view -c <spec>`")
             return _cmd_view(store, specs, markdown=getattr(args, "markdown", False))
 
         if args.command == "topics":
@@ -804,7 +831,7 @@ def _run(args: argparse.Namespace) -> int:
             reject_topic_suffixes(getattr(args, "channel", None) or [], "fetch")  # window import is whole-channel
             settings = _with_limit(settings, getattr(args, "limit", None))
             if not getattr(args, "channel", None) and not store.list_channels():
-                print("No channels stored yet — add one with:  tgdigest fetch -c @username")
+                print("No channels stored yet — add one with:  tgdigest telegram fetch -c @username")
                 return 0
             _, failures = asyncio.run(_fetch_phase(settings, store, args.channel, mode="window"))
             print(f"Done: {failures} error(s).")
@@ -814,7 +841,7 @@ def _run(args: argparse.Namespace) -> int:
             specs = getattr(args, "channel", None) or []
             reject_topic_suffixes(specs, "update")  # catch-up is whole-channel
             if not specs and not store.list_channels():
-                print("No channels stored yet — nothing to update. Add one with:  tgdigest fetch -c @username")
+                print("No channels stored yet — nothing to update. Add one with:  tgdigest telegram fetch -c @username")
                 return 0
             if specs:
                 # Every spec must name a stored channel — checked before any network work; alias
@@ -823,7 +850,7 @@ def _run(args: argparse.Namespace) -> int:
                 if unknown:
                     raise ConfigError(
                         f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
-                        "Import one first with `tgdigest fetch -c <spec>` (update only catches up stored channels)"
+                        "Import one first with `tgdigest telegram fetch -c <spec>` (update only catches up stored channels)"
                     )
                 specs = targets
             _, failures = asyncio.run(_fetch_phase(settings, store, specs, mode="catchup"))

@@ -251,7 +251,7 @@ def fill_missing(
 
     def _reject(label: str, reason: str) -> None:
         report.invalid += 1
-        _warn(f"no alias for {label} ({reason}) — retry with `tgdigest aliases --fill`")
+        _warn(f"no alias for {label} ({reason}) — retry with `tgdigest telegram aliases --fill`")
 
     # Channels first: they draw from the global reservations and add their accepted names to them
     # before topics are checked, so a generated topic can never squat on a fresh channel name.
