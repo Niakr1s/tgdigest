@@ -14,6 +14,7 @@ from . import __version__
 from .aliases import alias_suffix
 from .config import ConfigError, Settings, load_settings
 from .db import Store
+from .boards import parse_board_spec
 from .fetch import (
     ConnectionFailedError,
     normalize_channel_spec,
@@ -21,6 +22,27 @@ from .fetch import (
     reject_topic_suffixes,
 )
 from .periods import LAST_DAYS_CAP, PeriodError, resolve_periods
+
+
+def _add_time_selectors(p: argparse.ArgumentParser) -> None:
+    """The shared time-selector surface of every `summarize` leaf (telegram + boards).
+
+    Each selector adds its days to one union (overlaps dedupe); at least one is required — enforced
+    by periods.resolve_periods, which reads the same dest names on either parser. Kept identical
+    across providers so period semantics can never drift between them."""
+    p.add_argument("--today", action="store_true", help="add today's posts (local time)")
+    p.add_argument("--yesterday", action="store_true", help="add yesterday's posts (local time)")
+    p.add_argument("--day", metavar="YYYY-MM-DD", help="add one specific day, e.g. 2026-12-18")
+    p.add_argument(
+        "--last-days", type=int, metavar="N",
+        help=f"add the last N complete days (yesterday back to today-N; 1–{LAST_DAYS_CAP})",
+    )
+    p.add_argument("--from", dest="range_from", metavar="YYYY-MM-DD", help="range start (pair with --to)")
+    p.add_argument("--to", dest="range_to", metavar="YYYY-MM-DD", help="range end, inclusive (pair with --from)")
+    p.add_argument("--last-week", action="store_true", help="add the most recent complete ISO week (Mon–Sun, local time)")
+    p.add_argument("--week", metavar="YYYY-Www", help="add a specific completed ISO week, year required, e.g. 2026-W50")
+    p.add_argument("--month", metavar="YYYY-MM", help="add a specific completed calendar month, e.g. 2026-11")
+    p.add_argument("--last-month", action="store_true", help="add the previous calendar month (always complete)")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -103,19 +125,7 @@ def _build_parser() -> argparse.ArgumentParser:
              "from Telegram before digesting. Time selectors combine — each adds its days to the "
              "selection, overlaps dedupe; at least one is required. Default: one digest per day",
     )
-    summarize.add_argument("--today", action="store_true", help="add today's posts (local time)")
-    summarize.add_argument("--yesterday", action="store_true", help="add yesterday's posts (local time)")
-    summarize.add_argument("--day", metavar="YYYY-MM-DD", help="add one specific day, e.g. 2026-12-18")
-    summarize.add_argument(
-        "--last-days", type=int, metavar="N",
-        help=f"add the last N complete days (yesterday back to today-N; 1–{LAST_DAYS_CAP})",
-    )
-    summarize.add_argument("--from", dest="range_from", metavar="YYYY-MM-DD", help="range start (pair with --to)")
-    summarize.add_argument("--to", dest="range_to", metavar="YYYY-MM-DD", help="range end, inclusive (pair with --from)")
-    summarize.add_argument("--last-week", action="store_true", help="add the most recent complete ISO week (Mon–Sun, local time)")
-    summarize.add_argument("--week", metavar="YYYY-Www", help="add a specific completed ISO week, year required, e.g. 2026-W50")
-    summarize.add_argument("--month", metavar="YYYY-MM", help="add a specific completed calendar month, e.g. 2026-11")
-    summarize.add_argument("--last-month", action="store_true", help="add the previous calendar month (always complete)")
+    _add_time_selectors(summarize)
     summarize.add_argument(
         "--merged", action="store_true",
         help="write ONE rolling digest per scope as <channel_alias>[_t<topic>]_merged.md instead of "
@@ -177,6 +187,56 @@ def _build_parser() -> argparse.ArgumentParser:
              "the filter is a case-insensitive regex matched against thread subjects. Individual "
              "threads (#<number>) cannot be targeted yet",
     )
+
+    bview = bd_sub.add_parser(
+        "view", parents=[cfg],
+        help="print a subscription's stored text posts to stdout, oldest first across the whole "
+             "thread series (file-only posts are skipped but counted; read-only — never fetches)",
+    )
+    bview.add_argument(
+        "-c", "--spec", action="append", required=True, dest="specs", metavar="SPEC",
+        help="subscription spec — stored alias or BOARD/SUBJECT-FILTER pair — repeatable; at least one required",
+    )
+    bview.add_argument(
+        "-M", "--markdown", action="store_true",
+        help="render as Markdown ('### <id>' post headings with italic timestamp, same shape digest "
+             "tails use) for glow/less; post text is passed through verbatim, never escaped",
+    )
+
+    bsum = bd_sub.add_parser(
+        "summarize", parents=[cfg],
+        help="write Markdown digests for a selection of days; subscriptions are synced from the "
+             "board before digesting. Time selectors combine — each adds its days to the selection, "
+             "overlaps dedupe; at least one is required. Default: one digest per day",
+    )
+    _add_time_selectors(bsum)
+    bsum.add_argument(
+        "--merged", action="store_true",
+        help="write ONE rolling digest per subscription as <alias>_merged.md instead of one file "
+             "per day (selection must be contiguous; fixed name with no date — the header shows "
+             "which window it covers, and -f refreshes an existing one)",
+    )
+    bsum.add_argument(
+        "-f", "--force", action="store_true",
+        help="regenerate digests even when the output file already exists "
+             "(default: subscriptions whose digest file is present are skipped)",
+    )
+    bsum.add_argument(
+        "-c", "--spec", action="append", dest="specs", metavar="SPEC",
+        help="subscription spec — stored alias or BOARD/SUBJECT-FILTER pair — repeatable; "
+             "default: every subscription stored in the database. Unknown specs are skipped with an error, never auto-subscribed",
+    )
+
+    bch = bd_sub.add_parser(
+        "channels", parents=[cfg],
+        help="list stored board subscriptions with post counts and freshness info; --remove deletes one",
+    )
+    bch.add_argument(
+        "--remove", action="append", metavar="SPEC", dest="remove",
+        help="delete a subscription together with its posts (repeatable). All specs are validated "
+             "first — an unknown spec removes nothing at all. Written digests in out/ are user "
+             "artifacts and are never touched",
+    )
     return parser
 
 
@@ -196,6 +256,18 @@ def _fmt_ts(value: str | None) -> str:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _print_period_opener(periods) -> None:
+    """The shared Period/Periods opener line for summarize runs (telegram + boards)."""
+    if len(periods) == 1:
+        print(f"Period: {periods[0].description}", flush=True)
+    else:
+        print(
+            f"Periods: {len(periods)} selected day(s): "
+            f"{periods[0].label} – {periods[-1].label}",
+            flush=True,
+        )
 
 
 def _remove_channels(store: Store, specs: list[str]) -> None:
@@ -648,14 +720,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     periods = resolve_periods(args)
     merged = bool(getattr(args, "merged", False))
-    if len(periods) == 1:
-        print(f"Period: {periods[0].description}", flush=True)
-    else:
-        print(
-            f"Periods: {len(periods)} selected day(s): "
-            f"{periods[0].label} – {periods[-1].label}",
-            flush=True,
-        )
+    _print_period_opener(periods)
     force = bool(getattr(args, "force", False))
     # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
     # The slot is a numeric topic id (int), an alias token (str), or None for whole-channel runs.
@@ -811,6 +876,272 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     return 1 if failures else 0
 
 
+# --- board commands -----------------------------------------------------------
+
+def _resolve_board_row(store: Store, raw: str):
+    """Resolve one board spec — a stored alias or a BOARD/SUBJECT-FILTER pair — to a row, or None.
+
+    The two accepted forms are unambiguous: aliases never contain '/', pairs always do. Garbage pair
+    syntax raises ConfigError from parse_board_spec (exit 2 before any work), exactly like subscribe;
+    a well-formed but unknown spec returns None for the caller to report leniently."""
+    s = str(raw).strip()
+    if "/" not in s:
+        return store.board_channel_by_alias(s.lower())
+    board, subject = parse_board_spec(s)  # ConfigError on malformed specs propagates (exit 2)
+    return store.find_board_channel(board, subject)
+
+
+def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> int:
+    """Print a subscription's stored posts to stdout — pure-DB, never touches the network.
+
+    Board sibling of `_cmd_view`: all specs are validated first (unknown → ConfigError before any
+    output), targets dedupe on channel id with insertion order preserved, and file-only posts (the
+    board analog of media-only) are skipped but counted in the header so nothing hides silently.
+    Plain mode prints `[#<post_num> | <local timestamp>]` entries — no author segment ever, because
+    2ch exposes no reliable authorship; markdown mode adds an H1 head and bare `### <id>` headings
+    with italic timestamps via the shared digest.posts_markdown renderer (rows shaped by
+    digest.board_post_rows). Blank lines inside one post collapse on every surface (render-time only)."""
+    from .digest import board_post_rows, post_line, posts_markdown
+
+    targets: dict[int, object] = {}  # channel_id -> row; insertion order preserved for output order
+    unknown: list[str] = []
+    for raw in specs:
+        row = _resolve_board_row(store, raw)  # ConfigError on garbage pair syntax propagates (exit 2)
+        if row is None:
+            unknown.append(str(raw).strip())
+        else:
+            targets.setdefault(int(row["id"]), row)
+    if unknown:
+        raise ConfigError(
+            f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing shown. "
+            "Subscribe one first with `tgdigest board subscribe -c BOARD/SUBJECT-FILTER`"
+        )
+
+    for row in targets.values():
+        cid = int(row["id"])
+        label = f"{row['alias']} ({row['board']}/{row['subject_filter']})"
+        rows = store.board_posts(cid)
+        kept = [r for r in rows if (r["text"] or "").strip()]
+        skipped = len(rows) - len(kept)
+
+        if not kept:
+            note = "no posts stored" if not rows else f"no text posts stored ({skipped} file-only)"
+            print(f"{label} — {note}")
+            print()
+            continue
+
+        head = f"{label} — {len(kept)} post(s), oldest first"
+        if skipped:
+            head += f" · {skipped} file-only skipped"
+
+        shaped = board_post_rows(kept)  # message_id = board-wide post num; no sender/reply keys
+        if markdown:
+            print(f"# {head}")
+            print(posts_markdown(shaped))  # bare-`### <id>` headings + italic timestamp lines; no separators
+        else:
+            # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
+            print(head)
+            print("\n\n".join(post_line(r, 0) for r in shaped))  # blank line between posts
+        print()
+    return 0
+
+
+def _cmd_board_channels(settings: Settings, remove_specs: list[str] | None = None) -> int:
+    """Subscription inventory keyed by spec form with post counts and freshness info.
+
+    Unlike Telegram channels a board subscription always carries its deterministic alias (assigned at
+    subscribe time, never NULL), so there is no fill-hint footer here. `--remove` validates ALL specs
+    before deleting anything — one unknown spec removes nothing at all — and relies on the posts FK
+    cascade; written digests in out/ are user artifacts and are never touched (rule 12)."""
+    with Store(settings.paths.db) as store:
+        rows = store.list_board_channels()
+        if remove_specs:
+            by_alias = {str(r["alias"]).lower(): r for r in rows}
+            pairs = {(r["board"], r["subject_filter"]): r for r in rows}
+            targets: dict[int, object] = {}  # channel_id -> enriched row (dedupes alias/pair duplicates)
+            unknown: list[str] = []
+            for raw in remove_specs:
+                s = str(raw).strip()
+                if "/" not in s:
+                    row = by_alias.get(s.lower())
+                else:
+                    board, subject = parse_board_spec(s)  # ConfigError on garbage (exit 2, nothing removed)
+                    row = pairs.get((board, subject))
+                if row is None:
+                    unknown.append(str(raw).strip())
+                else:
+                    targets[int(row["id"])] = row
+            if unknown:
+                raise ConfigError(
+                    f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing removed "
+                    "(see `tgdigest board channels` for what is stored)"
+                )
+            for cid, row in targets.items():
+                store.remove_board_channel(cid)  # posts cascade with the subscription (FK ON DELETE CASCADE)
+                print(
+                    f"Removed {row['board']}/{row['subject_filter']} (alias {row['alias']}) "
+                    f"— {row['post_count']} post(s)"
+                )
+            rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
+
+    if not rows:
+        print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -c 's/GNULinux thread'")
+        return 0
+
+    def spec(r) -> str:
+        return f"{r['board']}/{r['subject_filter']}"
+
+    alias_w = max(len(str(r["alias"])) for r in rows) + 2
+    spec_w = max(len(spec(r)) for r in rows) + 2
+    print(f"{'ALIAS':<{alias_w}} {'SPEC':<{spec_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
+    for r in rows:
+        latest = _fmt_ts(r["latest_post"])
+        fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
+        print(f"{str(r['alias']):<{alias_w}} {spec(r):<{spec_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
+    return 0
+
+
+async def _board_sync_phase(store: Store, rows) -> set[int]:
+    """One async catch-up phase for `board summarize` — client lifecycle mirrors subscribe's.
+
+    Each queued subscription gets exactly ONE sync pass covering the whole multi-day selection (ids
+    are monotonic per thread, so one successful pass after a period's end makes that period complete).
+    Per-subscription failures print ERROR lines and continue with the others — an unrefreshable
+    subscription is simply left out of `synced` and skipped at digest time rather than digested from
+    stale data. The client is closed in finally even when a pass fails."""
+    from . import boards as bdmod
+
+    try:
+        client = bdmod.create_board_client()
+    except ImportError as exc:  # api2ch missing despite the declared dependency — clean hint, no traceback
+        raise ConfigError(
+            f"the board provider needs the api2ch package ({exc}) — reinstall with `.venv/bin/python -m pip install -e .`"
+        ) from None
+    synced: set[int] = set()
+    try:
+        for row in rows:
+            try:
+                res = await bdmod.sync_board(client, store, row)
+            except Exception as exc:  # noqa: BLE001 — one bad subscription cannot abort the phase
+                print(
+                    f"ERROR syncing {row['board']}/{row['subject_filter']} ({row['alias']}): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            synced.add(int(row["id"]))
+            # Same phrasing as subscribe_boards' result lines, so board sync narration is uniform.
+            print(
+                f"  {res.alias}: adopted {len(res.adopted_threads)} thread(s), +{res.new_posts} post(s)",
+                flush=True,
+            )
+    finally:
+        await client.close()
+    return synced
+
+
+def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
+    """Resolve the day selection into periods, sync subscriptions that will actually be digested, then digest them.
+
+    Board sibling of `_run_summarize` with the same contracts: every selector contributes days to one
+    union; by default each selected day gets its own digest (chronological) under out/<label>/, and
+    `--merged` collapses a contiguous selection into ONE rolling `<alias>_merged.md` per subscription.
+    A scope whose output file already exists is skipped outright for that period — no sync, no LLM call —
+    unless `-f` asks for regeneration (an existing digest is a user artifact). Unlike Telegram there are
+    no topic slots and aliases never change after subscribe, so specs resolve in ONE pass: unknown ones
+    report ERROR lines immediately and count as failures (never auto-subscribed), known ones queue for
+    catch-up while ANY selected period still lacks their file. One successful uncapped sync per
+    subscription then covers the whole window; a subscription whose sync fails is skipped — summarizing
+    stale or partial data would be misleading."""
+    from .digest import board_output_path, summarize_board
+
+    periods = resolve_periods(args)
+    merged = bool(getattr(args, "merged", False))
+    _print_period_opener(periods)
+    force = bool(getattr(args, "force", False))
+
+    # Resolve ALL specs first (garbage syntax raises ConfigError → exit 2 before any work); targets
+    # dedupe on channel id so an alias and its pair form in one run collapse to a single scope.
+    candidates: list[object] = []
+    seen_ids: set[int] = set()
+    failures = 0
+    specs = getattr(args, "specs", None) or []
+    if specs:
+        for raw in specs:
+            row = _resolve_board_row(store, str(raw))
+            if row is None:
+                failures += 1
+                print(
+                    f"ERROR {str(raw).strip()}: not a stored board subscription — skipping. "
+                    "Subscribe it first with `tgdigest board subscribe -c BOARD/SUBJECT-FILTER`",
+                    file=sys.stderr,
+                )
+                continue
+            cid = int(row["id"])
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                candidates.append(row)
+    else:
+        candidates = list(store.list_board_channels())
+
+    # Skip gate: a subscription is caught up only while SOME selected period still lacks its digest
+    # file (multi-day backfill syncs once and digests only the missing days). Board aliases are fixed,
+    # so every path is definite here — no deferred resolution like Telegram's topic slots.
+    to_sync = []
+    for row in candidates:
+        if not force and all(
+            board_output_path(settings, str(row["alias"]), pe, merged=merged).exists() for pe in periods
+        ):
+            continue  # every selected day already digested — nothing to sync or regenerate
+        to_sync.append(row)
+
+    synced_ids: set[int] = set()
+    if to_sync:
+        print(f"Catching up {len(to_sync)} subscription(s) from the board before summarizing ...", flush=True)
+        try:
+            synced_ids = asyncio.run(_board_sync_phase(store, to_sync))
+        except Exception as exc:  # noqa: BLE001 — e.g. missing api2ch / mirror down; skip unrefreshable ones
+            print(
+                f"ERROR catching up {len(to_sync)} subscription(s) from the board: {exc} — "
+                "check network/mirror access; unrefreshable subscriptions will be skipped",
+                file=sys.stderr,
+            )
+    sync_queued = {int(r["id"]) for r in to_sync}
+
+    digested = 0
+    skipped = 0
+    for period in periods:  # chronological; split mode yields one period per selected day
+        for row in candidates:
+            cid = int(row["id"])
+            alias = str(row["alias"])
+            existing = board_output_path(settings, alias, period, merged=merged)
+            if not force and existing.exists():
+                skipped += 1
+                print(f"[{alias}] {existing} exists — skipping (-f to regenerate)", flush=True)
+                continue
+            if cid in sync_queued and cid not in synced_ids:
+                failures += 1
+                print(
+                    f"ERROR {alias}: needs a board sync before summarizing but it failed — skipping "
+                    "(re-run after fixing the mirror/network problem)",
+                    file=sys.stderr,
+                )
+                continue
+            try:
+                path = summarize_board(settings, store, row, period, merged=merged)
+                if path:
+                    digested += 1
+            except Exception as exc:  # noqa: BLE001 — keep going with other targets
+                failures += 1
+                print(f"ERROR digesting {alias}: {exc}", file=sys.stderr)
+
+    done = f"Done: {digested} digest(s) written"
+    if skipped:
+        done += f", {skipped} skipped (digest exists)"
+    print(done + f", {failures} error(s).")
+    return 1 if failures else 0
+
+
 def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
     # Provider dispatch: each namespace stamps its own `provider` via set_defaults while the leaf
@@ -885,11 +1216,11 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def _run_board(settings: Settings, args: argparse.Namespace) -> int:
-    """Dispatch for the board namespace — args.command is the leaf name (subscribe/...).
+    """Dispatch for the board namespace — args.command is the leaf name (subscribe/view/summarize/channels).
 
     Boards have no login counterpart (api2ch is an anonymous read API), and [telegram].proxy never
-    applies to board traffic; the api2ch client talks to public mirrors directly.
-    """
+    applies to board traffic; the api2ch client talks to public mirrors directly. Spec resolution,
+    skip gates and error shapes mirror the telegram leaves so both namespaces behave identically."""
     cmd = args.command
 
     if cmd == "subscribe":
@@ -899,7 +1230,18 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         print(f"Done: {len(results)} subscription(s) synced, {failures} error(s).")
         return 1 if failures else 0
 
-    raise ConfigError(f"unknown board command: {cmd!r}")  # argparse guards this; defensive only
+    if cmd == "channels":
+        # opens its own Store (like `telegram channels` — remove+list share one connection there too)
+        return _cmd_board_channels(settings, getattr(args, "remove", None))
+
+    if cmd == "view":
+        specs = getattr(args, "specs", None) or []
+        with Store(settings.paths.db) as store:
+            return _cmd_board_view(store, specs, markdown=getattr(args, "markdown", False))
+
+    # summarize (default command path — every leaf is explicitly dispatched above; this is the fall-through)
+    with Store(settings.paths.db) as store:
+        return _run_board_summarize(settings, store, args)
 
 
 async def _board_subscribe_async(store: Store, specs: list[str]):

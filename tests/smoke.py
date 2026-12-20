@@ -2883,8 +2883,12 @@ out_dir = "boards_out"
 credentials = "boards_creds.toml"    # absent — the board provider has no credentials; pinned so discovery stays honest
 """)
 
-# argparse guards: the namespace exists with `subscribe` only for now; every other leaf is exit 2, no config work
-for _argv in (["board"], ["board", "view"], ["board", "summarize", "--yesterday"]):
+# argparse guards: bare namespace invocations still exit 2 (COMMAND required), and view's -c is
+# required — leaf-without-specs dies in the parser before any command work. summarize now parses on
+# its own (the full leaf set landed with digest integration) — zero-selector rejection and real runs
+# are pinned end-to-end below, NOT here: this argv used to be an exit-2 pin back when the leaf
+# didn't exist, and pinning it as one now would execute a live summarize.
+for _argv in (["board"], ["board", "view"]):
     try:
         with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
             cli_mod.main(_argv)
@@ -2932,6 +2936,266 @@ print("PASS 2ch board fetch layer: spec parsing rejections (incl. escaped-hash f
       " cross-provider alias reservations, foreign-post attribution skip, raw_json best-effort fallback, adoption/rollover/watermark-as-is polling"
       " with boundary dedupe, dead-thread warn-and-skip vs strict propagation, subscribe atomicity/idempotency/rollback/zero-match store,"
       " CLI namespace end-to-end (exit codes, Done lines, client close lifecycle)")
+
+# --- board view/summarize/channels end-to-end through cli_mod.main ---------------------------------
+# Fresh board DB seeded directly so period windows are exact: MSK-local day 2026-12-15 spans
+# 2026-12-14T21:00Z .. 2026-12-15T21:00Z. One rollover-shaped history — thread 7 carries #101-#103,
+# thread 8 adopts mid-series with #104-#106; two file-only posts (the rule-7 board analog) sit among
+# them. A post dated a year earlier proves `view` has no period gating and renders oldest-first, and
+# seeds a second subscription (zero posts) for the empty-period/empty-listing branches.
+Path("boards_cli.db").unlink(missing_ok=True)
+bstore = Store(Path("boards_cli.db"))
+gnul_id = bstore.add_board_subscription("s", "GNULinux thread", "s_gnulinux_thread")
+other_id = bstore.add_board_subscription("s", "Other thread", "s_other")
+assert bstore.add_board_posts(gnul_id, [
+    (7, 100, "2025-01-01T00:00:00+00:00", "ancient noise", None),               # outside every window — view-only witness
+    (7, 101, "2026-12-15T09:30:00+00:00", "post one body", None),               # local 12:30 MSK
+    (7, 102, "2026-12-15T09:31:00+00:00", "", '{"type": "file"}'),              # file-only — counted, never rendered/prompted
+    (7, 103, "2026-12-15T10:00:00+00:00", "post three body", None),             # local 13:00 MSK
+    (8, 104, "2026-12-15T14:00:00+00:00", "rollover opener", None),             # local 17:00 MSK
+    (8, 105, "2026-12-15T14:30:00+00:00", "", '{"type": "file"}'),              # file-only
+    (8, 106, "2026-12-15T15:00:00+00:00", "post seven body", None),             # local 18:00 MSK
+]) == 7
+
+board_settings = load_settings("boardcfg.toml")
+
+
+def board_flags(**over):
+    base = {
+        "today": False, "yesterday": False, "day": None, "last_days": None,
+        "range_from": None, "range_to": None, "last_week": False, "week": None,
+        "month": None, "last_month": False, "merged": False,
+    }
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def run_board(*argv):
+    """One cli_mod.main invocation with stdout/stderr captured — the board-section workhorse.
+
+    --config goes last like every existing CLI pin here; the leaf-level cfg parser shares the
+    namespace, so the file is discovered identically wherever it sits."""
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        rc = cli_mod.main([*argv, "--config", "boardcfg.toml"])
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+real_board_chat = dg._chat
+real_board_factory = bmod.create_board_client
+board_stub_calls: list[tuple[str, str]] = []   # (system_prompt, user_content) of every stubbed LLM call
+
+
+def board_chat_stub(settings_, sys_p, user_c):
+    board_stub_calls.append((sys_p, user_c))
+    return "## Summary\n\n- stubbed board digest (#101)\n"   # cites #101 — linkification must survive into the file
+
+
+# ---- view: plain + markdown rendering (pure DB, never fetches) ------------------------------------
+rc_v, out_v, err_v = run_board("board", "view", "-c", "s_gnulinux_thread")
+assert rc_v == 0 and err_v == ""
+head_v = "s_gnulinux_thread (s/GNULinux thread) — 5 post(s), oldest first · 2 file-only skipped"
+assert out_v.splitlines()[0] == head_v, out_v.splitlines()[0]
+# Oldest-first across threads AND years: the 2025 witness leads, thread-8 posts trail.
+assert out_v.index("[#100 |") < out_v.index("[#101 |") < out_v.index("[#104 |")
+# Plain entries are `[#id | local ts]` — exactly two segments, never an author (2ch has no reliable one).
+assert "[#100 | 2025-01-01 03:00]" in out_v and "[#101 | 2026-12-15 12:30]" in out_v
+assert "post one body\n\n[#103" in out_v, "blank line between posts; file-only #102 silently absent from the flow"
+assert "unknown(" not in out_v and " → #" not in out_v
+
+rc_vm, out_vm, err_vm = run_board("board", "view", "-c", "s_gnulinux_thread", "-M")
+assert rc_vm == 0 and err_vm == ""
+assert out_vm.splitlines()[0] == "# " + head_v
+assert out_vm.count("### ") == 5                       # text posts only; no ### 102 / ### 105 headings
+assert "*2026-12-15 12:30*" in out_vm and "*2026-12-15 18:00*" in out_vm   # italic stamps, system-local, date-only (no author)
+assert "### 100" in out_vm                            # the year-old witness still renders
+
+# Zero-post subscription hits its own honest note; unknown spec is a clean exit-2 before any output.
+rc_ve, out_ve, _ = run_board("board", "view", "-c", "s_other")
+assert rc_ve == 0 and "s_other (s/Other thread) — no posts stored" in out_ve
+rc_vu, out_vu, err_vu = run_board("board", "view", "-c", "ghost")
+assert rc_vu == 2 and out_vu == "" and "no such stored board subscription(s)" in err_vu
+rc_vg, out_vg, _ = run_board("board", "view", "-c", "s/#101 thread")      # literal-thread anchor: parser rejects with guidance
+assert rc_vg == 2 and "#101" not in (out_vg or "")
+
+# ---- summarize: stubbed LLM + fake api2ch client; every scenario restores both in the finally ------
+try:
+    dg._chat = board_chat_stub
+
+    # --- happy path: one catch-up for the selection, exactly one LLM pass, file contract pinned -----
+    day_pe = resolve_periods(board_flags(day="2026-12-15"))[0]
+    daily_path = dg.board_output_path(board_settings, "s_gnulinux_thread", day_pe)
+    assert daily_path.name == "s_gnulinux_thread_2026-12-15.md" and daily_path.parent.name == "2026-12-15"
+
+    cli_s1 = SeriesClient()   # empty listing + no after_posts → sync adopts/polls nothing, stamps freshness
+    bmod.create_board_client = lambda: cli_s1
+    rc_s1, out_s1, err_s1 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
+    assert rc_s1 == 0 and err_s1 == ""
+    assert out_s1.startswith("Period: Tue 2026-12-15\n"), out_s1.splitlines()[0]      # shared opener, day description form
+    assert "Catching up 1 subscription(s) from the board before summarizing ..." in out_s1
+    assert "s_gnulinux_thread: adopted 0 thread(s), +0 post(s)" in out_s1             # subscribe-uniform narration
+    assert "[s_gnulinux_thread] 4 text post(s) — generating digest ..." in out_s1     # file-only posts filtered before the count
+    assert f"[s_gnulinux_thread] digest written to {daily_path}" in out_s1
+    assert daily_path.exists() and cli_s1.closed is True                              # client lifecycle closes even on success
+
+    assert len(board_stub_calls) == 1, "exactly one LLM pass per scope per period"
+    sys_p1, user_p1 = board_stub_calls[0]
+    # System prompt pins — nameless-conversation rules + the auto-language directive's series subject.
+    assert "2ch does not expose reliable authorship" in sys_p1 and "ONE continuing conversation" in sys_p1
+    assert "thread series' dominant language" in sys_p1, "auto language rule references the thread series"
+    # User content pins — alias header, two-segment post lines with local stamps, no author anywhere.
+    assert user_p1.startswith("Thread series: s_gnulinux_thread\nPosts (4), chronological:\n\n")
+    assert "[#101 | 2026-12-15 12:30]" in user_p1 and "[#106 | 2026-12-15 18:00]" in user_p1
+    assert "ancient noise" not in user_p1, "post outside the period never reaches the prompt"
+    assert '"type": "file"' not in user_p1 and " | unknown(" not in user_p1
+
+    content_s1 = daily_path.read_text(encoding="utf-8")
+    assert "# s_gnulinux_thread — digest" in content_s1
+    assert "- Board series: 2ch /s/ · threads matching `GNULinux thread` (all matching numbered threads, roll-overs included)" in content_s1
+    assert "- Posts in period: 6 (post ids 101–106), skipped 2 without text" in content_s1   # en-dash range; file-only counted
+    assert f"- Period: {day_pe.description} · times shown in" in content_s1
+    assert "[#101](#101)" in content_s1, "stubbed citation linkified to its own tail anchor (rule 9 board analog)"
+    assert "## Posts (4)" in content_s1 and content_s1.count("### ") == 4               # always-appended tail; headings only for text posts
+    assert "*2026-12-15 12:30*" in content_s1 and "*2026-12-15 18:00*" in content_s1
+    assert "ancient noise" not in content_s1 and "unknown(" not in content_s1
+    assert "Done: 1 digest(s) written, 0 error(s)." in out_s1          # Done line follows the per-scope write lines
+
+    # --- zero-post subscription: synced (file absent → queued), then an honest empty-period skip ----
+    cli_s2 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s2
+    rc_s2, out_s2, err_s2 = run_board("board", "summarize", "-c", "s_other", "--day", "2026-12-15")
+    assert rc_s2 == 0 and err_s2 == ""
+    assert "[s_other] no posts in period (Tue 2026-12-15)" in out_s2
+    assert not dg.board_output_path(board_settings, "s_other", day_pe).exists()
+    assert len(board_stub_calls) == 1, "empty period never reaches the LLM"
+    assert cli_s2.closed is True
+    assert "Done: 0 digest(s) written, 0 error(s)." in out_s2
+
+    # --- skip gate: every selected day's file exists → no factory touch at all, file untouched -----
+    before_gate = daily_path.read_text(encoding="utf-8")
+    gate_client = SeriesClient()
+    bmod.create_board_client = lambda: gate_client
+    rc_s3, out_s3, err_s3 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
+    assert rc_s3 == 0 and err_s3 == ""
+    assert gate_client.calls == [], "fully-skipped run never touches the board client factory"
+    assert len(board_stub_calls) == 1, "skipped scope makes no LLM call"
+    assert f"[s_gnulinux_thread] {daily_path} exists — skipping (-f to regenerate)" in out_s3
+    assert daily_path.read_text(encoding="utf-8") == before_gate, "existing digest is a user artifact — untouched"
+    assert "Done: 0 digest(s) written, 1 skipped (digest exists), 0 error(s)." in out_s3
+
+    # --- -f regenerates despite the existing file ---------------------------------------------------
+    cli_s4 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s4
+    rc_s4, out_s4, _ = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "-f")
+    assert rc_s4 == 0 and len(board_stub_calls) == 2 and daily_path.exists() and cli_s4.closed is True
+    assert "Done: 1 digest(s) written, 0 error(s)." in out_s4
+
+    # --- unknown spec never auto-subscribes: ERROR + exit 1; the known scope's file exists → gate skips it ----
+    factory_touches: list[int] = []
+    bmod.create_board_client = lambda: factory_touches.append(1)
+    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "-c", "ghost", "--day", "2026-12-15")
+    assert rc_s5 == 1 and factory_touches == [], f"unknown spec: zero network work anywhere in the run (rc={rc_s5}, touches={factory_touches})"
+    assert len(board_stub_calls) == 2
+    assert any("not a stored board subscription — skipping" in l for l in err_s5.splitlines())
+    assert "Done: 0 digest(s) written, 1 skipped (digest exists), 1 error(s)." in out_s5
+
+    # --- un-syncable subscription: ERROR line, exit 1, nothing digested from stale data -------------
+    daily_path.unlink()   # drop the artifact so the run must catch up again instead of skipping
+    boom_client = SeriesClient()
+    boom_client.listing_error = Api2chHTTPError("mirror unreachable", code=503)
+    bmod.create_board_client = lambda: boom_client
+    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
+    assert rc_s6 == 1 and boom_client.closed is True            # lifecycle closes even when the pass fails
+    assert any("ERROR syncing s/GNULinux thread (s_gnulinux_thread)" in l for l in err_s6.splitlines())
+    assert any("needs a board sync before summarizing but it failed" in l for l in err_s6.splitlines())
+    assert len(board_stub_calls) == 2, "failed sync: no LLM call"
+    assert not daily_path.exists() and "Done: 0 digest(s) written, 1 error(s)." in out_s6
+
+    # --- multi-day selection: ONE catch-up for the whole window, only the missing day digested ------
+    # Model "Dec 15 was digested by an earlier run": put its artifact back (contents irrelevant —
+    # the gate only checks existence), leaving Dec 14 missing so this run syncs once and digests one.
+    daily_path.parent.mkdir(parents=True, exist_ok=True)
+    daily_path.write_text("stale artifact — the skip gate only checks existence", encoding="utf-8")
+    bstore.add_board_posts(gnul_id, [(7, 107, "2026-12-14T20:59:00+00:00", "day-before body", None)])  # local 23:59 Dec 14
+    cli_s7 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s7
+    rc_m, out_m, err_m = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--from", "2026-12-14", "--to", "2026-12-15")
+    assert rc_m == 0 and err_m == ""
+    assert out_m.startswith("Periods: 2 selected day(s): 2026-12-14 – 2026-12-15\n")     # shared multi-period opener (en-dash)
+    sync_lines = [l for l in out_m.splitlines() if "adopted" in l]
+    assert len(sync_lines) == 1, f"exactly one catch-up narration line for the whole selection: {sync_lines}"
+    day_before_path = dg.board_output_path(board_settings, "s_gnulinux_thread", resolve_periods(board_flags(day="2026-12-14"))[0])
+    assert day_before_path.exists() and f"[s_gnulinux_thread] {daily_path} exists — skipping" in out_m
+    assert len(board_stub_calls) == 3, "only the missing day gets a digest pass"
+    sys_p7, user_p7 = board_stub_calls[2]
+    assert "[#107 | 2026-12-14 23:59]" in user_p7 and "post one body" not in user_p7   # window boundaries hold (half-open)
+    day_before_content = day_before_path.read_text(encoding="utf-8")
+    assert "day-before body" in day_before_content and "- Posts in period: 1 (post ids 107–107)" in day_before_content
+    assert cli_s7.closed is True
+    assert "Done: 1 digest(s) written, 1 skipped (digest exists), 0 error(s)." in out_m
+
+    # --- --merged rolling artifact at the out/ root; skip-if-exists + -f like daily files -----------
+    merged_path = dg.board_output_path(board_settings, "s_gnulinux_thread", day_pe, merged=True)
+    assert merged_path.name == "s_gnulinux_thread_merged.md" and merged_path.parent == board_settings.paths.out_dir
+    cli_s8 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s8
+    rc_mm, out_mm, err_mm = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
+    assert rc_mm == 0 and merged_path.exists() and cli_s8.closed is True
+    merged_content = merged_path.read_text(encoding="utf-8")
+    assert f"- Period: {day_pe.description}" in merged_content, "merged header states which window it covers"
+    assert "- Board series:" in merged_content and "## Posts (4)" in merged_content
+    assert len(board_stub_calls) == 4
+
+    gate_client2 = SeriesClient()
+    bmod.create_board_client = lambda: gate_client2
+    rc_mm2, out_mm2, _ = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
+    assert rc_mm2 == 0 and gate_client2.calls == [] and len(board_stub_calls) == 4
+    assert f"[s_gnulinux_thread] {merged_path} exists — skipping (-f to regenerate)" in out_mm2
+
+    # --- zero time selectors: clean exit-2 before any network/LLM work (shared selector contract) ----
+    rc_z, _, err_z = run_board("board", "summarize")
+    assert rc_z == 2 and err_z.startswith("error:")
+
+finally:
+    dg._chat = real_board_chat                                 # stub restored — later sections see the real call path again
+    bmod.create_board_client = real_board_factory              # same for the client factory, every time
+
+# ---- channels listing + atomic removal --------------------------------------------------------------
+rc_c, out_c, err_c = run_board("board", "channels")
+assert rc_c == 0 and err_c == ""
+c_lines = out_c.splitlines()
+header_idx = next(i for i, l in enumerate(c_lines) if l.startswith("ALIAS"))
+data_rows = [l for l in c_lines[header_idx + 1:] if l.strip()]
+assert len(data_rows) == 2                                     # both subscriptions listed (alias column leads every row)
+assert any(l.startswith("s_gnulinux_thread") and "GNULinux thread" in l for l in data_rows)
+assert any(l.startswith("s_other") for l in data_rows)
+
+# One unknown spec among a known one: nothing is removed at all (atomicity, board analog of rule 12).
+rc_r0, _, err_r0 = run_board("board", "channels", "--remove", "s_gnulinux_thread", "--remove", "ghost")
+assert rc_r0 == 2 and bstore.find_board_channel("s", "GNULinux thread") is not None
+
+rc_r1, out_r1, _ = run_board("board", "channels", "--remove", "s_other")
+assert rc_r1 == 0 and "Removed s/Other thread (alias s_other) — 0 post(s)" in out_r1
+assert bstore.find_board_channel("s", "Other thread") is None
+
+# Removing one subscription cascades only ITS posts; digests in out/ are user artifacts, never touched.
+assert len(bstore.board_posts(gnul_id)) == 8                   # the GNULinux history survives untouched
+for artifact in (daily_path, day_before_path, merged_path):
+    assert artifact.exists(), "written digests survive subscription removal"
+
+# Last subscription out → the empty-state listing branch; its artifacts still linger.
+rc_r2, _, _ = run_board("board", "channels", "--remove", "s_gnulinux_thread")
+assert rc_r2 == 0 and bstore.find_board_channel("s", "GNULinux thread") is None
+rc_c_empty, out_c_empty, _ = run_board("board", "channels")
+assert rc_c_empty == 0 and "No board subscriptions stored yet" in out_c_empty
+
+print("PASS board view/summarize/channels end-to-end: plain/-M rendering (file-only skipped+counted, oldest-first across threads/years,"
+      " two-segment no-author entries, italic local stamps), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins,"
+      " skip-gate zero-network pins, -f regeneration, unknown-spec leniency (ERROR + exit 1, never auto-subscribed), un-syncable ERROR path,"
+      " empty-period honest skip, merged rolling artifact at the out/ root, channels listing + atomic removal with cascade honesty and artifact survival")
+
+bstore.close()
+Path("boards_cli.db").unlink(missing_ok=True)
 
 store.close()
 print("ALL SMOKE TESTS PASSED")

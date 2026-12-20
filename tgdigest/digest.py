@@ -53,23 +53,68 @@ wants to know what happened. Rules:
 - Output only Markdown body text: no top-level title, no preamble."""
 
 
-def _summarize_system_prompt(language: str) -> str:
-    """The summarizer system prompt with its final rule pinned to the configured output language.
+BOARD_SUMMARIZE_SYSTEM_PROMPT = """\
+You are a news-digest assistant. You receive posts from one 2ch board thread series — a numbered
+discussion whose threads roll over into new ones as they age, so the stream may span several
+consecutive numbered threads. It is ONE continuing conversation, not separate topics: follow it
+chronologically and never treat a rollover as a change of subject. Each post is formatted as:
+
+[#<post_id> | <YYYY-MM-DD HH:MM local>]
+<post text>
+
+2ch does not expose reliable authorship — names are obscured and the same signature can belong to
+different users — so posts carry no author field; never invent, infer or attribute speakers. Post
+ids are board-wide numbers unique across the series.
+
+Write a concise Markdown digest for a reader who has not seen the thread series and wants to know
+what happened. Rules:
+- Group related posts under short thematic headings (## heading) or as bullets;
+  if the posts are unrelated one-liners, keep them as bullets grouped loosely by topic.
+- Lead with the most important items; be factual — do not invent anything that is
+  not in the posts.
+- Give each heading or bullet real substance, not just a label: state what actually
+  happened in the posts it covers — key facts, claims and decisions, naming people when
+  that matters — so a reader gets the gist without opening any citation. Keep each point
+  tight (a sentence or two); the full posts are appended below anyway.
+- Reference message ids sparingly in parentheses like (#123) so readers can locate
+  a post later; cite plain ids only — never write URLs yourself. Anchor links are
+  added to your citations programmatically afterwards, and every cited id has its
+  own `### <id>` heading in the posts section appended after your digest.
+- Never include a list of the posts: every post of the period is appended
+  programmatically after your digest anyway. Your output is thematic
+  headings and bullets only.
+- Ignore pure advertising/noise beyond at most one summary line.
+- Output only Markdown body text: no top-level title, no preamble."""
+
+
+def _language_rule(language: str, subject: str = "channel's") -> str:
+    """The language directive appended to every summarizer system prompt (telegram + boards).
 
     `"auto"` (the default, `[digest].language`) tells the model to match the majority language of
-    the posts — explicit beats hoping, and it holds for mixed-language channels too; an explicit
+    the posts — explicit beats hoping, and it holds for mixed-language streams too; an explicit
     natural-language name (`"russian"`, ...) asks for a translation into it. The stored value is
     untouched — only the embedded form is capitalized so `russian` reads as `Russian` mid-sentence.
+    `subject` names what the posts came from in the auto rule ("channel's" / "thread series'");
+    the default keeps the Telegram wording byte-identical to before boards existed.
     """
     lang = language.strip() or "auto"
     if lang.lower() == "auto":
-        rule = ("- Write in the same language as the majority of the posts above — match the "
-                "channel's dominant language, headings and bullets included.")
-    else:
-        name = lang[:1].upper() + lang[1:]
-        rule = (f"- Write the entire digest in {name}, translated from the posts — headings and "
-                "bullets included; proper nouns may stay original where no established translation exists.")
-    return SUMMARIZE_SYSTEM_PROMPT + "\n" + rule
+        return ("- Write in the same language as the majority of the posts above — match the "
+                f"{subject} dominant language, headings and bullets included.")
+    name = lang[:1].upper() + lang[1:]
+    return (f"- Write the entire digest in {name}, translated from the posts — headings and "
+            "bullets included; proper nouns may stay original where no established translation exists.")
+
+
+def _summarize_system_prompt(language: str) -> str:
+    """The Telegram summarizer system prompt with its final rule pinned to the output language."""
+    return SUMMARIZE_SYSTEM_PROMPT + "\n" + _language_rule(language)
+
+
+def _board_summarize_system_prompt(language: str) -> str:
+    """The board (2ch thread series) variant — same writing/substance/citation rules, no-author
+    data shape instead of channel authors and forum topics."""
+    return BOARD_SUMMARIZE_SYSTEM_PROMPT + "\n" + _language_rule(language, subject="thread series'")
 
 
 class DigestError(Exception):
@@ -488,4 +533,99 @@ def summarize_channel(
     path.write_text(text, encoding="utf-8")
 
     print(f"[{scope_label}] digest written to {path}")
+    return path
+
+
+# --- board provider: 2ch thread-series digests -------------------------------------------------------
+
+def board_post_rows(rows) -> list[dict]:
+    """Shape stored 2ch rows into the renderers' row contract — zero renderer surgery.
+
+    `post_num` (board-wide unique per series) flows in as `message_id`, so citations, `### <id>`
+    headings and anchor links are board post ids verbatim. The shaped dicts deliberately carry NO
+    sender/reply keys: `_row_sender_id`/`_display_reply` guard on key presence and drop the author
+    segment everywhere (rule 14's NULL-sender omission), which is exactly the nameless shape boards
+    need — 2ch exposes no reliable authorship. Rows arrive ordered by post_num (both source queries)."""
+    return [{"message_id": int(r["post_num"]), "date": r["date"], "text": r["text"] or ""} for r in rows]
+
+
+def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit: int) -> str:
+    """Board prompt body — the flat chronological shape of `_posts_user_content` with a series header.
+
+    Thread-series posts are ONE continuing conversation (rollovers included), so there is no topic
+    grouping and no author segment; post_line renders `[#<post_id> | <timestamp>]` per post."""
+    header = f"Thread series: {alias}\nPosts ({len(rows)}), chronological:\n\n"
+    return header + "\n\n".join(post_line(r, per_post_char_limit) for r in rows)
+
+
+def board_output_path(settings: Settings, alias: str, period: Period, *, merged: bool = False) -> Path:
+    """Resolve one subscription's digest file path — the shared gate/writer name source.
+
+    Board analog of `output_path`: daily files land under `out/<period.label>/<alias>_<label>.md`,
+    `--merged` scopes use the fixed rolling `<alias>_merged.md` at the out/ root. Unlike Telegram,
+    board aliases are NOT NULL and immutable after subscribe (deterministic slugs), so there is no
+    username/tg<id>/topic fallback chain — the alias IS the file part."""
+    name = f"{alias}_{'merged' if merged else period.label}.md"
+    directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
+    return directory / name
+
+
+def summarize_board(
+    settings: Settings, store: Store, row, period: Period, *, merged: bool = False
+) -> Path | None:
+    """Write a Markdown digest of one board subscription's posts within `period`.
+
+    Board sibling of `summarize_channel`, same contracts: header stats (post-id range from the
+    board-wide post nums, file-only posts counted-but-not-prompted per rule 7), summary body passed
+    through verbatim except citation linkification (`_md_links` — anchors point at each cited post's
+    own `### <id>` heading in the appended tail; no external URLs are ever generated), and the
+    always-appended `## Posts (<N>)` section rendered by the shared `posts_markdown` — rows shaped
+    via `board_post_rows`, so entries carry bare headings + italic timestamps with NO author segment.
+
+    The model prompt is the board system prompt (`_board_summarize_system_prompt`) with the same
+    `[digest].language` directive as Telegram; progress lines match the Telegram shape so both
+    namespaces narrate identically. Returns the written path (None when nothing could be digested)."""
+    alias = str(row["alias"])
+    rows = store.board_posts_in_range(int(row["id"]), period.start_utc.isoformat(), period.end_utc.isoformat())
+    if not rows:
+        print(f"[{alias}] no posts in period ({period.description})")
+        return None
+
+    kept = [r for r in rows if (r["text"] or "").strip()]  # file-only posts count in the header, never reach the prompt (rule 7)
+    skipped_empty = len(rows) - len(kept)
+    if not kept:
+        print(f"[{alias}] {len(rows)} post(s) in period, none with text — nothing to summarize")
+        return None
+
+    shaped = board_post_rows(kept)
+    print(f"[{alias}] {len(kept)} text post(s) — generating digest ...", flush=True)
+
+    body = _chat(
+        settings,
+        _board_summarize_system_prompt(settings.digest.language),
+        _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit),
+    )
+    # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file
+    # anchors; invented/out-of-period refs stay inert rather than bare. Deterministic — tails never
+    # depend on which ids the model cited.
+    body = _md_links(body)
+
+    run_now = dt.datetime.now().astimezone()  # system-local stamp, like every other timestamp surface
+    header = (
+        f"# {alias} — digest\n\n"
+        f"- Board series: 2ch /{row['board']}/ · threads matching `{row['subject_filter']}` "
+        "(all matching numbered threads, roll-overs included)\n"
+        f"- Posts in period: {len(rows)} (post ids {shaped[0]['message_id']}–{shaped[-1]['message_id']})"
+        + (f", skipped {skipped_empty} without text" if skipped_empty else "")
+        + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
+        f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
+    )
+    posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped)
+    text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
+
+    path = board_output_path(settings, alias, period, merged=merged)
+    path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
+    path.write_text(text, encoding="utf-8")
+
+    print(f"[{alias}] digest written to {path}")
     return path

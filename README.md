@@ -78,7 +78,7 @@ If Telegram is unreachable you get a clean `error: Could not reach Telegram — 
 
 ## Workflow
 
-Every command lives under its provider namespace — `telegram` for channels and `board` for 2ch thread series (subscribe only so far); cross-provider top-level commands come later, when there are providers to span.
+Every command lives under its provider namespace — `telegram` for channels and `board` for 2ch thread series (`subscribe`/`view`/`summarize`/`channels`); cross-provider top-level commands come later, when there are providers to span.
 
 ```bash
 # one-time interactive login (prompts for phone number + code; session reused afterwards)
@@ -131,8 +131,11 @@ tgdigest telegram channels --remove some_channel     # repeatable; @username, t.
 
 # BOARDS (2ch) — subscribe to a numbered-thread SERIES: one board + subject filter (case-insensitive regex).
 # Every matching thread — including future roll-overs — belongs to this single scope and is adopted by later syncs.
-# Anonymous read API: no login, no credentials, no proxy. Digesting boards lands in a follow-up; today subscribe imports and keeps the series current.
+# Anonymous read API: no login, no credentials, no proxy. Boards have their own view/summarize/channels just like Telegram.
 tgdigest board subscribe -c 's/GNULinux thread'      # quote it — titles contain spaces; repeatable
+tgdigest board view -c s_gnulinux_thread             # stored posts oldest first (file-only skipped but counted)
+tgdigest board summarize --yesterday                 # syncs the series, then digests it like any channel
+tgdigest board channels                              # inventory; --remove deletes a subscription + its posts
 ```
 
 - **`fetch` = window, `update` = catch-up.** `fetch` always grabs the newest N posts regardless of what's stored (idempotent re-sync, and the way you *add* channels). `update` pulls every post newer than a channel's bookmark with no cap — message ids are monotonic, so one successful update after a period ends guarantees that period is complete. Typical setup: cron runs `update` several times a day; `fetch -c new_channel` when adding channels.
@@ -150,6 +153,7 @@ tgdigest board subscribe -c 's/GNULinux thread'      # quote it — titles conta
 - **Channel specs:** `@username`, a `t.me/...` link, a numeric peer id — or any stored alias (below) — for channels, public and private groups alike (any chat your account is in). Group ids without usernames work too: plain numeric peer ids resolve as channel *or* basic-group peers automatically, and the `-100…` external supergroup form is accepted (`fetch -c=-100123456789` — equals-sign because argparse reads a leading dash as an option). `view`/`summarize` additionally accept `CHANNEL/TOPIC_ID` / `CHANNEL/TOPIC_ALIAS` for forum groups. DMs/bot chats are not supported.
 - **Aliases:** short, lowercase `[a-z0-9_]` spec names so you rarely need numbers or long usernames. Channels with a username always carry it as their alias; private groups and forum topics get a concise English name generated from their title by your local LLM — automatically after every `fetch`/`update` (best-effort: if the server is down, posts still import and a warning tells you to retry), or on demand with `tgdigest telegram aliases --fill`. Aliases are globally unique per channel (topics: per group), validated in code against usernames/titles/existing aliases, and work everywhere specs do — including digest filenames (`out/2026-12-18/socks_factory_tsubscriptions_2026-12-18.md`). `tgdigest telegram aliases` lists everything and what's still missing; fill never renames existing aliases. Numeric ids on progress lines and headers carry the alias right beside them (`id 1335406616 (socks_factory)`), so you rarely need to remember numbers.
 - **Removing channels:** `channels --remove` is atomic — every spec is validated first, so one unknown name removes *nothing* (clean error, exit 2). Removal deletes the channel's posts via SQLite cascade; digests already written in `out/` are kept as your artifacts. Re-adding a channel later starts fetching from scratch (window size per `fetch`).
+- **Board series behave like channels once subscribed.** A thread-series subscription is one accumulating scope: every numbered thread matching the filter — including roll-overs adopted by later syncs — feeds the same digest stream, and the summarizer is told it's ONE continuing conversation, not separate topics. 2ch hides reliable authorship, so board posts carry **no author segment anywhere** (prompt lines are `[#id | timestamp]`); file-only posts are stored and counted but never prompted, exactly like media-only Telegram posts. Digest files follow the same contract — `out/<period>/<alias>_<period>.md`, or `<alias>_merged.md` at the out/ root with `--merged` — where `<alias>` is the deterministic subscribe-time slug (`s_gnulinux_thread`). Board aliases need no LLM: they're derived from board + filter, so `telegram aliases --fill` stays a Telegram-only concern. Sync happens before digesting (one catch-up per subscription for the whole selected window); an un-syncable series is skipped with an error rather than digested from stale data, and unknown specs are never auto-subscribed.
 
 ## Notes & troubleshooting
 
@@ -166,12 +170,12 @@ tgdigest/
 ├── config.example.toml   # copy to ~/.config/tgdigest/config.toml (credentials live separately)
 ├── pyproject.toml
 └── tgdigest/
-    ├── cli.py            # CLI entry point (provider namespaces — telegram login/fetch/update/topics/view/summarize/aliases/channels; board subscribe)
+    ├── cli.py            # CLI entry point (provider namespaces — telegram login/fetch/update/topics/view/summarize/aliases/channels; board subscribe/view/summarize/channels)
     ├── config.py         # TOML + env-var configuration
     ├── db.py             # SQLite schema, migrations, date-range queries, forum-topic + sender + alias caches, board storage
     ├── periods.py        # local-timezone period resolution (days, ISO weeks, completeness rules)
     ├── fetch.py          # Telethon downloader: window import (`fetch`) + uncapped catch-up (`update`), topic stamping, sender resolution
     ├── boards.py         # api2ch board sync: thread-series subscriptions, rollover adoption, watermark polling
     ├── aliases.py        # channel/topic spec aliases: deterministic username form + batched LLM naming from titles
-    └── digest.py         # LLM call, Markdown output per period
+    └── digest.py         # LLM call + Markdown output per period — telegram channels and board thread series
 ```
