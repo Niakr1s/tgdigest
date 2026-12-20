@@ -3,7 +3,10 @@
 A subscription tracks one board plus a subject filter: every numbered thread whose title matches
 the (case-insensitive) regex belongs to that ONE digest scope, so perекат roll-overs need no extra
 machinery — a new matching thread number is simply discovered and adopted by the next sync, while
-older threads keep being polled past their watermarks.
+active older threads keep being polled past their watermarks. Threads that vanish from listings
+freeze (stored history stays fully digestible but they are never polled again) and reactivate if
+they ever reappear; freeze keys off LISTING MEMBERSHIP by thread number, not regex re-matching — a
+tracked thread whose title drifts away from the filter keeps polling.
 
 Contract notes (verified against api2ch 2.1 docs/source):
 
@@ -36,12 +39,6 @@ from .db import Store
 # Board code as api2ch accepts it on the wire ([a-z0-9_]+); specs are normalized to lowercase.
 _BOARD_RE = re.compile(r"[a-z0-9_]+")
 
-# A literal "#<digit>" anywhere in a spec means per-thread targeting — deferred, clean error.
-# Escaped forms like r"\#\d+" (backslash before the hash) do NOT match: those are legitimate
-# regex filters for numbered thread titles, not thread anchors.
-_THREAD_ANCHOR_RE = re.compile(r"#\d")
-
-
 @dataclass
 class BoardSyncResult:
     """Outcome of one sync pass over a board subscription (initial or catch-up — same code path)."""
@@ -51,7 +48,9 @@ class BoardSyncResult:
     subject_filter: str
     alias: str
     matched_threads: int = 0                            # distinct matching numbered threads in this listing
-    adopted_threads: list[int] = field(default_factory=list)  # newly adopted (previously unstored) nums, ascending
+    adopted_threads: list[int] = field(default_factory=list)  # lifecycle rows created this pass (previously untracked matches), ascending
+    deactivated: list[int] = field(default_factory=list)      # tracked threads absent from the listing → frozen history, ascending
+    reactivated: list[int] = field(default_factory=list)      # previously-frozen threads seen back in the listing → polling resumes, ascending
     new_posts: int = 0
 
 
@@ -62,8 +61,9 @@ def parse_board_spec(spec: object) -> tuple[str, str]:
     titles containing slashes survive intact; everything after it becomes the filter, stored as-is
     apart from surrounding whitespace (no case folding, no sanitizing — the regex content is the
     user's verbatim). Garbage inputs are clean ConfigErrors (exit 2) before any network or storage
-    work: missing separator, empty parts, illegal board code, a literal #<number> thread anchor
-    (per-thread specs are deferred), or a filter that does not compile as a regex.
+    work: missing separator, empty parts, illegal board code, or a filter that does not compile
+    as a regex. A "#" anywhere is ordinary regex text — there is no per-thread anchoring syntax at
+    all; matching threads are adopted automatically, which is the whole point of series specs.
     """
     s = str(spec).strip()
     if "/" not in s:
@@ -82,12 +82,6 @@ def parse_board_spec(spec: object) -> tuple[str, str]:
         raise ConfigError(
             f"invalid board code {board!r} in spec {spec!r} — boards are [a-z0-9_] tokens "
             "like 's', 'wrk' or 'ai'"
-        )
-    if _THREAD_ANCHOR_RE.search(s):
-        raise ConfigError(
-            f"{spec!r} targets a single thread (#<number>) — per-thread specs are not supported yet. "
-            "Subscribe to the whole series instead (e.g. 's/GNULinux thread'); every matching numbered "
-            "thread is adopted automatically."
         )
     try:
         re.compile(subject)  # syntax check only; sync-time compiles add re.IGNORECASE
@@ -156,6 +150,19 @@ def _iso_utc(epoch: int) -> str:
     return dt.datetime.fromtimestamp(int(epoch), tz=dt.timezone.utc).isoformat()
 
 
+def _summary_meta(summary) -> tuple[str, str]:
+    """(subject, OP-time ISO-UTC) from a live listing summary — cached verbatim into board_threads.
+
+    ThreadSummary.timestamp is the thread's creation epoch; an empty subject falls through to
+    adopt_board_thread's COALESCE guard (a blank title in one pass never erases an already-cached
+    name). Duck-typed getattr keeps fake clients honest without a protocol class.
+    """
+    subject = str(getattr(summary, "subject", "") or "")
+    ts = getattr(summary, "timestamp", None)
+    created = _iso_utc(ts) if ts is not None else dt.datetime.now(dt.timezone.utc).isoformat()
+    return subject, created
+
+
 def _post_items(posts, expected_owner: int) -> list[tuple[int, int, str, str, str | None]]:
     """Shape api2ch Post objects into board_posts insert tuples for ONE numbered thread.
 
@@ -197,20 +204,32 @@ def _is_dead_thread(exc: BaseException) -> bool:
 
 
 async def sync_board(client, store: Store, row) -> BoardSyncResult:
-    """One catch-up / initial-sync pass over a stored subscription.
+    """One lifecycle-aware catch-up / initial-sync pass over a stored subscription.
 
-    1. list the board and collect the distinct matching numbered threads (case-insensitive regex
-       search against each summary's subject);
-    2. adopt every matching thread not yet stored — full `thread()` fetch; vanished threads
-       warn-and-skip so one dead rollover cannot sink the run;
-    3. poll each previously stored thread via `posts_after(board, thread, watermark)` — the stored
-       watermark is passed AS-IS: the cursor is inclusive and INSERT OR IGNORE dedupes any
-       re-delivered boundary post, which keeps this safe whether or not a future mirror tightens
-       scoping; foreign-owner posts are skipped by _post_items' attribution rule;
-    4. stamp last_fetched_at even when nothing new arrived — same freshness contract as Telegram.
+    Listing membership decides everything — listed ⇒ active:
+
+    1. list the board and collect every numbered thread's summary, deduped by num (listings can
+       repeat entries); the subset whose subject matches the regex is what gets adopted;
+    2. adopt every MATCHING thread not yet tracked as ACTIVE with a full `thread()` fetch — all of
+       its available posts — caching listing metadata (subject + OP time) into board_threads;
+       vanished threads warn-and-skip so one dead rollover cannot sink the run, and get no lifecycle
+       row at all (there is nothing to freeze later);
+    3. tracked threads still in the listing stay active: cached subject/OP time refresh from their
+       summary (a reappearing frozen thread is reactivated here), then poll via
+       `posts_after(board, thread, watermark)` — the stored watermark is passed AS-IS: the cursor is
+       inclusive and INSERT OR IGNORE dedupes any re-delivered boundary post; foreign-owner posts
+       are skipped by _post_items' attribution rule. A tracked thread without a watermark (empty or
+       all-foreign first fetch) gets a full-thread top-up instead of an impossible poll. Freeze keys
+       off listing MEMBERSHIP by number, not regex re-matching: a tracked thread whose title drifts
+       away from the filter is still polled;
+    4. tracked threads ABSENT from the listing are deactivated — frozen: never polled again (zero
+       network work for them on later passes), stored history stays fully digestible;
+    5. stamp last_fetched_at even when nothing new arrived — same freshness contract as Telegram.
 
     A failure of the listing itself propagates to the caller (per-subscription ERROR line and, for
-    subscribe, a rollback); per-thread failures are tolerated inside the pass.
+    subscribe, a rollback); per-thread failures are tolerated inside the pass. Note that a
+    successful but EMPTY listing freezes everything it tracks — membership absence is the only
+    freeze signal, which is exactly what listed ⇒ active promises.
     """
     board = str(row["board"])
     cid = int(row["id"])
@@ -218,36 +237,67 @@ async def sync_board(client, store: Store, row) -> BoardSyncResult:
     pattern = re.compile(subject_filter, re.IGNORECASE)  # validated at parse/insert time
 
     listing = await client.threads(board)
+    summaries: dict[int, object] = {}  # {thread_num: first-seen summary} — dedupes repeated entries by construction
     matched: set[int] = set()
     for summary in getattr(listing, "threads", None) or []:
         num = int(summary.num)
+        if num not in summaries:
+            summaries[num] = summary
         if pattern.search(str(getattr(summary, "subject", "") or "")):
-            matched.add(num)  # a set dedupes repeated listing entries by construction
+            matched.add(num)
 
-    tracked = store.board_thread_watermarks(cid)  # {thread_num: MAX(post_num)} — pure derivation
+    tracked = store.board_thread_watermarks(cid)  # {thread_num: MAX(post_num)} — pure derivation from posts
+    lifecycle = {int(r["thread_num"]): r for r in store.list_board_threads(cid)}  # includes inactive; pass-start snapshot
 
     adopted: list[int] = []
+    deactivated: list[int] = []
+    reactivated: list[int] = []
     new_posts = 0
-    for num in sorted(matched - set(tracked)):  # ascending adoption keeps output deterministic
+
+    # -- adopt every matching thread not yet tracked, ascending (deterministic output) --------
+    for num in sorted(matched - set(lifecycle)):
         try:
             resp = await client.thread(board, num)
         except Exception as exc:  # noqa: BLE001 — dead threads are tolerated, everything else surfaces
             if _is_dead_thread(exc):
                 print(
                     f"warning: thread #{num} on board {board} is gone ({exc}) — skipped; "
-                    "stored history kept",
+                    "no lifecycle row stored",
                     file=sys.stderr,
                     flush=True,
                 )
                 continue
             raise
         new_posts += store.add_board_posts(cid, _post_items(resp.posts, num))
+        subject, created = _summary_meta(summaries[num])
+        store.adopt_board_thread(cid, num, subject, created)  # active=1: listed ⇒ polled from now on
         adopted.append(num)
 
-    for tnum in sorted(tracked):
-        wm = tracked[tnum]
+    # -- lifecycle bookkeeping + polling for the threads we already track ----------------------
+    for tnum in sorted(lifecycle):
+        summary = summaries.get(tnum)
+        if summary is None:
+            # vanished from the listing → freeze. History stays digestible; never polled again.
+            if int(lifecycle[tnum]["active"]):
+                store.set_board_thread_active(cid, tnum, False)
+                deactivated.append(tnum)
+            continue
+
+        subject, created = _summary_meta(summary)
+        was_inactive = not int(lifecycle[tnum]["active"])
+        store.adopt_board_thread(cid, tnum, subject, created)  # refresh metadata; ensures active (reactivation)
+        if was_inactive:
+            reactivated.append(tnum)
+
+        wm = tracked.get(tnum)
         try:
-            resp = await client.posts_after(board, tnum, wm)
+            if wm is None:
+                # no stored posts yet — a poll would be meaningless; top up with a full fetch instead
+                resp = await client.thread(board, tnum)
+                items = _post_items(resp.posts, tnum)
+            else:
+                resp = await client.posts_after(board, tnum, wm)
+                items = _post_items(resp.posts, tnum)
         except Exception as exc:  # noqa: BLE001 — same tolerance as adoption
             if _is_dead_thread(exc):
                 print(
@@ -258,7 +308,6 @@ async def sync_board(client, store: Store, row) -> BoardSyncResult:
                 )
                 continue
             raise
-        items = _post_items(resp.posts, tnum)
         if items:
             new_posts += store.add_board_posts(cid, items)
 
@@ -266,6 +315,7 @@ async def sync_board(client, store: Store, row) -> BoardSyncResult:
     return BoardSyncResult(
         channel_id=cid, board=board, subject_filter=subject_filter, alias=str(row["alias"]),
         matched_threads=len(matched), adopted_threads=adopted, new_posts=new_posts,
+        deactivated=deactivated, reactivated=reactivated,
     )
 
 

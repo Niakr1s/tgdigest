@@ -2688,8 +2688,12 @@ class DumplessPost(FakePost):
     model_dump = None  # attribute access yields None; calling it raises inside the best-effort guard
 
 
-def fake_summary(num, subject):
-    return SimpleNamespace(num=num, subject=subject)
+EPOCH = 1_767_225_600  # fixed epoch; stored dates are pinned via _post_items' ISO shape below only
+
+
+def fake_summary(num, subject, ts=EPOCH):
+    """Listing-summary stand-in — real ThreadSummary summaries carry .subject AND .timestamp (creation epoch)."""
+    return SimpleNamespace(num=num, subject=subject, timestamp=ts)
 
 
 class SeriesClient:
@@ -2727,8 +2731,6 @@ class SeriesClient:
         self.closed = True
 
 
-EPOCH = 1_767_225_600  # fixed epoch; stored dates are pinned via _post_items' ISO shape below only
-
 # --- spec parsing + deterministic slugs (pure, zero I/O) -------------------------------------------------
 assert bmod.parse_board_spec("s/GNULinux thread") == ("s", "GNULinux thread")   # first-/ split keeps spaces in titles intact
 assert bmod.parse_board_spec(" WRK /Some Thread ") == ("wrk", "Some Thread")    # board code lowercased, filter trimmed verbatim
@@ -2739,12 +2741,9 @@ for bad in ("gnulinux thread", "/filter", "s/", "wr k/oil"):                    
         raise AssertionError(f"garbage spec {bad!r} must be a clean ConfigError")
     except ConfigError as exc:
         assert str(exc), "error messages are never empty"
-try:
-    bmod.parse_board_spec("s/GNULinux thread #12")   # literal #<number> = deferred per-thread targeting
-    raise AssertionError("a #<num> anchor must be rejected with guidance, not guessed at")
-except ConfigError as exc:
-    assert "not supported yet" in str(exc) and "GNULinux thread" in str(exc), str(exc)
-assert bmod.parse_board_spec("s/\\#\\d+ threads") == ("s", "\\#\\d+ threads")   # escaped-hash filters are legitimate regexes, not anchors
+# a literal `#` is just ordinary regex text — there is no per-thread anchoring syntax at all anymore
+assert bmod.parse_board_spec("s/GNULinux thread #12") == ("s", "GNULinux thread #12")
+assert bmod.parse_board_spec("s/\\#\\d+ threads") == ("s", "\\#\\d+ threads")   # escaped-hash filters are legitimate regexes too
 try:
     bmod.parse_board_spec("s/[unclosed")             # filter must compile as a regex before anything is stored
     raise AssertionError("an uncompilable subject filter must be rejected")
@@ -2801,6 +2800,10 @@ assert res_a1.new_posts == 4                                                  # 
 assert sy.board_thread_watermarks(scid) == {101: 150, 102: 205}               # watermarks derive from posts alone — no bookkeeping columns
 assert [r["post_num"] for r in sy.board_posts(scid)] == [101, 102, 150, 205]
 assert cli_a.calls[:3] == [("threads", "s"), ("thread", "s", 101), ("thread", "s", 102)]   # nothing polled on a first sync
+_thr_rows = {int(r["thread_num"]): r for r in sy.list_board_threads(scid)}                 # adoption registers lifecycle rows
+assert sorted(_thr_rows) == [101, 102] and all(int(r["active"]) == 1 for r in _thr_rows.values())   # listed ⇒ active
+assert _thr_rows[101]["subject"] == "GNULinux thread I"                                    # subject cached verbatim (dedupe keeps the first entry)
+assert dt.datetime.fromisoformat(_thr_rows[102]["created_ts"]).tzinfo is not None          # OP time stored as aware ISO-UTC (_summary_meta from summary.timestamp)
 
 # pass 2 — a rollover (#103) appeared while tracked threads get polled at their stored watermarks, AS-IS
 cli_a.listing = [fake_summary(101, "GNULinux thread I"), fake_summary(102, "gnulinux thread II"),
@@ -2813,6 +2816,7 @@ cli_a.after_posts = {
 res_a2 = asyncio.run(bmod.sync_board(cli_a, sy, _row_s()))
 # +2 from adopting rollover #103 (op + reply), +1 new reply in tracked thread 101; the redelivered boundary post dedupes on insert
 assert res_a2.matched_threads == 3 and res_a2.adopted_threads == [103] and res_a2.new_posts == 3
+assert res_a2.deactivated == [] and res_a2.reactivated == []               # everything tracked stayed listed — no lifecycle churn
 _after_calls = [c for c in cli_a.calls if c[0] == "posts_after"]
 assert _after_calls == [("posts_after", "s", 101, 150), ("posts_after", "s", 102, 205)]   # stored watermark passed verbatim: the cursor is inclusive and INSERT OR IGNORE dedupes boundary re-delivery
 assert sy.board_thread_watermarks(scid) == {101: 160, 102: 205, 103: 350}
@@ -2829,6 +2833,81 @@ assert cli_a.calls[_mark:] == [("threads", "s"), ("posts_after", "s", 101, 160),
 assert _row_s()["last_fetched_at"] is not None and \
     dt.datetime.fromisoformat(_row_s()["last_fetched_at"]) >= dt.datetime.fromisoformat(_ts_before)   # stamped even on a no-op pass
 sy.close(); sync_p.unlink()
+
+# --- lifecycle churn: a thread vanishing from the listing freezes; reappearing resumes it -------------------
+lc_p = Path("boards_lifecycle.db")
+lsy = Store(lc_p)
+lcid = lsy.add_board_subscription("s", "GNULinux thread", "s_gnulinux_thread")
+
+
+def _row_lc():
+    return lsy.find_board_channel("s", "GNULinux thread")
+
+
+cli_lc = SeriesClient()
+# pass 1 — two matches adopted; both get lifecycle rows with cached subjects (timestamp-driven OP times)
+T1, T2 = EPOCH - 86400, EPOCH + 3600          # distinct OP epochs so ordering-by-created_ts is observable here too
+cli_lc.listing = [fake_summary(101, "GNULinux thread I", T1), fake_summary(102, "GNULinux thread II", T2)]
+cli_lc.thread_posts[101] = [FakePost(101, 101, T1, "op")]
+cli_lc.thread_posts[102] = [FakePost(102, 102, T2, "op"), FakePost(305, 102, T2, "reply")]
+res_lc1 = asyncio.run(bmod.sync_board(cli_lc, lsy, _row_lc()))
+assert res_lc1.adopted_threads == [101, 102] and res_lc1.new_posts == 3
+
+# pass 2 — #102 vanishes from the listing: frozen (active=0), zero network work for it, history + watermark kept
+cli_lc.listing = [fake_summary(101, "GNULinux thread I", T1)]
+_mark_lc = len(cli_lc.calls)
+res_lc2 = asyncio.run(bmod.sync_board(cli_lc, lsy, _row_lc()))
+assert res_lc2.deactivated == [102] and res_lc2.reactivated == [] and res_lc2.new_posts == 0
+assert not any(c[0] == "posts_after" and c[2] == 102 for c in cli_lc.calls[_mark_lc:])   # frozen thread gets ZERO polls — absence IS the freeze signal
+assert ("posts_after", "s", 101, 101) in cli_lc.calls[_mark_lc:]            # a still-listed tracked thread keeps polling as usual
+assert lsy.board_thread_watermarks(lcid) == {101: 101, 102: 305}        # stored history stays fully intact (still digestible)
+_row_102 = next(r for r in lsy.list_board_threads(lcid) if r["thread_num"] == 102)
+assert int(_row_102["active"]) == 0 and _row_102["subject"] == "GNULinux thread II"   # frozen row keeps its cached metadata
+assert [r["thread_num"] for r in lsy.list_board_threads(lcid, include_inactive=False)] == [101]
+
+# pass 3 — #102 reappears with a fresh title: reactivate, refresh the cached subject, resume polling at the stored watermark AS-IS
+cli_lc.listing = [fake_summary(101, "GNULinux thread I", T1), fake_summary(102, "GNULinux thread II (cont.)", T2)]
+cli_lc.after_posts[102] = [FakePost(310, 102, T2 + 60, "post-freeze reply")]
+res_lc3 = asyncio.run(bmod.sync_board(cli_lc, lsy, _row_lc()))
+assert res_lc3.reactivated == [102] and res_lc3.deactivated == [] and res_lc3.new_posts == 1
+_row_102b = next(r for r in lsy.list_board_threads(lcid) if r["thread_num"] == 102)
+assert int(_row_102b["active"]) == 1 and _row_102b["subject"] == "GNULinux thread II (cont.)"   # listed ⇒ active + verbatim subject refresh
+assert ("posts_after", "s", 102, 305) in cli_lc.calls                    # resumed from the stored watermark — inclusive cursor, boundary dedupe on insert
+
+# pass 4 — freeze keys off MEMBERSHIP, not regex re-matching: #102's title drifts away from the filter but it stays listed ⇒ still tracked + polled
+cli_lc.listing = [fake_summary(101, "GNULinux thread I", T1), fake_summary(102, "totally unrelated title now", T2)]
+_mark4 = len(cli_lc.calls)
+res_lc4 = asyncio.run(bmod.sync_board(cli_lc, lsy, _row_lc()))
+assert res_lc4.deactivated == [] and res_lc4.matched_threads == 1        # only #101 matches the regex now ...
+_row_102c = next(r for r in lsy.list_board_threads(lcid) if r["thread_num"] == 102)
+assert int(_row_102c["active"]) == 1 and _row_102c["subject"] == "totally unrelated title now"   # ... yet #102 stays active, subject refreshed verbatim
+assert ("posts_after", "s", 102, 310) in cli_lc.calls[_mark4:]           # and keeps polling from its latest watermark — drift never freezes a tracked thread
+lsy.close(); lc_p.unlink()
+
+# --- watermark-less adoption edge: an all-stray first fetch stores nothing → next sync tops up via full thread(), never a None poll -----
+wt_p = Path("boards_wmless.db")
+wsy = Store(wt_p)
+wsy.add_board_subscription("s", "GNULinux thread", "s_gnulinux_thread")
+
+
+def _row_w():
+    return wsy.find_board_channel("s", "GNULinux thread")
+
+
+cli_w = SeriesClient()
+cli_w.listing = [fake_summary(201, "GNULinux thread orphan")]
+cli_w.thread_posts[201] = [FakePost(999, 888, EPOCH, "stray leak only")]     # every post foreign → zero stored, watermark-less lifecycle row
+res_w1 = asyncio.run(bmod.sync_board(cli_w, wsy, _row_w()))
+assert res_w1.adopted_threads == [201] and res_w1.new_posts == 0
+assert wsy.board_thread_watermarks(_row_w()["id"]) == {}                     # no posts → no derivable watermark ...
+
+# ... yet the row exists (listed ⇒ tracked): next sync finds it listed with wm=None and tops up with a full fetch instead of polling None
+cli_w.thread_posts[201] = [FakePost(201, 201, EPOCH, "op appears later"), FakePost(301, 201, EPOCH, "reply")]
+_mark_w = len(cli_w.calls)
+res_w2 = asyncio.run(bmod.sync_board(cli_w, wsy, _row_w()))
+assert res_w2.new_posts == 2 and not any(c[0] == "posts_after" for c in cli_w.calls[_mark_w:])   # the None-watermark path never polls
+assert ("thread", "s", 201) in cli_w.calls[_mark_w:]                         # ... it re-fetches the whole thread instead
+wsy.close(); wt_p.unlink()
 
 # --- dead-thread tolerance + strict propagation ------------------------------------------------------------
 dead_p = Path("boards_dead.db")
@@ -2985,10 +3064,11 @@ assert "ERROR subscribing wrk/Down thread" in err_cli2.getvalue()
 assert "Done: 0 subscription(s) synced, 1 error(s)." in out_cli2.getvalue()
 Path("boards_cli.db").unlink(missing_ok=True)                               # main() closed its store; scratch stays tidy
 
-print("PASS 2ch board fetch layer: spec parsing rejections (incl. escaped-hash filters pass), deterministic slugs + collision suffixes,"
+print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex text now — no anchors), deterministic slugs + collision suffixes,"
       " cross-provider alias reservations, foreign-post attribution skip, raw_json best-effort fallback, adoption/rollover/watermark-as-is polling"
-      " with boundary dedupe, dead-thread warn-and-skip vs strict propagation, subscribe atomicity/idempotency/rollback/zero-match store,"
-      " CLI namespace end-to-end (exit codes, Done lines, client close lifecycle)")
+      " with boundary dedupe + lifecycle-row registration (cached subject, timestamp-driven OP time),"
+      " freeze-on-vanish / resume-and-refresh-on-reappear churn, dead-thread warn-and-skip vs strict propagation,"
+      " subscribe atomicity/idempotency/rollback/zero-match store, CLI namespace end-to-end (exit codes, Done lines, client close lifecycle)")
 
 # --- board view/summarize/channels end-to-end through cli_mod.main ---------------------------------
 # Fresh board DB seeded directly so period windows are exact: MSK-local day 2026-12-15 spans
