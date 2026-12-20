@@ -3192,20 +3192,30 @@ out_dir = "boards_out"
 credentials = "boards_creds.toml"    # absent — the board provider has no credentials; pinned so discovery stays honest
 """)
 
-# argparse guards: bare namespace invocations still exit 2 (COMMAND required), and view's -c is
-# required — leaf-without-specs dies in the parser before any command work. summarize now parses on
-# its own (the full leaf set landed with digest integration) — zero-selector rejection and real runs
-# are pinned end-to-end below, NOT here: this argv used to be an exit-2 pin back when the leaf
-# didn't exist, and pinning it as one now would execute a live summarize. `channels` is in the list
-# because the leaf was REPLACED by `subscriptions` (the name stays reserved for future single-thread
-# subscription work) — argparse rejects it as an invalid choice, exit 2, before any command runs.
-for _argv in (["board"], ["board", "view"], ["board", "channels"]):
+# argparse guards: bare namespace invocations still exit 2 (COMMAND required). `channels` is in the list
+# because the leaf was REPLACED by `subscriptions` — argparse rejects it as an invalid choice, exit 2.
+# view's old `-c` requirement is GONE with the kind-addressed restructure: -m/-s are two optional flags
+# argparse can't jointly require, so bare `board view` now parses and dies in the RUNTIME guard below
+# (ConfigError → rc 2) instead of in the parser. summarize still isn't pinned here (zero-selector
+# rejection + real runs are pinned end-to-end further down).
+for _argv in (["board"], ["board", "channels"]):
     try:
         with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
             cli_mod.main(_argv)
         raise AssertionError(f"board {_argv!r} must be rejected by argparse before any command runs")
     except SystemExit as exc:
         assert exc.code == 2, (_argv, exc.code)
+
+# kind-addressed view: bare `board view` (no -m, no -s) is a CLEAN rc-2 ConfigError naming BOTH flags —
+# argparse parses it fine now, the runtime guard catches it before any output or DB work.
+out_vn, err_vn = io.StringIO(), io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_vn), contextlib.redirect_stderr(err_vn):
+        rc_vn = cli_mod.main(["board", "view", "--config", "boardcfg.toml"])
+finally:
+    pass
+assert rc_vn == 2 and out_vn.getvalue() == "" and err_vn.getvalue().startswith("error:")
+assert "-m/--multi" in err_vn.getvalue() and "-s/--single" in err_vn.getvalue()
 
 # subscribe with neither spec kind: clean exit-2 naming BOTH flags — zero network, zero storage
 _sub_touches: list[int] = []
@@ -3319,7 +3329,7 @@ verify_u.close()
 # `#<num>`; the frozen thread keeps its stored history visible (history stays digestible)
 out_view = io.StringIO(); err_view = io.StringIO()
 with contextlib.redirect_stdout(out_view), contextlib.redirect_stderr(err_view):
-    rc_view = cli_mod.main(["board", "view", "-c", "upd_series", "--config", "boardcfg.toml"])
+    rc_view = cli_mod.main(["board", "view", "-m", "upd_series", "--config", "boardcfg.toml"])
 assert rc_view == 0 and err_view.getvalue() == ""
 v_out = out_view.getvalue()
 assert v_out.index("--- Thread: GNULinux thread (#901) ---") < v_out.index("--- Thread: GNULinux thread (renamed) (#701) ---") < v_out.index("--- #702 ---")
@@ -3470,7 +3480,7 @@ def board_chat_stub(settings_, sys_p, user_c):
 
 
 # ---- view: plain + markdown rendering (pure DB, never fetches) ------------------------------------
-rc_v, out_v, err_v = run_board("board", "view", "-c", "s_gnulinux_thread")
+rc_v, out_v, err_v = run_board("board", "view", "-m", "s_gnulinux_thread")
 assert rc_v == 0 and err_v == ""
 head_v = "s_gnulinux_thread (s/GNULinux thread) — 5 post(s), oldest first · 2 file-only skipped"
 assert out_v.splitlines()[0] == head_v, out_v.splitlines()[0]
@@ -3486,7 +3496,7 @@ assert "post one body\n\n[#103" in out_v, "blank line between posts; file-only #
 assert "unknown(" not in out_v and " → #" not in out_v
 assert "post three body\n>>101" in out_v, "plain view keeps reply refs raw — link syntax is markdown-surface only"
 
-rc_vm, out_vm, err_vm = run_board("board", "view", "-c", "s_gnulinux_thread", "-M")
+rc_vm, out_vm, err_vm = run_board("board", "view", "-m", "s_gnulinux_thread", "-M")
 assert rc_vm == 0 and err_vm == ""
 assert out_vm.splitlines()[0] == "# " + head_v
 assert out_vm.count("### ") == 5                       # text posts only; no ### 102 / ### 105 headings
@@ -3498,12 +3508,16 @@ assert ">>[#101](#101)" in out_vm, "-M wraps 2ch reply refs as anchors"         
 assert "post seven body >>[#104](#104) and [#103](#103)" in out_vm   # both token forms linkified in one pass — no nesting
 
 # Zero-post subscription hits its own honest note; unknown spec is a clean exit-2 before any output.
-rc_ve, out_ve, _ = run_board("board", "view", "-c", "s_other")
+rc_ve, out_ve, _ = run_board("board", "view", "-m", "s_other")
 assert rc_ve == 0 and "s_other (s/Other thread) — no posts stored" in out_ve
-rc_vu, out_vu, err_vu = run_board("board", "view", "-c", "ghost")
+rc_vu, out_vu, err_vu = run_board("board", "view", "-m", "ghost")
 assert rc_vu == 2 and out_vu == "" and "no such stored board subscription(s)" in err_vu
-rc_vg, out_vg, _ = run_board("board", "view", "-c", "s/#101 thread")      # literal-thread anchor: parser rejects with guidance
-assert rc_vg == 2 and "#101" not in (out_vg or "")
+# pair syntax no longer addresses series on this leaf: -m with a BOARD/SUBJECT-FILTER shape is guidance, not resolution
+rc_vg, out_vg, err_vg = run_board("board", "view", "-m", "s/#101 thread")
+assert rc_vg == 2 and "#101" not in (out_vg or "") and "SERIES alias" in err_vg
+# wrong kind is strict the OTHER way too: a series alias under -s names the right flag (-m), exit 2, no output
+rc_vk, out_vk, err_vk = run_board("board", "view", "-s", "s_gnulinux_thread")
+assert rc_vk == 2 and out_vk == "" and "-m s_gnulinux_thread" in err_vk
 
 # ---- summarize: stubbed LLM + fake api2ch client; every scenario restores both in the finally ------
 try:
@@ -3516,7 +3530,7 @@ try:
 
     cli_s1 = SeriesClient()   # empty listing + no after_posts → sync adopts/polls nothing, stamps freshness
     bmod.create_board_client = lambda: cli_s1
-    rc_s1, out_s1, err_s1 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
+    rc_s1, out_s1, err_s1 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
     assert rc_s1 == 0 and err_s1 == ""
     assert out_s1.startswith("Period: Tue 2026-12-15\n"), out_s1.splitlines()[0]      # shared opener, day description form
     assert "Catching up 1 subscription(s) from the board before summarizing ..." in out_s1
@@ -3559,7 +3573,7 @@ try:
     # --- zero-post subscription: synced (file absent → queued), then an honest empty-period skip ----
     cli_s2 = SeriesClient()
     bmod.create_board_client = lambda: cli_s2
-    rc_s2, out_s2, err_s2 = run_board("board", "summarize", "-c", "s_other", "--day", "2026-12-15")
+    rc_s2, out_s2, err_s2 = run_board("board", "summarize", "-m", "s_other", "--day", "2026-12-15")
     assert rc_s2 == 0 and err_s2 == ""
     assert "[s_other] no posts in period (Tue 2026-12-15)" in out_s2
     assert not dg.board_output_path(board_settings, "s_other", day_pe).exists()
@@ -3571,7 +3585,7 @@ try:
     before_gate = daily_path.read_text(encoding="utf-8")
     gate_client = SeriesClient()
     bmod.create_board_client = lambda: gate_client
-    rc_s3, out_s3, err_s3 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
+    rc_s3, out_s3, err_s3 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
     assert rc_s3 == 0 and err_s3 == ""
     assert gate_client.calls == [], "fully-skipped run never touches the board client factory"
     assert len(board_stub_calls) == 1, "skipped scope makes no LLM call"
@@ -3582,14 +3596,14 @@ try:
     # --- -f regenerates despite the existing file ---------------------------------------------------
     cli_s4 = SeriesClient()
     bmod.create_board_client = lambda: cli_s4
-    rc_s4, out_s4, _ = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "-f")
+    rc_s4, out_s4, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "-f")
     assert rc_s4 == 0 and len(board_stub_calls) == 2 and daily_path.exists() and cli_s4.closed is True
     assert "Done: 1 digest(s) written, 0 error(s)." in out_s4
 
     # --- unknown spec never auto-subscribes: ERROR + exit 1; the known scope's file exists → gate skips it ----
     factory_touches: list[int] = []
     bmod.create_board_client = lambda: factory_touches.append(1)
-    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "-c", "ghost", "--day", "2026-12-15")
+    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "-m", "ghost", "--day", "2026-12-15")
     assert rc_s5 == 1 and factory_touches == [], f"unknown spec: zero network work anywhere in the run (rc={rc_s5}, touches={factory_touches})"
     assert len(board_stub_calls) == 2
     assert any("not a stored board subscription — skipping" in l for l in err_s5.splitlines())
@@ -3600,7 +3614,7 @@ try:
     boom_client = SeriesClient()
     boom_client.listing_error = Api2chHTTPError("mirror unreachable", code=503)
     bmod.create_board_client = lambda: boom_client
-    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
+    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
     assert rc_s6 == 1 and boom_client.closed is True            # lifecycle closes even when the pass fails
     assert any("ERROR syncing s/GNULinux thread (s_gnulinux_thread)" in l for l in err_s6.splitlines())
     assert any("needs a board sync before summarizing but it failed" in l for l in err_s6.splitlines())
@@ -3615,7 +3629,7 @@ try:
     bstore.add_board_posts(gnul_id, [(7, 107, "2026-12-14T20:59:00+00:00", "day-before body", None)])  # local 23:59 Dec 14
     cli_s7 = SeriesClient()
     bmod.create_board_client = lambda: cli_s7
-    rc_m, out_m, err_m = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--from", "2026-12-14", "--to", "2026-12-15")
+    rc_m, out_m, err_m = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--from", "2026-12-14", "--to", "2026-12-15")
     assert rc_m == 0 and err_m == ""
     assert out_m.startswith("Periods: 2 selected day(s): 2026-12-14 – 2026-12-15\n")     # shared multi-period opener (en-dash)
     sync_lines = [l for l in out_m.splitlines() if "adopted" in l]
@@ -3636,7 +3650,7 @@ try:
     assert merged_path.name == "s_gnulinux_thread_merged.md" and merged_path.parent == board_settings.paths.out_dir
     cli_s8 = SeriesClient()
     bmod.create_board_client = lambda: cli_s8
-    rc_mm, out_mm, err_mm = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
+    rc_mm, out_mm, err_mm = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
     assert rc_mm == 0 and merged_path.exists() and cli_s8.closed is True
     merged_content = merged_path.read_text(encoding="utf-8")
     assert f"- Period: {day_pe.description}" in merged_content, "merged header states which window it covers"
@@ -3645,7 +3659,7 @@ try:
 
     gate_client2 = SeriesClient()
     bmod.create_board_client = lambda: gate_client2
-    rc_mm2, out_mm2, _ = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
+    rc_mm2, out_mm2, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
     assert rc_mm2 == 0 and gate_client2.calls == [] and len(board_stub_calls) == 4
     assert f"[s_gnulinux_thread] {merged_path} exists — skipping (-f to regenerate)" in out_mm2
 
@@ -3717,10 +3731,18 @@ assert wstore.add_board_posts(watch_id, [
 ]) == 2
 wstore.adopt_board_thread(watch_id, 424242, "Watched thread subject", "2026-12-15T09:30:00+00:00")
 
-# view over the watch is pure DB — alias-addressed like every other surface
-rc_wv, out_wv, err_wv = run_board("board", "view", "-c", "s_424242")
+# view over the watch is pure DB — alias-addressed like every other surface. All three -s forms resolve to
+# the same row: stored alias, pair form (sentinel lookup) and a full thread URL (anchor-stripped by parse_watch_spec).
+rc_wv, out_wv, err_wv = run_board("board", "view", "-s", "s_424242")
 assert rc_wv == 0 and err_wv == "" and out_wv.splitlines()[0].startswith("s_424242 (s/424242)")
 assert "watched opener" in out_wv and "Watched thread subject (#424242)" in out_wv
+rc_wp, out_wp, err_wp = run_board("board", "view", "-s", "s/424242")
+assert rc_wp == 0 and err_wp == "" and out_wp.splitlines()[0].startswith("s_424242 (s/424242)")
+rc_wu, out_wu, err_wu = run_board("board", "view", "-s", "https://2ch.su/s/res/424242.html#post501")   # anchor accepted and dropped
+assert rc_wu == 0 and err_wu == "" and out_wu.splitlines()[0].startswith("s_424242 (s/424242)")
+# wrong kind is strict: the watch alias under -m names the right flag (-s), exit 2, no output
+rc_wk, out_wk, err_wk = run_board("board", "view", "-m", "s_424242")
+assert rc_wk == 2 and out_wk == "" and "-s" in err_wk
 
 # summarize: catch-up polls the watermark AS-IS (one redelivered boundary + one new post), then one LLM pass;
 # the header carries the watch variant line instead of the regex-filter series line, and the filename falls
@@ -3735,7 +3757,7 @@ bmod.create_board_client = lambda: cli_watch
 dg._chat = board_chat_stub
 n_stub_before = len(board_stub_calls)
 try:
-    rc_wd, out_wd, err_wd = run_board("board", "summarize", "-c", "s_424242", "--day", "2026-12-15")
+    rc_wd, out_wd, err_wd = run_board("board", "summarize", "-s", "s_424242", "--day", "2026-12-15")
 finally:
     dg._chat = real_board_chat
     bmod.create_board_client = real_board_factory
@@ -3758,7 +3780,7 @@ assert "watched reply" in wcontent and "## Posts (2)" in wcontent             # 
 gate_touches: list[int] = []
 bmod.create_board_client = lambda: gate_touches.append(1)
 try:
-    rc_wg, out_wg, _ = run_board("board", "summarize", "-c", "s_424242", "--day", "2026-12-15")
+    rc_wg, out_wg, _ = run_board("board", "summarize", "-s", "s_424242", "--day", "2026-12-15")
 finally:
     bmod.create_board_client = real_board_factory
 assert rc_wg == 0 and gate_touches == [] and len(board_stub_calls) == n_stub_before + 1   # existing file → zero network, zero LLM

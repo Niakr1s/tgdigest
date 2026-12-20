@@ -138,9 +138,10 @@ def parse_watch_spec(spec: object) -> tuple[str, int]:
     s = str(spec).strip()
     if "://" in s:
         from api2ch.links import parse_link  # lazy per repo convention
+        base, _, _anchor = s.partition("#")   # fragment stripped BEFORE parsing — the watch covers the whole thread
 
         try:
-            link = parse_link(s)
+            link = parse_link(base)
         except ValueError as exc:  # ThreadLink validation refuses malformed ids inside URL-ish input
             raise ConfigError(f"invalid thread URL {spec!r} ({exc})") from None
         if link is not None:

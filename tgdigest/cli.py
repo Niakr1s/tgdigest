@@ -14,7 +14,7 @@ from . import __version__
 from .aliases import alias_suffix
 from .config import ConfigError, Settings, load_settings
 from .db import Store
-from .boards import parse_board_spec, thread_url, validate_board_code
+from .boards import parse_board_spec, parse_watch_spec, thread_url, validate_board_code
 from .fetch import (
     ConnectionFailedError,
     normalize_channel_spec,
@@ -222,11 +222,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "view", parents=[cfg],
         help="print a subscription's stored text posts to stdout, grouped by thread (threads ordered "
              "by OP-post datetime, oldest first within each) — file-only posts are skipped but counted; "
-             "read-only, never fetches",
+             "read-only, never fetches. Targets are kind-addressed: -m for series aliases, -s for watches",
     )
     bview.add_argument(
-        "-c", "--spec", action="append", required=True, dest="specs", metavar="SPEC",
-        help="subscription spec — stored alias or BOARD/SUBJECT-FILTER pair — repeatable; at least one required",
+        "-m", "--multi", action="append", dest="multis", metavar="SERIES-ALIAS",
+        help="thread-series target — a stored SERIES alias (see `board subscriptions`) — repeatable; "
+             "at least one -m or -s is required. Pair/URL syntax does NOT address series here: it "
+             "belongs to single-thread watches (-s)",
+    )
+    bview.add_argument(
+        "-s", "--single", action="append", dest="singles", metavar="WATCH",
+        help="single-thread watch target — a stored WATCH alias, a 2ch thread URL or BOARD/THREAD-NUM "
+             "('s/3754911') — repeatable; mixes with -m freely",
     )
     bview.add_argument(
         "-M", "--markdown", action="store_true",
@@ -253,9 +260,15 @@ def _build_parser() -> argparse.ArgumentParser:
              "(default: subscriptions whose digest file is present are skipped)",
     )
     bsum.add_argument(
-        "-c", "--spec", action="append", dest="specs", metavar="SPEC",
-        help="subscription spec — stored alias or BOARD/SUBJECT-FILTER pair — repeatable; "
-             "default: every subscription stored in the database. Unknown specs are skipped with an error, never auto-subscribed",
+        "-m", "--multi", action="append", dest="multis", metavar="SERIES-ALIAS",
+        help="thread-series target — a stored SERIES alias (see `board subscriptions`) — repeatable. "
+             "Default (no -m/-s): every subscription stored in the database. Unknown specs are skipped "
+             "with an error, never auto-subscribed; pair/URL syntax does NOT address series here (-s)",
+    )
+    bsum.add_argument(
+        "-s", "--single", action="append", dest="singles", metavar="WATCH",
+        help="single-thread watch target — a stored WATCH alias, a 2ch thread URL or BOARD/THREAD-NUM "
+             "('s/3754911') — repeatable; mixes with -m freely",
     )
 
     bus = bd_sub.add_parser(
@@ -917,11 +930,13 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 # --- board commands -----------------------------------------------------------
 
 def _resolve_board_row(store: Store, raw: str):
-    """Resolve one board spec — a stored alias or a BOARD/SUBJECT-FILTER pair — to a row, or None.
+    """Resolve one GENERIC board spec — a stored alias or a BOARD/SUBJECT-FILTER pair — to a row, or None.
 
     The two accepted forms are unambiguous: aliases never contain '/', pairs always do. Garbage pair
     syntax raises ConfigError from parse_board_spec (exit 2 before any work), exactly like subscribe;
-    a well-formed but unknown spec returns None for the caller to report leniently."""
+    a well-formed but unknown spec returns None for the caller to report leniently. Generic surfaces
+    (`update`, `subscriptions --remove`) keep this: a pair reaches watch rows through their sentinel
+    filter, an alias reaches either kind. view/summarize use the KIND-ADDRESSED resolvers below instead."""
     s = str(raw).strip()
     if "/" not in s:
         return store.board_channel_by_alias(s.lower())
@@ -929,12 +944,79 @@ def _resolve_board_row(store: Store, raw: str):
     return store.find_board_channel(board, subject)
 
 
-def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> int:
+def _resolve_series_target(store: Store, raw: str):
+    """Resolve one `-m` target of view/summarize to a SERIES row (None = unknown spec).
+
+    Kind-addressed surface: `-m` takes stored series ALIASES only — the BOARD/SUBJECT-FILTER pair form
+    no longer addresses series here (pairs are watch territory, `-s`). A pair/URL-shaped input that names
+    an EXISTING watch raises a strict wrong-kind error pointing at -s; any other pair/URL shape gets
+    clean guidance instead of failing later or silently elsewhere. Wrong-kind/guidance errors are hard
+    ConfigErrors (exit 2 before any output/work) — they are usage mistakes, unlike unknown specs which
+    stay per-surface lenient."""
+    s = str(raw).strip()
+    if "/" in s or "://" in s:
+        board, num = None, None
+        try:
+            board, num = parse_watch_spec(s)  # only to detect "that pair/URL is an existing watch"
+        except ConfigError:
+            pass
+        wrow = store.find_board_channel(board, str(num)) if board is not None else None
+        if wrow is not None and wrow["thread_num"] is not None:
+            raise ConfigError(
+                f"{s!r} is a single-thread watch ({wrow['alias']}, thread #{num}) — target it with -s; "
+                "-m takes stored SERIES aliases (see `tgdigest board subscriptions`)"
+            )
+        raise ConfigError(
+            f"-m takes a stored SERIES alias, not {s!r}: the BOARD/SUBJECT-FILTER pair form no longer "
+            "addresses series in view/summarize — find the alias in `tgdigest board subscriptions`, "
+            "or use -s for single-thread watches (thread URL / BOARD/THREAD-NUM)"
+        )
+    row = store.board_channel_by_alias(s.lower())
+    if row is not None and row["thread_num"] is not None:
+        raise ConfigError(
+            f"{row['alias']!r} is a single-thread watch (board {row['board']} thread #{int(row['thread_num'])}) "
+            f"— target it with -s; -m takes stored SERIES aliases"
+        )
+    return row
+
+
+def _resolve_watch_target(store: Store, raw: str):
+    """Resolve one `-s` target of view/summarize to a WATCH row (None = unknown spec).
+
+    Accepted forms: a stored watch ALIAS, a full 2ch thread URL, or BOARD/THREAD-NUM — the pair/URL path
+    goes through parse_watch_spec (garbage → ConfigError exit 2 naming both accepted shapes) and then
+    the sentinel lookup find_board_channel(board, str(num)). Resolution prefers WATCH rows: an input
+    that lands on a SERIES instead (one of its aliases, or a pair whose filter text happens to equal the
+    thread number — blocked at subscribe time, reachable only in hand-edited databases) raises a strict
+    wrong-kind error pointing at -m."""
+    s = str(raw).strip()
+    if "/" not in s and "://" not in s:
+        row = store.board_channel_by_alias(s.lower())
+        if row is not None and row["thread_num"] is None:
+            raise ConfigError(
+                f"{row['alias']!r} is a thread series — target it with -m {row['alias']}; "
+                "-s takes single-thread watches (stored watch alias, 2ch URL or BOARD/THREAD-NUM)"
+            )
+        return row
+    board, num = parse_watch_spec(s)  # ConfigError on garbage propagates (exit 2 before any work)
+    row = store.find_board_channel(board, str(num))
+    if row is not None and row["thread_num"] is None:
+        raise ConfigError(
+            f"board {board} thread #{num} belongs to series '{row['alias']}' (its filter text equals that "
+            f"number) — target it with -m {row['alias']}"
+        )
+    return row
+
+
+def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdown: bool = False) -> int:
     """Print a subscription's stored posts to stdout — pure-DB, never touches the network.
 
     Board sibling of `_cmd_view`: all specs are validated first (unknown → ConfigError before any
-    output), targets dedupe on channel id with insertion order preserved, and file-only posts (the
-    board analog of media-only) are skipped but counted in the header so nothing hides silently.
+    output), targets dedupe on channel id with insertion order preserved (-m targets ahead of -s ones;
+    an alias and its pair form of one subscription collapse to a single section), and file-only posts
+    (the board analog of media-only) are skipped but counted in the header so nothing hides silently.
+    Targets are KIND-ADDRESSED: `_resolve_series_target` for `-m`, `_resolve_watch_target` for `-s` —
+    wrong-kind inputs raise strict ConfigErrors naming the right flag before any output.
     Output is thread-grouped — one section per numbered thread ordered by OP-post datetime (never
     the thread number), each chronological inside, the same structure the digest prompt/tails use:
     `--- Thread: <subject> (#<num>) ---` separators plain / H2 headings with -M. Plain mode prints
@@ -947,16 +1029,20 @@ def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> i
 
     targets: dict[int, object] = {}  # channel_id -> row; insertion order preserved for output order
     unknown: list[str] = []
-    for raw in specs:
-        row = _resolve_board_row(store, raw)  # ConfigError on garbage pair syntax propagates (exit 2)
-        if row is None:
-            unknown.append(str(raw).strip())
-        else:
-            targets.setdefault(int(row["id"]), row)
+    for resolver, raws in ((_resolve_series_target, multis), (_resolve_watch_target, singles)):
+        for raw in raws or ():
+            # wrong-kind inputs raise strict ConfigErrors here (exit 2 before any output); garbage watch
+            # syntax propagates from parse_watch_spec inside _resolve_watch_target the same way.
+            row = resolver(store, str(raw))
+            if row is None:
+                unknown.append(str(raw).strip())
+            else:
+                targets.setdefault(int(row["id"]), row)
     if unknown:
         raise ConfigError(
             f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing shown. "
-            "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER`"
+            "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER` (series) or "
+            "`-s 2ch thread URL / BOARD/THREAD-NUM` (watch)"
         )
 
     for row in targets.values():
@@ -1178,7 +1264,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     `--merged` collapses a contiguous selection into ONE rolling `<alias>_merged.md` per subscription.
     A scope whose output file already exists is skipped outright for that period — no sync, no LLM call —
     unless `-f` asks for regeneration (an existing digest is a user artifact). Unlike Telegram there are
-    no topic slots and aliases never change after subscribe, so specs resolve in ONE pass: unknown ones
+    no topic slots and aliases never change after subscribe, so kind-addressed targets (`-m` series /
+    `-s` watch; none given = every stored subscription) resolve in ONE pass: unknown ones
     report ERROR lines immediately and count as failures (never auto-subscribed), known ones queue for
     catch-up while ANY selected period still lacks their file. One successful uncapped sync per
     subscription then covers the whole window; a subscription whose sync fails is skipped — summarizing
@@ -1190,27 +1277,33 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     _print_period_opener(periods)
     force = bool(getattr(args, "force", False))
 
-    # Resolve ALL specs first (garbage syntax raises ConfigError → exit 2 before any work); targets
-    # dedupe on channel id so an alias and its pair form in one run collapse to a single scope.
+    # Resolve ALL targets first (garbage/wrong-kind syntax raises ConfigError → exit 2 before any work);
+    # targets dedupe on channel id so one subscription reached through several forms collapses to a single scope.
+    # Kind-addressed: -m takes series aliases, -s watch aliases/pairs/URLs; no targets = every stored row
+    # (unchanged default — the blanket catch-up contract covers all of them). Unknown specs stay lenient
+    # here (ERROR line + counted failure), exactly like before.
     candidates: list[object] = []
     seen_ids: set[int] = set()
     failures = 0
-    specs = getattr(args, "specs", None) or []
-    if specs:
-        for raw in specs:
-            row = _resolve_board_row(store, str(raw))
-            if row is None:
-                failures += 1
-                print(
-                    f"ERROR {str(raw).strip()}: not a stored board subscription — skipping. "
-                    "Subscribe it first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER`",
-                    file=sys.stderr,
-                )
-                continue
-            cid = int(row["id"])
-            if cid not in seen_ids:
-                seen_ids.add(cid)
-                candidates.append(row)
+    multis = getattr(args, "multis", None) or []
+    singles = getattr(args, "singles", None) or []
+    if multis or singles:
+        for resolver, raws in ((_resolve_series_target, multis), (_resolve_watch_target, singles)):
+            for raw in raws:
+                row = resolver(store, str(raw))
+                if row is None:
+                    failures += 1
+                    print(
+                        f"ERROR {str(raw).strip()}: not a stored board subscription — skipping. "
+                        "Subscribe it first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER` "
+                        "(series) or `-s 2ch thread URL / BOARD/THREAD-NUM` (watch)",
+                        file=sys.stderr,
+                    )
+                    continue
+                cid = int(row["id"])
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    candidates.append(row)
     else:
         candidates = list(store.list_board_channels())
 
@@ -1418,9 +1511,16 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         return _cmd_board_subscriptions(settings, getattr(args, "remove", None), show_all=getattr(args, "show_all", False))
 
     if cmd == "view":
-        specs = getattr(args, "specs", None) or []
+        # argparse can't require at least one of two optional flags — mirror subscribe's guard (rule 10).
+        multis = getattr(args, "multis", None) or []
+        singles = getattr(args, "singles", None) or []
+        if not multis and not singles:
+            raise ConfigError(
+                "board view needs at least one target: -m/--multi SERIES-ALIAS and/or "
+                "-s/--single WATCH (stored watch alias, 2ch thread URL or BOARD/THREAD-NUM)"
+            )
         with Store(settings.paths.db) as store:
-            return _cmd_board_view(store, specs, markdown=getattr(args, "markdown", False))
+            return _cmd_board_view(store, multis, singles, markdown=getattr(args, "markdown", False))
 
     if cmd == "list":
         # live discovery — validated before any network work (exit 2), no DB involved at all

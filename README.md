@@ -135,8 +135,8 @@ tgdigest board subscribe -m 's/GNULinux thread'      # series — quote it; titl
 tgdigest board subscribe -s 'https://2ch.su/s/res/3754911.html'   # watch ONE thread (or -s s/3754911); a '#post' anchor in the URL is ignored — repeatable
 tgdigest board update                                # catch up every stored subscription (or -c SPEC for specific ones)
 tgdigest board list --board s                        # live listing of current threads: subject, posts, OP/last-hit times, URL — oldest OP first
-tgdigest board view -c s_gnulinux_thread             # stored posts grouped by thread, OP-datetime order (file-only skipped but counted)
-tgdigest board summarize --yesterday                 # syncs the series, then digests it like any channel
+tgdigest board view -m s_gnulinux_thread             # stored posts grouped by thread, OP-datetime order (file-only skipped but counted); -m = series alias, -s = watch alias/URL/pair — kind-addressed, mixes freely
+tgdigest board summarize --yesterday                 # syncs every stored subscription, then digests them; target with -m/-s like view, or leave it to all
 tgdigest board subscriptions                         # inventory with per-thread detail + URLs; --all also shows frozen threads
 tgdigest board subscriptions --remove s_gnulinux_thread   # deletes a subscription + its posts and thread rows (atomic)
 ```
