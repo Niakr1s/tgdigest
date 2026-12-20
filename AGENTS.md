@@ -1,8 +1,9 @@
 # AGENTS.md — guidance for coding agents working on tgdigest
 
-tgdigest is a Python CLI that downloads posts from public Telegram channels (via the
-user's own account) and summarizes them into Markdown digests with a local llama.cpp
-server. Pipeline: Telethon fetch → SQLite → one LLM pass per channel per period.
+tgdigest is a Python CLI that downloads posts from providers you don't own today (public Telegram
+channels via your own account; 2ch board thread series via api2ch) and summarizes them into Markdown
+digests with a local llama.cpp server. Pipeline: provider fetch → SQLite → one LLM pass per scope
+per period.
 
 ## Commands
 
@@ -16,10 +17,12 @@ server. Pipeline: Telethon fetch → SQLite → one LLM pass per channel per per
 .venv/bin/tgdigest telegram summarize --yesterday -c <channel>
 ```
 
-CLI surface — provider namespaces: every command is Telegram-specific today, so they all live under
-`tgdigest telegram ...`. Nested subparsers reuse dest="command" (argparse overwrites the group name
+CLI surface — provider namespaces: every command lives under its provider's namespace. Two providers
+today: `tgdigest telegram ...` (the full channel set below) and `tgdigest board ...` (2ch thread
+series; only `subscribe -c BOARD/SUBJECT-FILTER` for now — view/summarize/channels land with digest
+integration). Nested subparsers reuse dest="command" (argparse overwrites the group name
 with the leaf as parsing descends) while `set_defaults(provider=...)` stamps the provider next to it,
-so dispatch knows both — future namespaces (`board` …) can never collide on shared leaf names. The
+so dispatch knows both — namespaces can never collide on shared leaf names. The
 restructure was a clean cut: bare top-level forms are gone (argparse rejects them, exit 2); the top
 level keeps only --version/--config until cross-provider commands arrive. Within `telegram`:
 `login`, `fetch [-c SPEC]... [--limit N]` (window import),
@@ -46,7 +49,18 @@ LLM call for title-derived names),
 (rule 15); specs for `view`/`summarize` may additionally carry a `/TOPIC_ID` or `/TOPIC_ALIAS`
 suffix to scope to one forum topic; t.me URLs keep legacy path-stripping (no collision).
 `fetch`/`update`/`topics`/`channels --remove`/`aliases` reject the topic suffix with a clean
-exit-2 error — those commands work on whole channels.
+exit-2 error — those commands work on whole channels. Within `board`: `subscribe -c SPEC` (repeatable,
+required) — a SPEC is BOARD/SUBJECT-FILTER (`s/GNULinux thread`, quoted: titles contain spaces), split
+at the FIRST `/`; board code must be `[a-z0-9_]+`, the subject filter is stored verbatim and matched
+case-insensitively as a regex against live thread subjects. Every spec is parsed/regex-checked before
+ANY storage or network work (one bad spec → exit 2, nothing subscribed); a literal `#<number>` in a
+spec is rejected with guidance (per-thread targeting deferred — subscribe to the whole series instead).
+Subscribing stores the pair, assigns a deterministic slug alias and runs one sync pass; re-subscribing
+an existing pair just reports its stored alias. Zero matches still store + warn (later syncs adopt new
+numbered threads); a failed first pass rolls the subscription back so `subscribe` stays retryable —
+per-spec failures print ERROR lines, continue with the others, and exit 1 if anything failed. Boards
+have no `login` counterpart (anonymous read API), need no credentials, and `[telegram].proxy` never
+applies to board traffic.
 
 ## Architecture map
 
@@ -57,7 +71,7 @@ exit-2 error — those commands work on whole channels.
   descriptions only: the rolling `_merged.md` name carries no period (rule 6); completeness rules
   are per
   selector; local timezone. No I/O; keep it that way (all logic takes an injectable `now`).
-- `tgdigest/db.py` — SQLite schema + additive migrations (`_migrate` runs on every open; new columns must be added there, never by editing SCHEMA alone for existing DBs). Forum support lives here too: `posts.thread_id`/`posts.reply_to_msg_id`, a cached `topics` table (FK-cascaded to channels), and thread-filtered range queries. Sender attribution lives here as well: `posts.sender_id` (no FK — unresolvable senders must never orphan posts) and the global `users` cache (tg_id, username/first_name/last_name/title, fetched_at); `cache_senders` is INSERT-OR-IGNORE-only (never refreshes), `record_senders` overwrites-fresh with null-safe skip so its count means "newly stamped/healed". Spec aliases live here too: `channels.alias` + partial unique index `idx_channels_alias` (global uniqueness, NULLs never collide) and `topics.alias` + `idx_topics_alias ON topics(tg_id, alias)` (unique within one channel); accessors `channel_alias`/`set_channel_alias`/`topic_alias`/`topic_id_for_alias`/`set_topic_alias`, and `replace_topics` carries existing topic aliases across its DELETE+INSERT so enumeration never erases generated names (a vanished topic takes its alias with it).
+- `tgdigest/db.py` — SQLite schema + additive migrations (`_migrate` runs on every open; new columns must be added there, never by editing SCHEMA alone for existing DBs). Forum support lives here too: `posts.thread_id`/`posts.reply_to_msg_id`, a cached `topics` table (FK-cascaded to channels), and thread-filtered range queries. Sender attribution lives here as well: `posts.sender_id` (no FK — unresolvable senders must never orphan posts) and the global `users` cache (tg_id, username/first_name/last_name/title, fetched_at); `cache_senders` is INSERT-OR-IGNORE-only (never refreshes), `record_senders` overwrites-fresh with null-safe skip so its count means "newly stamped/healed". Spec aliases live here too: `channels.alias` + partial unique index `idx_channels_alias` (global uniqueness, NULLs never collide) and `topics.alias` + `idx_topics_alias ON topics(tg_id, alias)` (unique within one channel); accessors `channel_alias`/`set_channel_alias`/`topic_alias`/`topic_id_for_alias`/`set_topic_alias`, and `replace_topics` carries existing topic aliases across its DELETE+INSERT so enumeration never erases generated names (a vanished topic takes its alias with it). The second provider gets parallel additive tables, Telegram schema untouched: `board_channels` (id PK, board + subject_filter verbatim under UNIQUE(board, filter), alias TEXT NOT NULL UNIQUE carrying the subscribe-time slug, added_at/last_fetched_at) and `board_posts` (channel_id FK CASCADE, thread_num provenance, post_num board-wide = citation id AND watermark source, date ISO-UTC, text default '' for file-only posts, raw_json best-effort, UNIQUE(channel_id, post_num) so overlapping catch-up windows dedupe on insert). Watermarks and the tracked-thread set derive from posts alone (`board_thread_watermarks`: MAX(post_num) GROUP BY thread_num — no bookkeeping columns to keep in sync); `add_board_posts` returns exact inserted counts; range queries are half-open like Telegram's. Cross-provider alias uniqueness (board aliases vs channel aliases/usernames) CANNOT be a DB index spanning two tables — it is enforced in code at subscribe time (`boards._reserved_aliases`).
 - `tgdigest/aliases.py` — channel & topic spec aliases (rule 15): `ALIAS_RE` (`[a-z0-9_]`, 2–40),
   `valid_alias`/`username_alias` (the deterministic username form, refused-not-mangled on odd
   input) and `fill_missing(store, settings=None, tg_ids=None)` — two passes: (1) deterministic
@@ -72,9 +86,10 @@ exit-2 error — those commands work on whole channels.
   assigned this run (display-only), and `alias_suffix()` is the shared stdout decoration so every
   surface can render username-less channels as `id <n> (<alias>)` / `tg<n> (<alias>)`.
 - `tgdigest/fetch.py` — Telethon client with two download modes: window import (`fetch_channel`: newest `fetch_limit` posts, no bookmark) and uncapped catch-up (`update_channel`: everything above the stored `min_id` bookmark). Numeric specs are ambiguous in Telegram (Telethon reads a bare int as PeerUser only), so `resolve_channel` probes user → `PeerChannel` → `PeerChat` and normalize maps the external `-100…` supergroup form to its internal peer id; all failures are clean ConfigErrors. Freshness tracking via `last_fetched_at`. Forum extras: `parse_channel_topic`/`reject_topic_suffixes` (spec surface — the topic slot is a numeric id **or** an alias token), `enumerate_forum_topics` (paginated `GetForumTopicsRequest`; RPCError ⇒ not a forum, zero behavior change elsewhere), and `_stamp_threads` — thread attribution from reply chains resolved locally per batch + DB fallback (`post_links`), cached topic metadata via `replace_topics`. Reply links (`reply_to_msg_id`) are recorded on **every** channel (generic Telegram metadata feeding the `author → #target` rendering); only *thread* stamps are forum-gated, and `_stamp_threads` still no-ops its topic work for non-forums. Sender extras: every downloaded message is stamped with its `sender_id` (`record_senders`, heals legacy NULLs on window re-fetch) and unknown poster ids are resolved by `_resolve_senders` — batched `GetUsersRequest` (≤200 peers/RPC, lazy import), cache-miss-only queries, INSERT-OR-IGNORE results; a failing chunk warns on stderr, leaves the id uncached for retry, and never fails the download. Alias extras: both download modes end with `_fill_aliases` → scoped `aliases.fill_missing` (best-effort sibling of sender resolution — an unreachable LLM only warns, never sinks the download), reported as `FetchResult.aliases_filled` plus `alias_name` (this channel's own freshly assigned alias). Display: `_run_targets` labels numeric targets with their stored alias (`id <n> (<alias>)`; a never-stored channel's opener stays honestly bare) and result lines re-read the alias AFTER the worker, so a brand-new raw-id fetch shows its just-assigned name with `· aliases filled: <name>` — channel names only, topics skipped by design; username'd channels keep bare `@username` lines bit-for-bit.
+- `tgdigest/boards.py` — 2ch board fetching via api2ch (lazy import, anonymous read API — no credentials, no proxy; `[telegram].proxy` is Telegram-only by rule 2). Specs: `parse_board_spec` splits at the first `/` (lowercased board code `[a-z0-9_]+`, subject verbatim), rejecting garbage and literal `#<num>` anchors with guidance before any work. Aliases: `board_slug` derives `<board>_<sanitized-filter>` deterministically (`<board>_series` fallback for non-ASCII filters, 40-char cap, `_2`/`_3` collision suffixes against a taken set = stored channel aliases + canonical username forms + existing board aliases); no LLM fill pass — `aliases --fill` stays telegram-only. Sync: one subscription is ONE accumulating scope — every numbered thread matching the case-insensitive regex belongs to it, so перекат roll-overs need no machinery: `sync_board` lists (`threads(board)`, summaries deduped by num since listings repeat), adopts untracked matches ascending via full `thread(num)` fetches, then polls tracked threads via `posts_after(board, tnum, watermark)` passing the stored watermark AS-IS — the cursor is inclusive and per-thread scoping isn't promised, so every post is attributed defensively by `parent_id == owning thread num` (`_post_items`: foreign/stray posts skipped, boundary re-delivery dedupes on insert) — text '' for file-only posts (stored/counted, never prompted: rule 7's board analog), raw_json best-effort None. Dead threads surface as Api2chHTTPError(404)/upstream -3/-31 → warn-and-skip so one vanished rollover can't sink the run; everything else propagates (tolerance is reserved for genuine absence). `last_fetched_at` stamps even on no-op passes. `subscribe_boards` = parse-all-first, idempotent skip of existing pairs, deterministic slug assignment, first-sync-or-rollback per spec (a failed pass removes its row so `subscribe` stays retryable), zero-match stores + warns, ERROR lines continue past failures. Client lifecycle (`create_board_client`, close) lives in the CLI's `_board_subscribe_async`, keeping boards.py injectable for tests.
 - `tgdigest/digest.py` — LLM call + Markdown output: system prompt is built per run by `_summarize_system_prompt(language)` — base rules plus one language directive from `[digest].language` (`auto` default → match the majority language of the posts; explicit name like `"russian"` → translate everything into it, capitalized on embed, stored value untouched). Header (gains `- Topic:` for topic-scoped runs, `- Topics in period:` for whole-channel forum runs), summary body passed through **verbatim as the model wrote it** except `#<id>` mention linkification (`_md_links` — every citation becomes an in-file anchor `[#42](#42)`; no external URLs ever, rule 9), and an always-appended `## Posts (<N>)` section — **every** text post of the period, rendered by `posts_markdown` (the same renderer `_cmd_view -M` prints: bare-`### <id>` heading + italic author·reply·timestamp line; topic-grouped H2 sections on forum-shaped whole-channel runs). One pass per scope per period. Prompt post lines carry the author as `[#id | label(<tg id>) | timestamp]` via the shared `author_label` helper (username > full name > channel title > `unknown(<id>)`; NULL sender_id omits the segment; a stored reply adds `→ #<target>` after the author — markdown surfaces wrap the target in an anchor link (rule 9)) — same helper feeds the tail/`-M` italics and `view`. Topic-root chains are hidden at render time (`_display_reply`: a post whose `reply_to_msg_id == thread_id` is Telegram's bookkeeping link to its own topic, not a reply — no arrow on any surface; storage untouched). Whole-channel runs on forum-shaped rows group the prompt through `forum_sections` (shared with `_cmd_view`: stamp-driven, NULL bucket first, topics ordered by earliest post, titles from the cached `topics` table with `#<tid>` fallback); the system prompt tells the model to keep threads distinct plus a substance-over-labels rule (bullets carry key facts/claims in tight sentences — gist without opening any citation). Plain channels and topic-scoped runs stay flat/unchanged. Topic digests filter rows by `thread_id`; output files follow the alias contract (rule 9/15) — `<channel_alias>[_t<topic_alias>]_<period>.md` inside `out/<period.label>/` for daily digests (the writer mkdirs that path's parent; `_merged.md` stays flat at the out/ root), with bare-username/tg<id> and `_t<topicid>` fallbacks, resolved from DB state at write time; citations/headings work verbatim inside them (ids are group-wide unique). Progress output is stdout-only and flushed: `[scope]` lines for no-posts/textless periods, the pre-LLM `N text post(s) — generating digest ...`, and the written path; the `- Generated:` header stamp renders system-local like every other timestamp surface. `output_path()` exposes the alias-contract filename publicly for the CLI's skip gate; whose `merged=True` resolves the rolling `_merged.md` name shared by writer and gate for
 `--merged` scopes; `_collapse_blank_lines` normalizes post bodies render-time (interior blank lines drop everywhere: prompt, plain view, `-M`, tails — storage untouched).
-- `tgdigest/cli.py` — argparse wiring, `_run_summarize` orchestration (loops a multi-day selection chronologically, skipping each
+- `tgdigest/cli.py` — argparse wiring, provider dispatch (`_run_telegram` / `_run_board`; the board namespace currently has only `subscribe`, whose async phase `_board_subscribe_async` owns the api2ch client lifecycle — lazy factory with an ImportError→ConfigError hint and an awaited `close()` in finally, so sync surfaces stay injectable for tests), `_run_summarize` orchestration (loops a multi-day selection chronologically, skipping each
 period's scopes whose digest file exists unless `-f` — via the shared `digest.output_path`, so gate and writer can never disagree on names — then catch up the remaining targets once per channel for the whole selection and digest;
 targets dedupe on `(tg_id, topic)` for every period; under `--merged` gate and writer share the
 fixed `_merged.md` name instead of a period label), `_cmd_topics`, `_cmd_aliases`/`_print_alias_listing`, composite-spec parsing in view/summarize. Channel specs resolve through `_snapshot`/`_resolve_row` — id map first, then username, then the alias map (rule 15); anything handed to Telethon live (`update`, `topics`, summarize's refresh phase) is rewritten to stored usernames/ids, since aliases are a database-side spec surface only. Topic slots resolve after any refresh re-snapshot, so topics enumerated — and aliased — by this very run's catch-up are reachable in the same invocation; view treats an unknown topic alias as a clean exit-2 error before any output, summarize skips it like an unknown channel (exit 1). `_cmd_view` groups forum-shaped whole-channel output by thread stamp via `digest.forum_sections` ("No topic" first, topics by earliest post; plain `--- Topic: ... ---` separators / `-M` H2 headings). Username-less channels show their stored alias next to numeric ids on every stdout label (`aliases.alias_suffix`: view/remove headers `tg<n> (<alias>)`, topics listing `<title> (<id>) (<alias>)`) — digest scope labels stay title-first, so a bare `tg<id>` scope can never have an alias (rule 15), and unknown specs stay numeric.
@@ -119,9 +134,9 @@ per period + scope — later runs skip that day's scope whose file already exist
 
 ## Conventions
 
-- Python 3.14, stdlib-first (no extra deps without strong reason). Type hints throughout; `from __future__ import annotations` at module top.
+- Python 3.14 dev venv; `requires-python >= 3.11` is the declared floor (api2ch declares 3.11+) — stdlib-first beyond that (no extra deps without strong reason). Type hints throughout; `from __future__ import annotations` at module top.
 - **Version lives exactly once**: `tgdigest.__version__` in `tgdigest/__init__.py`; `pyproject.toml` declares it dynamic (`[tool.setuptools.dynamic] version = {attr = ...}`) and must never hardcode a number — the smoke suite's packaging guard fails if one creeps back. Bump `__init__.py` only: `tgdigest --version` is current immediately; `pip install -e .` refreshes installed dist metadata whenever you care. **Semver policy (bumped by the agent, no separate ask)**: every feature adds a minor bump (`0.24.0` → `0.25.0`), every bugfix a patch bump — same commit or immediately after it lands.
-- Lazy imports for heavy/optional deps (telethon, openai) inside functions — keeps startup fast and unit-testable paths dependency-free.
+- Lazy imports for heavy/optional deps (telethon, openai, api2ch) inside functions — keeps startup fast and unit-testable paths dependency-free.
 - DB migrations are additive and idempotent (`CREATE INDEX IF NOT EXISTS`, `PRAGMA table_info` checks in `_migrate`). Orphaned old tables (e.g. legacy `digest_state`) are left harmless — don't delete user data as a side effect of a refactor.
 - **UTC lives in the DB only; every user-facing timestamp renders system-local** — channels-table
   columns via `cli._fmt_ts`, digest post stamps and the `- Generated:` header line alike. Never print a
@@ -199,7 +214,25 @@ suffix rejection, llm_error exit 2; fetch-hook best-effort contract — broken L
 download stays intact, deterministic username alias lands anyway, steady state = zero extra calls;
 alias-next-to-id stdout pins (bare opener + named result line with `· aliases filled:` name for a
 raw-id fetch of a new channel, alias on both lines of a stored update, view/remove/topics headers
-carrying it, `@username` surfaces bit-for-bit unchanged and segment-free).
+carrying it, `@username` surfaces bit-for-bit unchanged and segment-free). 2ch board coverage: storage
+backstops (UNIQUE spec pair + UNIQUE alias, INSERT-OR-IGNORE dedupe counts = exact inserts), derived
+watermarks across two threads of one series, half-open ranges ordered by post_num ACROSS threads,
+LEFT-JOIN listing zeros for never-fetched subs, FK-cascade removal honesty, legacy-DB table creation;
+and the hermetic fetch layer (fake async api2ch client — zero network): spec parsing rejections
+(missing separator/empty parts/bad board code/`#<num>` anchors with guidance/uncompilable regex;
+escaped `\#` filters pass), first-`/` split keeping slashes+spaces in titles, deterministic slugs
+(`_series` fallback for non-ASCII, `_2`/`_3` collision order) with cross-provider reservations (channel
+alias + canonical username form squatting the base forces a suffix), foreign-parent_id attribution skip
+on both fetch paths, raw_json best-effort None on serialization failure, listing dedupe + ascending
+adoption regardless of listing order, watermark-as-is `posts_after` call shapes with boundary
+re-delivery deduping on insert, dead-thread warn-and-skip (real `Api2chUpstreamError(code=-31)` /
+`Api2chHTTPError(code=404)`) vs strict propagation of everything else (500 surfaces), no-op pass still
+stamps freshness; subscribe flows on fresh DBs — validate-all-first with zero storage/network, zero-match
+warn-and-store, idempotent re-subscribe skip with unchanged call log, failed first sync rolled back
+(retryable) while other specs continue, intra-run duplicate specs collapsing; CLI namespace end-to-end
+(boardcfg pinning its own paths): argparse exit-2 guards on non-subscribe leaves, success path (Done
+line, adopted/post counts, rows visible to a fresh reader, client `close()` awaited), failure path
+(exit 1, ERROR line, rollback, honest Done count) — stub factory restored in finally every time.
 
 Keep new coverage inside `tests/smoke.py`'s section style (fresh scratch state per run — never
 depend on leftover artifacts); pure logic (`periods.py`, `db.py`, config parsing) stays

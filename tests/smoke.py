@@ -59,7 +59,8 @@ settings = load_settings("config.toml")
 from telethon import TelegramClient  # noqa: F401
 from telethon.tl.types import Channel, Chat  # noqa: F401
 import python_socks  # noqa: F401
-print("PASS imports (telethon/openai/python-socks)")
+import api2ch  # noqa: F401  — declared board-provider dependency must stay importable in the venv
+print("PASS imports (telethon/openai/python-socks/api2ch)")
 
 # --- packaging guard: the version has exactly one home — pyproject must derive, never hardcode --
 import tomllib
@@ -2605,6 +2606,332 @@ s_lb.close(); legacy_b.unlink()
 
 print("PASS 2ch board storage: subscription backstops (spec+alias UNIQUE), post dedupe counts, derived watermarks,"
       " half-open ranges across a series, LEFT-JOIN listing zeros, cascade removal, legacy-DB table creation")
+
+# --------------------------------------------------- 2ch board fetch layer ----
+# Hermetic api2ch coverage: no network anywhere. A duck-typed async fake client exposes exactly the
+# call shapes boards.py uses (threads/thread/posts_after), plus REAL api2ch error instances for the
+# dead-thread tolerance pins. Each scenario runs on its own scratch DB; module-attribute stubs are
+# restored in finally, like every other section of this suite.
+from tgdigest import boards as bmod  # noqa: E402
+from api2ch import Api2chHTTPError, Api2chUpstreamError  # noqa: E402
+
+
+class FakePost:
+    """Duck-typed stand-in for api2ch.Post — the four attributes _post_items reads."""
+
+    def __init__(self, num, parent_id, ts, body):
+        self.num = num
+        self.parent_id = parent_id
+        self.timestamp = ts
+        self.body_text = body
+
+    def model_dump(self, mode="json"):  # best-effort raw_json source; signature mirrors pydantic's
+        return {"num": self.num, "parent_id": self.parent_id}
+
+
+class DumplessPost(FakePost):
+    """Serialization-failure shape (model_dump missing/non-callable) — _post_items must degrade to raw_json=None."""
+
+    model_dump = None  # attribute access yields None; calling it raises inside the best-effort guard
+
+
+def fake_summary(num, subject):
+    return SimpleNamespace(num=num, subject=subject)
+
+
+class SeriesClient:
+    """Fake Api2chAsync for board tests: scriptable responses + a full call log (shape pins)."""
+
+    def __init__(self):
+        self.calls = []               # ("threads", board) / ("thread", board, num) / ("posts_after", board, tnum, wm)
+        self.listing_error = None     # raised by threads() — listing failures propagate (subscribe rollback path)
+        self.thread_errors = {}       # thread num -> exception raised instead of a full-thread response
+        self.after_errors = {}        # tracked-thread num -> exception raised instead of an after-poll
+        self.listing = []             # summaries returned by threads()
+        self.thread_posts = {}        # adopted-thread num -> posts list
+        self.after_posts = {}         # polled thread num -> posts list
+        self.closed = False
+
+    async def threads(self, board):
+        self.calls.append(("threads", board))
+        if self.listing_error is not None:
+            raise self.listing_error
+        return SimpleNamespace(threads=list(self.listing))
+
+    async def thread(self, board, num):
+        self.calls.append(("thread", board, num))
+        if num in self.thread_errors:
+            raise self.thread_errors[num]
+        return SimpleNamespace(posts=self.thread_posts.get(num, []))
+
+    async def posts_after(self, board, tnum, wm):
+        self.calls.append(("posts_after", board, tnum, wm))
+        if tnum in self.after_errors:
+            raise self.after_errors[tnum]
+        return SimpleNamespace(posts=self.after_posts.get(tnum, []))
+
+    async def close(self):  # the CLI lifecycle awaits this — an async no-op keeps the contract honest
+        self.closed = True
+
+
+EPOCH = 1_767_225_600  # fixed epoch; stored dates are pinned via _post_items' ISO shape below only
+
+# --- spec parsing + deterministic slugs (pure, zero I/O) -------------------------------------------------
+assert bmod.parse_board_spec("s/GNULinux thread") == ("s", "GNULinux thread")   # first-/ split keeps spaces in titles intact
+assert bmod.parse_board_spec(" WRK /Some Thread ") == ("wrk", "Some Thread")    # board code lowercased, filter trimmed verbatim
+assert bmod.parse_board_spec("ai/linux/windows thread") == ("ai", "linux/windows thread")  # slashes inside the filter survive
+for bad in ("gnulinux thread", "/filter", "s/", "wr k/oil"):                    # missing separator / empty parts / illegal board code
+    try:
+        bmod.parse_board_spec(bad)
+        raise AssertionError(f"garbage spec {bad!r} must be a clean ConfigError")
+    except ConfigError as exc:
+        assert str(exc), "error messages are never empty"
+try:
+    bmod.parse_board_spec("s/GNULinux thread #12")   # literal #<number> = deferred per-thread targeting
+    raise AssertionError("a #<num> anchor must be rejected with guidance, not guessed at")
+except ConfigError as exc:
+    assert "not supported yet" in str(exc) and "GNULinux thread" in str(exc), str(exc)
+assert bmod.parse_board_spec("s/\\#\\d+ threads") == ("s", "\\#\\d+ threads")   # escaped-hash filters are legitimate regexes, not anchors
+try:
+    bmod.parse_board_spec("s/[unclosed")             # filter must compile as a regex before anything is stored
+    raise AssertionError("an uncompilable subject filter must be rejected")
+except ConfigError as exc:
+    assert "not a valid regex" in str(exc)
+
+assert bmod.board_slug("s", "GNULinux thread", set()) == "s_gnulinux_thread"
+assert bmod.board_slug("wrk", "Нефтяной тред?", set()) == "wrk_series"   # non-ASCII filters fall back to <board>_series
+_taken = {"s_gnulinux_thread"}
+assert bmod.board_slug("s", "GNULinux thread", _taken) == "s_gnulinux_thread_2"   # deterministic collision suffixes...
+_taken.add("s_gnulinux_thread_2")
+assert bmod.board_slug("s", "GNULinux thread", _taken) == "s_gnulinux_thread_3"   # ...in order
+
+# cross-provider alias reservations: no DB index spans two tables, so _reserved_aliases enforces them in code
+ra_p = Path("boards_reserved.db")
+ra_store = Store(ra_p)
+ra_store.add_channel(5001, "MixedCaseHandle", "H")            # username row -> canonical lowercase form reserved even without an alias
+ra_store.add_channel(5002, None, "Nameless Group")            # nameless channel: username_alias(None) is a safe no-op
+ra_store.set_channel_alias(5002, "wrk_series")                # telegram alias squatting the non-ASCII slug's base -> suffix must appear
+_reserved = bmod._reserved_aliases(ra_store)
+assert "mixedcasehandle" in _reserved and "wrk_series" in _reserved
+assert bmod.board_slug("wrk", "Нефтяной тред?", _reserved) == "wrk_series_2"
+ra_store.close(); ra_p.unlink()
+
+# --- post attribution / raw_json best-effort (pure) ------------------------------------------------------
+_items = bmod._post_items([FakePost(101, 101, EPOCH, "op"), FakePost(888, 777, EPOCH, "stray")], 101)
+assert [it[1] for it in _items] == [101]                       # foreign parent_id skipped — uniform attribution across both fetch paths
+assert '"num": 101' in _items[0][4]                            # raw_json carries the best-effort dump
+dt.datetime.fromisoformat(_items[0][2])                        # ISO-UTC timestamp shape parses (same storage contract as Telegram)
+_items2 = bmod._post_items([DumplessPost(205, 102, EPOCH, "")], 102)
+assert _items2[0][3] == "" and _items2[0][4] is None           # file-only shape stays text=''; serialization failure degrades to raw_json=None
+
+# --- sync lifecycle: adoption -> rollover -> watermark polling -------------------------------------------
+sync_p = Path("boards_sync.db")
+sy = Store(sync_p)
+scid = sy.add_board_subscription("s", "GNULinux thread", "s_gnulinux_thread")
+
+
+def _row_s():
+    return sy.find_board_channel("s", "GNULinux thread")
+
+
+cli_a = SeriesClient()
+# pass 1 — two matching threads (case-insensitive), listed out of order, one repeated (dedupe pin), plus a non-match
+cli_a.listing = [fake_summary(102, "gnulinux thread II"), fake_summary(900, "Some unrelated thread"),
+                 fake_summary(101, "GNULinux thread I"), fake_summary(101, "GNULinux thread I")]
+cli_a.thread_posts[101] = [FakePost(101, 101, EPOCH, "op of thread I"), FakePost(150, 101, EPOCH, "reply"),
+                           FakePost(888, 777, EPOCH, "stray leak")]      # foreign parent_id -> skipped at attribution time
+cli_a.thread_posts[102] = [FakePost(102, 102, EPOCH, ""), DumplessPost(205, 102, EPOCH, "")]
+
+res_a1 = asyncio.run(bmod.sync_board(cli_a, sy, _row_s()))
+assert res_a1.matched_threads == 2 and res_a1.adopted_threads == [101, 102]   # listing dedupe + ascending adoption regardless of order
+assert res_a1.new_posts == 4                                                  # stray skipped; both threads stored in full
+assert sy.board_thread_watermarks(scid) == {101: 150, 102: 205}               # watermarks derive from posts alone — no bookkeeping columns
+assert [r["post_num"] for r in sy.board_posts(scid)] == [101, 102, 150, 205]
+assert cli_a.calls[:3] == [("threads", "s"), ("thread", "s", 101), ("thread", "s", 102)]   # nothing polled on a first sync
+
+# pass 2 — a rollover (#103) appeared while tracked threads get polled at their stored watermarks, AS-IS
+cli_a.listing = [fake_summary(101, "GNULinux thread I"), fake_summary(102, "gnulinux thread II"),
+                 fake_summary(103, "GNULinux thread III")]
+cli_a.thread_posts[103] = [FakePost(103, 103, EPOCH, "op of thread III"), FakePost(350, 103, EPOCH, "reply")]
+cli_a.after_posts = {
+    101: [FakePost(150, 101, EPOCH, "redelivered boundary post"), FakePost(160, 101, EPOCH, "new reply")],
+    102: [FakePost(999, 888, EPOCH, "foreign leak during polling")],   # stray skipped; nothing new for thread 102
+}
+res_a2 = asyncio.run(bmod.sync_board(cli_a, sy, _row_s()))
+# +2 from adopting rollover #103 (op + reply), +1 new reply in tracked thread 101; the redelivered boundary post dedupes on insert
+assert res_a2.matched_threads == 3 and res_a2.adopted_threads == [103] and res_a2.new_posts == 3
+_after_calls = [c for c in cli_a.calls if c[0] == "posts_after"]
+assert _after_calls == [("posts_after", "s", 101, 150), ("posts_after", "s", 102, 205)]   # stored watermark passed verbatim: the cursor is inclusive and INSERT OR IGNORE dedupes boundary re-delivery
+assert sy.board_thread_watermarks(scid) == {101: 160, 102: 205, 103: 350}
+assert 999 not in [r["post_num"] for r in sy.board_posts(scid)]
+
+# pass 3 — nothing new anywhere: polls still run at the fresh watermarks and last_fetched_at is re-stamped (freshness contract)
+cli_a.after_posts = {}
+_mark = len(cli_a.calls)
+_ts_before = _row_s()["last_fetched_at"]
+res_a3 = asyncio.run(bmod.sync_board(cli_a, sy, _row_s()))
+assert res_a3.matched_threads == 3 and res_a3.adopted_threads == [] and res_a3.new_posts == 0
+assert cli_a.calls[_mark:] == [("threads", "s"), ("posts_after", "s", 101, 160),
+                               ("posts_after", "s", 102, 205), ("posts_after", "s", 103, 350)]
+assert _row_s()["last_fetched_at"] is not None and \
+    dt.datetime.fromisoformat(_row_s()["last_fetched_at"]) >= dt.datetime.fromisoformat(_ts_before)   # stamped even on a no-op pass
+sy.close(); sync_p.unlink()
+
+# --- dead-thread tolerance + strict propagation ------------------------------------------------------------
+dead_p = Path("boards_dead.db")
+ds = Store(dead_p)
+dcid = ds.add_board_subscription("s", "GNULinux thread", "s_gnulinux_thread")
+
+
+def _row_d():
+    return ds.find_board_channel("s", "GNULinux thread")
+
+
+cli_b = SeriesClient()
+cli_b.listing = [fake_summary(101, "GNULinux thread I"), fake_summary(202, "GNULinux thread II")]
+cli_b.thread_posts[101] = [FakePost(101, 101, EPOCH, "op")]
+# REAL api2ch error: a vanished rollover must warn-and-skip, never sink the run
+cli_b.thread_errors[202] = Api2chUpstreamError("post missing or thread absent", code=-31)
+err_dead = io.StringIO()
+with contextlib.redirect_stderr(err_dead):
+    res_b1 = asyncio.run(bmod.sync_board(cli_b, ds, _row_d()))
+assert "#202" in err_dead.getvalue() and "gone" in err_dead.getvalue()      # stderr warning names the dead thread
+assert res_b1.adopted_threads == [101] and res_b1.new_posts == 1
+assert ds.board_thread_watermarks(dcid) == {101: 101}
+
+# a tracked thread dying mid-life: its poll warns and skips; stored history stays untouched
+cli_b.after_errors[101] = Api2chHTTPError("not found", code=404)
+err_dead2 = io.StringIO()
+with contextlib.redirect_stderr(err_dead2):
+    res_b2 = asyncio.run(bmod.sync_board(cli_b, ds, _row_d()))              # listing still matches; 202 dies on adoption again (tolerated), 101 dies on poll (tolerated)
+assert "#101" in err_dead2.getvalue() and "gone" in err_dead2.getvalue()
+assert res_b2.new_posts == 0 and ds.board_thread_watermarks(dcid) == {101: 101}   # history preserved, nothing lost
+
+# anything that is NOT genuine thread absence propagates — tolerance is not a blanket swallow
+cli_c = SeriesClient()
+cli_c.listing = [fake_summary(303, "GNULinux thread weird")]
+cli_c.thread_errors[303] = Api2chHTTPError("mirror blew up", code=500)
+try:
+    asyncio.run(bmod.sync_board(cli_c, ds, _row_d()))
+    raise AssertionError("a 500 must surface — silent tolerance is reserved for genuine absence")
+except Api2chHTTPError as exc:
+    assert exc.code == 500
+ds.close(); dead_p.unlink()
+
+# --- subscribe_boards: atomicity, idempotency, rollback, zero-match promise --------------------------------
+sub_p = Path("boards_sub.db")
+ss = Store(sub_p)
+
+# validate-all-first: one bad spec means nothing at all is stored or fetched (channels --remove atomicity, board flavor)
+cli_s = SeriesClient()
+try:
+    asyncio.run(bmod.subscribe_boards(cli_s, ss, ["s/GNULinux thread", "no-separator-here"]))
+    raise AssertionError("a garbage spec must abort the whole run before any work")
+except ConfigError as exc:
+    assert "BOARD/SUBJECT-FILTER" in str(exc)
+assert ss.list_board_channels() == [] and cli_s.calls == []                  # zero storage, zero network
+
+# healthy client but no matching threads yet — the subscription stores anyway with a warning (rollover promise)
+cli_ok = SeriesClient()
+cli_ok.listing = [fake_summary(900, "Something else entirely")]
+out_s1 = io.StringIO(); err_s1 = io.StringIO()
+with contextlib.redirect_stdout(out_s1), contextlib.redirect_stderr(err_s1):
+    results_c1, fails_c1 = asyncio.run(bmod.subscribe_boards(cli_ok, ss, ["s/GNULinux thread"]))
+assert (len(results_c1), fails_c1) == (1, 0) and results_c1[0].matched_threads == 0
+_row_sub = ss.find_board_channel("s", "GNULinux thread")
+assert _row_sub is not None and _row_sub["alias"] == "s_gnulinux_thread" and results_c1[0].alias == "s_gnulinux_thread"   # deterministic slug through the full path
+assert "no threads match" in err_s1.getvalue()                               # warning points at later syncs adopting new numbered threads
+assert "Subscribing s/GNULinux thread ..." in out_s1.getvalue() and "adopted 0 thread(s), +0 post(s)" in out_s1.getvalue()
+
+# re-subscribe is idempotent: reports the stored alias, zero network work for it
+_calls_before = len(cli_ok.calls)
+out_s2 = io.StringIO()
+with contextlib.redirect_stdout(out_s2):
+    results_c2, fails_c2 = asyncio.run(bmod.subscribe_boards(cli_ok, ss, ["s/GNULinux thread"]))
+assert (len(results_c2), fails_c2) == (0, 0) and "already subscribed as s_gnulinux_thread" in out_s2.getvalue()
+assert len(cli_ok.calls) == _calls_before
+
+# failed first sync rolls the subscription back so `subscribe` stays a working retry path; other specs continue.
+cli_bad = SeriesClient()
+cli_bad.listing_error = Api2chHTTPError("mirror unreachable", code=503)      # listing failure -> per-spec ERROR line, run continues with the rest
+out_s3 = io.StringIO(); err_s3 = io.StringIO()
+with contextlib.redirect_stdout(out_s3), contextlib.redirect_stderr(err_s3):
+    results_c3, fails_c3 = asyncio.run(bmod.subscribe_boards(cli_bad, ss, ["wrk/Oil thread", "s/GNULinux thread"]))
+assert (len(results_c3), fails_c3) == (0, 1)                                 # wrk failed + rolled back; s skipped as already subscribed
+assert ss.find_board_channel("wrk", "Oil thread") is None                    # rollback left nothing behind — retryable
+assert "ERROR subscribing wrk/Oil thread" in err_s3.getvalue() and "(nothing stored)" in err_s3.getvalue()
+assert ss.board_channel_by_alias("s_gnulinux_thread") is not None            # the failure touched no other subscription
+
+# healthy retry succeeds (stores + adopts), and a duplicate spec within one run dedupes — first occurrence wins
+cli_ok2 = SeriesClient()
+cli_ok2.listing = [fake_summary(77, "Oil thread")]
+cli_ok2.thread_posts[77] = [FakePost(77, 77, EPOCH, "op"), FakePost(88, 77, EPOCH, "reply")]
+out_s4 = io.StringIO()
+with contextlib.redirect_stdout(out_s4):
+    results_c4, fails_c4 = asyncio.run(bmod.subscribe_boards(cli_ok2, ss, ["wrk/Oil thread", "wrk/Oil thread"]))
+assert (len(results_c4), fails_c4) == (1, 0) and results_c4[0].adopted_threads == [77] and results_c4[0].new_posts == 2
+assert out_s4.getvalue().count("Subscribing wrk/Oil thread") == 1            # intra-run duplicate specs collapse to one pass
+assert ss.board_channel_by_alias("wrk_oil_thread")["board"] == "wrk"         # slug assigned; no collision against the reserved set here
+ss.close(); sub_p.unlink()
+
+# --- board namespace end-to-end through cli_mod.main (stubbed client factory) --------------------------------
+Path("boardcfg.toml").write_text("""\
+[paths]
+db = "boards_cli.db"
+session = "boards_cli.session"
+out_dir = "boards_out"
+credentials = "boards_creds.toml"    # absent — the board provider has no credentials; pinned so discovery stays honest
+""")
+
+# argparse guards: the namespace exists with `subscribe` only for now; every other leaf is exit 2, no config work
+for _argv in (["board"], ["board", "view"], ["board", "summarize", "--yesterday"]):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
+            cli_mod.main(_argv)
+        raise AssertionError(f"board {_argv!r} must be rejected by argparse before any command runs")
+    except SystemExit as exc:
+        assert exc.code == 2, (_argv, exc.code)
+
+cli_e = SeriesClient()
+cli_e.listing = [fake_summary(101, "GNULinux thread")]
+cli_e.thread_posts[101] = [FakePost(101, 101, EPOCH, "op"), FakePost(150, 101, EPOCH, "reply")]
+_orig_client_factory = bmod.create_board_client
+bmod.create_board_client = lambda: cli_e
+out_cli = io.StringIO(); err_cli = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_cli), contextlib.redirect_stderr(err_cli):
+        rc_cli = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-c", "s/GNULinux thread"])
+finally:
+    bmod.create_board_client = _orig_client_factory                         # stub restored — later sections see the real factory again
+assert rc_cli == 0 and cli_e.closed is True                                 # client lifecycle closes even on success (awaited in _board_subscribe_async)
+assert "s_gnulinux_thread: adopted 1 thread(s), +2 post(s)" in out_cli.getvalue()
+assert "Done: 1 subscription(s) synced, 0 error(s)." in out_cli.getvalue()
+
+# rows are visible from a fresh reader (main() closed its own store inside the with-block)
+rc_reader = Store(Path("boards_cli.db"))
+_rc_rows = rc_reader.list_board_channels()
+assert len(_rc_rows) == 1 and _rc_rows[0]["alias"] == "s_gnulinux_thread" and _rc_rows[0]["post_count"] == 2
+rc_reader.close(); Path("boards_cli.db").unlink()
+
+# failure path: exit 1, ERROR line, nothing stored (rollback), Done counts the error honestly
+cli_f = SeriesClient()
+cli_f.listing_error = Api2chHTTPError("mirror unreachable", code=503)
+bmod.create_board_client = lambda: cli_f
+out_cli2 = io.StringIO(); err_cli2 = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_cli2), contextlib.redirect_stderr(err_cli2):
+        rc_cli2 = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-c", "wrk/Down thread"])
+finally:
+    bmod.create_board_client = _orig_client_factory
+assert rc_cli2 == 1 and cli_f.closed is True                                # lifecycle closes even when the pass fails
+assert "ERROR subscribing wrk/Down thread" in err_cli2.getvalue()
+assert "Done: 0 subscription(s) synced, 1 error(s)." in out_cli2.getvalue()
+Path("boards_cli.db").unlink(missing_ok=True)                               # main() closed its store; scratch stays tidy
+
+print("PASS 2ch board fetch layer: spec parsing rejections (incl. escaped-hash filters pass), deterministic slugs + collision suffixes,"
+      " cross-provider alias reservations, foreign-post attribution skip, raw_json best-effort fallback, adoption/rollover/watermark-as-is polling"
+      " with boundary dedupe, dead-thread warn-and-skip vs strict propagation, subscribe atomicity/idempotency/rollback/zero-match store,"
+      " CLI namespace end-to-end (exit codes, Done lines, client close lifecycle)")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")

@@ -7,11 +7,12 @@ name = "tgdigest"
 dynamic = ["version"]  # single source of truth: tgdigest.__version__ — never hardcode here
 description = "Download new posts from Telegram channels and summarize them with a local LLM (llama.cpp)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # api2ch (board provider) declares 3.11+; the repo dev venv is newer
 dependencies = [
     "telethon>=1.34",
     "openai>=1.40",
     "python-socks[asyncio]>=2.0",  # SOCKS/HTTP proxy support for Telethon
+    "api2ch>=2.1,<3",              # 2ch board thread-series provider (anonymous read API)
 ]
 
 [project.scripts]

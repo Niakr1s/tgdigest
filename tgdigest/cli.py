@@ -155,6 +155,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="delete a channel together with its posts (repeatable). All specs are validated "
              "first — an unknown spec removes nothing at all",
     )
+
+    # Board provider namespace (2ch thread series via api2ch) — same dest="command" reuse and
+    # set_defaults(provider=...) stamping as telegram, so leaf names can never collide across providers.
+    bd = sub.add_parser(
+        "board",
+        help="2ch boards provider: subscribe to numbered-thread series and keep them current",
+    )
+    bd.set_defaults(provider="board")
+    bd_sub = bd.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    bsub = bd_sub.add_parser(
+        "subscribe", parents=[cfg],
+        help="add a thread-series subscription: BOARD/SUBJECT-FILTER specs are matched case-insensitively "
+             "against live thread titles; every matching numbered thread — including future roll-overs — "
+             "belongs to this one scope. Re-subscribing an existing pair just reports its alias",
+    )
+    bsub.add_argument(
+        "-c", "--spec", action="append", required=True, dest="specs", metavar="BOARD/SUBJECT-FILTER",
+        help="board spec like 's/GNULinux thread' (quote it — titles contain spaces), repeatable; "
+             "the filter is a case-insensitive regex matched against thread subjects. Individual "
+             "threads (#<number>) cannot be targeted yet",
+    )
     return parser
 
 
@@ -792,12 +814,13 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
     # Provider dispatch: each namespace stamps its own `provider` via set_defaults while the leaf
-    # command overwrites args.command as parsing descends — both are known here. Only `telegram`
-    # exists today; future providers (board ...) add their own branch without touching this one,
-    # and same-named leaves across namespaces can never collide.
+    # command overwrites args.command as parsing descends — both are known here. Every provider gets
+    # its own branch and same-named leaves across namespaces can never collide.
     provider = getattr(args, "provider", None)
     if provider == "telegram":
         return _run_telegram(settings, args)
+    if provider == "board":
+        return _run_board(settings, args)
     raise ConfigError(f"unknown provider {provider!r}")  # argparse guards this; defensive only
 
 
@@ -859,6 +882,42 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
         # summarize (default command path)
         return _run_summarize(settings, store, args)
+
+
+def _run_board(settings: Settings, args: argparse.Namespace) -> int:
+    """Dispatch for the board namespace — args.command is the leaf name (subscribe/...).
+
+    Boards have no login counterpart (api2ch is an anonymous read API), and [telegram].proxy never
+    applies to board traffic; the api2ch client talks to public mirrors directly.
+    """
+    cmd = args.command
+
+    if cmd == "subscribe":
+        specs = getattr(args, "specs", None) or []
+        with Store(settings.paths.db) as store:
+            results, failures = asyncio.run(_board_subscribe_async(store, specs))
+        print(f"Done: {len(results)} subscription(s) synced, {failures} error(s).")
+        return 1 if failures else 0
+
+    raise ConfigError(f"unknown board command: {cmd!r}")  # argparse guards this; defensive only
+
+
+async def _board_subscribe_async(store: Store, specs: list[str]):
+    """One async phase for `board subscribe` — client lifecycle lives here so the sync surfaces and
+    tests keep working with injected fake clients. Spec parsing (and its exit-2 validation) happens
+    inside boards.subscribe_boards BEFORE any storage or network work."""
+    from . import boards as bdmod
+
+    try:
+        client = bdmod.create_board_client()
+    except ImportError as exc:  # api2ch missing despite the declared dependency — clean hint, no traceback
+        raise ConfigError(
+            f"the board provider needs the api2ch package ({exc}) — reinstall with `.venv/bin/python -m pip install -e .`"
+        ) from None
+    try:
+        return await bdmod.subscribe_boards(client, store, specs)
+    finally:
+        await client.close()
 
 
 def _silence_broken_pipe() -> None:

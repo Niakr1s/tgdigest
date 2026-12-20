@@ -13,7 +13,7 @@ The Telegram Bot API cannot read arbitrary channels — a bot only sees chats it
 
 ## Prerequisites
 
-1. **Python 3.10+**
+1. **Python 3.11+**
 2. **Telegram API credentials**: create an app at <https://my.telegram.org> → *API development tools* → note down `api_id` and `api_hash`.
 3. **A running llama.cpp server** (any OpenAI-compatible local server works, e.g. Ollama):
 
@@ -78,7 +78,7 @@ If Telegram is unreachable you get a clean `error: Could not reach Telegram — 
 
 ## Workflow
 
-Every command lives under its provider namespace (`telegram` today); cross-provider top-level commands come later, when there are providers to span.
+Every command lives under its provider namespace — `telegram` for channels and `board` for 2ch thread series (subscribe only so far); cross-provider top-level commands come later, when there are providers to span.
 
 ```bash
 # one-time interactive login (prompts for phone number + code; session reused afterwards)
@@ -128,6 +128,11 @@ tgdigest telegram channels
 
 # remove a channel you no longer care about (deletes its stored posts too)
 tgdigest telegram channels --remove some_channel     # repeatable; @username, t.me link or numeric id
+
+# BOARDS (2ch) — subscribe to a numbered-thread SERIES: one board + subject filter (case-insensitive regex).
+# Every matching thread — including future roll-overs — belongs to this single scope and is adopted by later syncs.
+# Anonymous read API: no login, no credentials, no proxy. Digesting boards lands in a follow-up; today subscribe imports and keeps the series current.
+tgdigest board subscribe -c 's/GNULinux thread'      # quote it — titles contain spaces; repeatable
 ```
 
 - **`fetch` = window, `update` = catch-up.** `fetch` always grabs the newest N posts regardless of what's stored (idempotent re-sync, and the way you *add* channels). `update` pulls every post newer than a channel's bookmark with no cap — message ids are monotonic, so one successful update after a period ends guarantees that period is complete. Typical setup: cron runs `update` several times a day; `fetch -c new_channel` when adding channels.
@@ -161,11 +166,12 @@ tgdigest/
 ├── config.example.toml   # copy to ~/.config/tgdigest/config.toml (credentials live separately)
 ├── pyproject.toml
 └── tgdigest/
-    ├── cli.py            # CLI entry point (provider namespaces — telegram login/fetch/update/topics/view/summarize/aliases/channels)
+    ├── cli.py            # CLI entry point (provider namespaces — telegram login/fetch/update/topics/view/summarize/aliases/channels; board subscribe)
     ├── config.py         # TOML + env-var configuration
-    ├── db.py             # SQLite schema, migrations, date-range queries, forum-topic + sender + alias caches
+    ├── db.py             # SQLite schema, migrations, date-range queries, forum-topic + sender + alias caches, board storage
     ├── periods.py        # local-timezone period resolution (days, ISO weeks, completeness rules)
     ├── fetch.py          # Telethon downloader: window import (`fetch`) + uncapped catch-up (`update`), topic stamping, sender resolution
+    ├── boards.py         # api2ch board sync: thread-series subscriptions, rollover adoption, watermark polling
     ├── aliases.py        # channel/topic spec aliases: deterministic username form + batched LLM naming from titles
     └── digest.py         # LLM call, Markdown output per period
 ```
