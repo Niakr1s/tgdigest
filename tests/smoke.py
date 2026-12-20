@@ -2533,8 +2533,9 @@ print("PASS alias-next-to-id stdout: bare opener + named result for raw-id fetch
       " update lines, view/remove/topics headers; @username surfaces bit-for-bit unchanged")
 
 # --------------------------------------------------- 2ch board storage ----
-# Parallel provider tables (board_channels + board_posts), pure-DB — the api2ch fetch layer lands on
-# top in a later commit. Isolated scratch DBs keep every count exact, like the alias-fill section.
+# Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —
+# the api2ch fetch layer lands on top in a later commit. Isolated scratch DBs keep every count exact,
+# like the alias-fill section.
 board_p = Path("boards_store.db")
 sb = Store(board_p)
 
@@ -2579,9 +2580,28 @@ assert rows[empty_cid]["post_count"] == 0 and rows[empty_cid]["latest_post"] is 
 sb.touch_board_fetched(cid, "2026-12-20T12:00:00+00:00")
 assert sb.find_board_channel("s", "GNULinux thread")["last_fetched_at"] == "2026-12-20T12:00:00+00:00"
 
-# removal cascades to posts (FK ON DELETE CASCADE) and reports existence honestly
+# thread lifecycle registry (board_threads): adoption upserts listing metadata + the active flag;
+# OP time — never the thread number — is the ordering key; deactivation freezes history, re-listing resumes.
+sb.adopt_board_thread(cid, 2165, "GNU/Linux discussion", "2026-12-19T00:00:00+00:00")
+sb.adopt_board_thread(cid, 2166, "", "2026-12-20T08:00:00+00:00")        # empty subject cached verbatim — labels fall back to #<num>
+assert [(r["thread_num"], r["subject"], r["active"]) for r in sb.list_board_threads(cid)] == [
+    (2165, "GNU/Linux discussion", 1), (2166, "", 1),
+]                                                     # created_ts ascending; thread number only breaks ties
+sb.adopt_board_thread(cid, 3000, "veteran series", "2026-12-18T00:00:00+00:00")   # highest thread number, oldest OP → sorts FIRST (time-keyed order)
+assert [r["thread_num"] for r in sb.list_board_threads(cid)] == [3000, 2165, 2166]
+
+sb.set_board_thread_active(cid, 2166, False)                            # vanished from the listing → frozen history
+assert [r["thread_num"] for r in sb.list_board_threads(cid, include_inactive=False)] == [3000, 2165]
+sb.adopt_board_thread(cid, 2166, "GNU/Linux discussion (cont.)", "2026-12-20T08:00:00+00:00")   # reappears → resumes + renames
+row_2166 = next(r for r in sb.list_board_threads(cid) if r["thread_num"] == 2166)
+assert row_2166["active"] == 1 and row_2166["subject"] == "GNU/Linux discussion (cont.)"
+sb.adopt_board_thread(cid, 3000, "", "2026-12-18T00:00:00+00:00")       # empty live subject never erases a cached title
+assert next(r for r in sb.list_board_threads(cid) if r["thread_num"] == 3000)["subject"] == "veteran series"
+
+# removal cascades to posts AND lifecycle rows (FK ON DELETE CASCADE) and reports existence honestly
 assert sb.remove_board_channel(cid) is True
 assert sb.board_posts(cid) == [] and sb.board_thread_watermarks(cid) == {}
+assert sb.list_board_threads(cid) == []
 assert sb.remove_board_channel(cid) is False
 sb.close(); board_p.unlink()
 
@@ -2604,8 +2624,41 @@ s_lb.add_board_posts(lcid, [(1, 42, "2026-12-19T00:00:00+00:00", "hi", None)])
 assert [r["post_num"] for r in s_lb.board_posts_in_range(lcid, "2026-01-01", "2027-01-01")] == [42]
 s_lb.close(); legacy_b.unlink()
 
+# legacy DB pin: board data stored BEFORE board_threads existed is seeded on open — one optimistic row per
+# tracked thread, OP time = MIN(stored date) regardless of insertion order; later adoptions are never clobbered.
+legacy_bt = Path("legacy_boardthreads.db")
+lb2 = sqlite3.connect(str(legacy_bt))
+lb2.executescript("""
+CREATE TABLE board_channels (id INTEGER PRIMARY KEY, board TEXT NOT NULL, subject_filter TEXT NOT NULL,
+                             alias TEXT NOT NULL UNIQUE, added_at TEXT NOT NULL DEFAULT (datetime('now')),
+                             last_fetched_at TEXT, UNIQUE(board, subject_filter));
+CREATE TABLE board_posts (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL REFERENCES board_channels(id) ON DELETE CASCADE,
+                          thread_num INTEGER NOT NULL, post_num INTEGER NOT NULL, date TEXT NOT NULL,
+                          text TEXT NOT NULL DEFAULT '', raw_json TEXT, UNIQUE(channel_id, post_num));
+INSERT INTO board_channels (board, subject_filter, alias) VALUES ('s', 'GNULinux thread', 's_gnulinux_thread');
+-- the later post is inserted FIRST: OP time must come from MIN(date), not insertion order
+INSERT INTO board_posts (channel_id, thread_num, post_num, date, text) VALUES
+    (1, 2165, 101, '2026-12-19T01:30:00+00:00', 'reply'),
+    (1, 2165, 100, '2026-12-19T00:00:00+00:00', 'opener'),
+    (1, 2166, 500, '2026-12-20T08:00:00+00:00', '');
+""")
+lb2.commit(); lb2.close()
+s_bt = Store(legacy_bt)   # opening runs SCHEMA (creates board_threads) + _migrate (seeds from stored posts)
+bt_rows = s_bt.list_board_threads(1)
+assert [(r["thread_num"], r["subject"], r["active"]) for r in bt_rows] == [
+    (2165, "", 1), (2166, "", 1),
+]                                                    # one row per tracked thread; oldest OP first regardless of insertion order
+assert bt_rows[0]["created_ts"] == "2026-12-19T00:00:00+00:00"   # MIN(date) — the reply inserted first must not win
+s_bt.adopt_board_thread(1, 2165, "GNU/Linux discussion", "2026-12-19T00:00:00+00:00")
+s_bt.close()
+s_bt = Store(legacy_bt)   # reopen → backfill re-runs but INSERT OR IGNORE leaves adopted rows untouched (idempotent, never destructive)
+assert len(s_bt.list_board_threads(1)) == 2 and s_bt.list_board_threads(1)[0]["subject"] == "GNU/Linux discussion"
+s_bt.close(); legacy_bt.unlink()
+
 print("PASS 2ch board storage: subscription backstops (spec+alias UNIQUE), post dedupe counts, derived watermarks,"
-      " half-open ranges across a series, LEFT-JOIN listing zeros, cascade removal, legacy-DB table creation")
+      " half-open ranges across a series, LEFT-JOIN listing zeros, cascade removal, thread lifecycle registry"
+      " (adopt/deactivate/reactivate, OP-time ordering beats thread numbers, empty-subject cache guard),"
+      " legacy-DB table creation + board_threads backfill seeding with idempotent reopen")
 
 # --------------------------------------------------- 2ch board fetch layer ----
 # Hermetic api2ch coverage: no network anywhere. A duck-typed async fake client exposes exactly the

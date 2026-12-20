@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS users (
 -- 2ch board thread-series subscriptions — the parallel provider to `channels`. One row is one
 -- subscription: a board code plus a case-insensitive subject filter matched against live thread
 -- listings; every numbered thread matching it accumulates as ONE digest scope (the series — a
--- rollover is just another match appearing, so no current-thread bookkeeping column exists).
+-- rollover is just another match appearing). Per-thread lifecycle state lives in `board_threads`
+-- below; this table keeps no per-thread bookkeeping of its own.
 -- The alias is a deterministic slug assigned at subscribe time (no LLM fill pass); its global
 -- uniqueness against Telegram channel aliases is code-enforced at assignment, keeping `-c <token>`
 -- resolution and digest filenames collision-free across providers.
@@ -79,10 +80,11 @@ CREATE TABLE IF NOT EXISTS board_channels (
 -- Board posts: one row per 2ch post. `post_num` is api2ch's board-wide unique monotonic id — it
 -- doubles as the digest citation anchor (the Telegram message_id analog, so #<num> mentions and
 -- ### <id> headings work verbatim). `thread_num` records which numbered thread a post came from:
--- series provenance across roll-overs, and the derivable set of tracked threads + per-thread catch-up
--- watermarks (MAX(post_num) GROUP BY thread_num — no stored cursor column anywhere). File-only posts
--- store text '' — excluded from LLM prompts but counted in headers, rule 7's board analog. No FK
--- beyond channel_id: a vanished thread takes nothing with it; stored posts always survive.
+-- series provenance across roll-overs, and per-thread catch-up watermarks stay derivable from here
+-- (MAX(post_num) GROUP BY thread_num — no cursor column is ever stored); lifecycle state lives in
+-- `board_threads` below. File-only posts store text '' — excluded from LLM prompts but counted in
+-- headers, rule 7's board analog. No FK beyond channel_id: a vanished thread takes nothing with it;
+-- stored posts always survive.
 CREATE TABLE IF NOT EXISTS board_posts (
     id          INTEGER PRIMARY KEY,
     channel_id  INTEGER NOT NULL REFERENCES board_channels(id) ON DELETE CASCADE,
@@ -94,6 +96,23 @@ CREATE TABLE IF NOT EXISTS board_posts (
     UNIQUE(channel_id, post_num)         -- overlapping catch-up windows dedupe via INSERT OR IGNORE
 );
 CREATE INDEX IF NOT EXISTS idx_board_posts_channel_date ON board_posts(channel_id, date);
+
+-- Thread lifecycle registry for board subscriptions: one row per numbered thread associated with a
+-- subscription. `active` is decided purely by live-listing membership — listed threads are polled
+-- for new posts, vanished ones freeze (stored history stays fully digestible) and reactivate if they
+-- ever reappear in a listing. `subject` caches the listing summary's title verbatim ('' falls back to
+-- #<num> in labels); `created_ts` is the OP post's time — the ordering key for view/digest thread
+-- sections, NOT the thread number (rollover order can disagree with numbering). No cursors here:
+-- watermarks remain derived from board_posts alone. Legacy databases backfill one optimistic row per
+-- stored thread on open (see _migrate).
+CREATE TABLE IF NOT EXISTS board_threads (
+    channel_id  INTEGER NOT NULL REFERENCES board_channels(id) ON DELETE CASCADE,
+    thread_num  INTEGER NOT NULL,        -- api2ch thread number — provenance + API handle only
+    subject     TEXT NOT NULL DEFAULT '',-- cached thread title from the listing; refreshed when seen live
+    created_ts  TEXT NOT NULL,           -- ISO-8601 UTC of the OP post (thread "newness" key)
+    active      INTEGER NOT NULL DEFAULT 1,  -- 1 = seen in a live listing → polled; 0 = frozen history
+    UNIQUE(channel_id, thread_num)       -- one lifecycle row per thread per subscription
+);
 
 -- The old digest_state (watermark) table was removed when summarize() moved to
 -- time-period selection; existing databases may still contain it as a harmless orphan.
@@ -126,6 +145,19 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # topic alias only needs uniqueness within its own group.
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_alias ON channels(alias) WHERE alias IS NOT NULL")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_alias ON topics(tg_id, alias) WHERE alias IS NOT NULL")
+    # Seed board_threads for databases created before the lifecycle table existed: one row per thread
+    # already stored under a subscription — subject '' until the next listing pass refreshes it from
+    # ThreadSummary.subject, OP time derived as MIN(post date), optimistic active=1 that the first sync
+    # corrects. INSERT OR IGNORE + explicit commit (this is DML; nothing else in _migrate commits):
+    # rows the fetch layer adopts later — with real subjects/timestamps — are never overwritten, and
+    # re-running on every open stays a harmless no-op once all stored threads have their row.
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO board_threads (channel_id, thread_num, subject, created_ts, active)
+        SELECT channel_id, thread_num, '', MIN(date), 1 FROM board_posts GROUP BY channel_id, thread_num
+        """
+    )
+    conn.commit()
 
 
 def open_db(path: str | Path) -> sqlite3.Connection:
@@ -541,3 +573,40 @@ class Store:
             "SELECT thread_num, post_num, date, text FROM board_posts WHERE channel_id = ? ORDER BY post_num",
             (channel_id,),
         ).fetchall()
+
+    # -- board thread lifecycle -------------------------------------------------------
+
+    def adopt_board_thread(self, channel_id: int, thread_num: int, subject: str, created_ts: str) -> None:
+        """Upsert one lifecycle row from a live listing entry — adoption of a new match, or metadata
+        refresh of an already-tracked one. Seeing a thread in the listing IS the listed ⇒ active rule:
+        an existing row keeps its history, gets its cached subject/OP time refreshed and is ensured
+        active (a deactivated thread reappearing resumes polling). An empty live subject never erases
+        an already-cached title."""
+        self._conn.execute(
+            """
+            INSERT INTO board_threads (channel_id, thread_num, subject, created_ts, active)
+            VALUES (?, ?, ?, ?, 1)
+            ON CONFLICT(channel_id, thread_num) DO UPDATE SET
+                subject    = COALESCE(NULLIF(excluded.subject, ''), board_threads.subject),
+                created_ts = excluded.created_ts,
+                active     = 1
+            """,
+            (channel_id, thread_num, subject, created_ts),
+        )
+        self._conn.commit()
+
+    def set_board_thread_active(self, channel_id: int, thread_num: int, active: bool) -> None:
+        """Flip one thread's lifecycle flag — deactivation when a listing pass no longer contains it."""
+        self._conn.execute(
+            "UPDATE board_threads SET active = ? WHERE channel_id = ? AND thread_num = ?",
+            (1 if active else 0, channel_id, thread_num),
+        )
+        self._conn.commit()
+
+    def list_board_threads(self, channel_id: int, *, include_inactive: bool = True) -> list[sqlite3.Row]:
+        """Lifecycle rows of one subscription ordered by OP time ascending (thread number breaks ties) —
+        the ordering key for thread-grouped view/digest output and the `board subscriptions` listing."""
+        sql = "SELECT * FROM board_threads WHERE channel_id = ?"
+        if not include_inactive:
+            sql += " AND active = 1"
+        return self._conn.execute(sql + " ORDER BY created_ts, thread_num", (channel_id,)).fetchall()
