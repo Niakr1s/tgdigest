@@ -184,8 +184,20 @@ def _build_parser() -> argparse.ArgumentParser:
     bsub.add_argument(
         "-c", "--spec", action="append", required=True, dest="specs", metavar="BOARD/SUBJECT-FILTER",
         help="board spec like 's/GNULinux thread' (quote it — titles contain spaces), repeatable; "
-             "the filter is a case-insensitive regex matched against thread subjects. Individual "
-             "threads (#<number>) cannot be targeted yet",
+             "the filter is a case-insensitive regex matched against thread subjects — a '#' in it "
+             "is ordinary regex text, and every matching numbered thread belongs to the series",
+    )
+
+    bub = bd_sub.add_parser(
+        "update", parents=[cfg],
+        help="catch up stored subscriptions from the board: refresh threads that are still listed, "
+             "freeze ones that vanished (history stays digestible), adopt new matches (roll-overs). "
+             "Default: every stored subscription",
+    )
+    bub.add_argument(
+        "-c", "--spec", action="append", dest="specs", metavar="SPEC",
+        help="subscription spec — stored alias or BOARD/SUBJECT-FILTER pair — repeatable; "
+             "default: every stored subscription. Unknown specs are a clean error before any network work",
     )
 
     bview = bd_sub.add_parser(
@@ -227,15 +239,22 @@ def _build_parser() -> argparse.ArgumentParser:
              "default: every subscription stored in the database. Unknown specs are skipped with an error, never auto-subscribed",
     )
 
-    bch = bd_sub.add_parser(
-        "channels", parents=[cfg],
-        help="list stored board subscriptions with post counts and freshness info; --remove deletes one",
+    bus = bd_sub.add_parser(
+        # The `channels` name stays RESERVED for future single-thread subscription work — it is
+        # deliberately not registered here, so `board channels` dies in argparse (exit 2).
+        "subscriptions", parents=[cfg],
+        help="list subscriptions with post counts, freshness and the threads under each; "
+             "--remove deletes one",
     )
-    bch.add_argument(
+    bus.add_argument(
+        "--all", action="store_true", dest="show_all",
+        help="include inactive (frozen) threads in the listing — default shows active ones only",
+    )
+    bus.add_argument(
         "--remove", action="append", metavar="SPEC", dest="remove",
-        help="delete a subscription together with its posts (repeatable). All specs are validated "
-             "first — an unknown spec removes nothing at all. Written digests in out/ are user "
-             "artifacts and are never touched",
+        help="delete a subscription together with its posts and thread rows (repeatable). All specs "
+             "are validated first — an unknown spec removes nothing at all. Written digests in out/ "
+             "are user artifacts and are never touched",
     )
     return parser
 
@@ -946,13 +965,22 @@ def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> i
     return 0
 
 
-def _cmd_board_channels(settings: Settings, remove_specs: list[str] | None = None) -> int:
-    """Subscription inventory keyed by spec form with post counts and freshness info.
+def _cmd_board_subscriptions(
+    settings: Settings, remove_specs: list[str] | None = None, show_all: bool = False
+) -> int:
+    """Subscription inventory with per-thread detail, plus atomic removal.
 
-    Unlike Telegram channels a board subscription always carries its deterministic alias (assigned at
-    subscribe time, never NULL), so there is no fill-hint footer here. `--remove` validates ALL specs
-    before deleting anything — one unknown spec removes nothing at all — and relies on the posts FK
-    cascade; written digests in out/ are user artifacts and are never touched (rule 12)."""
+    One header row per subscription (alias-sorted, carrying spec + post count + latest post + last
+    fetch), followed by indented thread lines sorted by OP time — the same key view/digest sections
+    use, never the thread number. Active threads only by default; `--all` adds frozen ones marked
+    `[inactive]`. Unlike Telegram channels a board subscription always carries its deterministic
+    alias (assigned at subscribe time, never NULL), so there is no fill-hint footer here. `--remove`
+    validates ALL specs before deleting anything — one unknown spec removes nothing at all — and
+    relies on the FK cascade for posts AND thread rows; written digests in out/ are user artifacts
+    and are never touched (rule 12)."""
+    def spec(r) -> str:
+        return f"{r['board']}/{r['subject_filter']}"
+
     with Store(settings.paths.db) as store:
         rows = store.list_board_channels()
         if remove_specs:
@@ -974,30 +1002,42 @@ def _cmd_board_channels(settings: Settings, remove_specs: list[str] | None = Non
             if unknown:
                 raise ConfigError(
                     f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing removed "
-                    "(see `tgdigest board channels` for what is stored)"
+                    "(see `tgdigest board subscriptions` for what is stored)"
                 )
             for cid, row in targets.items():
-                store.remove_board_channel(cid)  # posts cascade with the subscription (FK ON DELETE CASCADE)
+                store.remove_board_channel(cid)  # posts + thread rows cascade (FK ON DELETE CASCADE)
                 print(
                     f"Removed {row['board']}/{row['subject_filter']} (alias {row['alias']}) "
                     f"— {row['post_count']} post(s)"
                 )
             rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
 
-    if not rows:
-        print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -c 's/GNULinux thread'")
-        return 0
+        if not rows:
+            print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -c 's/GNULinux thread'")
+            return 0
 
-    def spec(r) -> str:
-        return f"{r['board']}/{r['subject_filter']}"
-
-    alias_w = max(len(str(r["alias"])) for r in rows) + 2
-    spec_w = max(len(spec(r)) for r in rows) + 2
-    print(f"{'ALIAS':<{alias_w}} {'SPEC':<{spec_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
-    for r in rows:
-        latest = _fmt_ts(r["latest_post"])
-        fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
-        print(f"{str(r['alias']):<{alias_w}} {spec(r):<{spec_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
+        alias_w = max(len(str(r["alias"])) for r in rows) + 2
+        spec_w = max(len(spec(r)) for r in rows) + 2
+        print(f"{'ALIAS':<{alias_w}} {'SPEC':<{spec_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
+        for r in rows:
+            latest = _fmt_ts(r["latest_post"])
+            fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
+            print(f"{str(r['alias']):<{alias_w}} {spec(r):<{spec_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
+            # per-thread lines under their subscription, OP-time ascending (thread number never orders)
+            counts: dict[int, int] = {}
+            for p in store.board_posts(int(r["id"])):
+                counts[int(p["thread_num"])] = counts.get(int(p["thread_num"]), 0) + 1
+            threads = store.list_board_threads(int(r["id"]), include_inactive=show_all)
+            for t in threads:
+                mark = "" if int(t["active"]) else "  [inactive]"
+                subject = str(t["subject"]).strip()   # empty subject falls back to the bare number — no duplicate token
+                tail = f" · {subject}" if subject else ""
+                print(
+                    f"    #{t['thread_num']}{tail} · op {_fmt_ts(t['created_ts'])} · "
+                    f"{counts.get(int(t['thread_num']), 0)} post(s){mark}"
+                )
+            if not threads and not show_all:
+                print("    (no active threads)")
     return 0
 
 
@@ -1030,11 +1070,14 @@ async def _board_sync_phase(store: Store, rows) -> set[int]:
                 )
                 continue
             synced.add(int(row["id"]))
-            # Same phrasing as subscribe_boards' result lines, so board sync narration is uniform.
-            print(
-                f"  {res.alias}: adopted {len(res.adopted_threads)} thread(s), +{res.new_posts} post(s)",
-                flush=True,
-            )
+            # Same phrasing as subscribe_boards' result lines, so board sync narration is uniform;
+            # lifecycle churn (freeze/reactivate) only shows up when there IS churn.
+            line = f"  {res.alias}: adopted {len(res.adopted_threads)} thread(s), +{res.new_posts} post(s)"
+            if res.deactivated:
+                line += f", froze {len(res.deactivated)}"
+            if res.reactivated:
+                line += f", resumed {len(res.reactivated)}"
+            print(line, flush=True)
     finally:
         await client.close()
     return synced
@@ -1216,7 +1259,7 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def _run_board(settings: Settings, args: argparse.Namespace) -> int:
-    """Dispatch for the board namespace — args.command is the leaf name (subscribe/view/summarize/channels).
+    """Dispatch for the board namespace — args.command is the leaf name (subscribe/update/view/summarize/subscriptions).
 
     Boards have no login counterpart (api2ch is an anonymous read API), and [telegram].proxy never
     applies to board traffic; the api2ch client talks to public mirrors directly. Spec resolution,
@@ -1230,9 +1273,54 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         print(f"Done: {len(results)} subscription(s) synced, {failures} error(s).")
         return 1 if failures else 0
 
-    if cmd == "channels":
+    if cmd == "update":
+        # board sibling of telegram's update: catch up STORED subscriptions only — an unknown spec is a
+        # clean exit-2 pointing at subscribe (rule 8), never an implicit first sync. Per-pass failures
+        # print ERROR lines and continue with the others; exit 1 if anything failed.
+        specs = getattr(args, "specs", None) or []
+        with Store(settings.paths.db) as store:
+            if not specs and not store.list_board_channels():
+                print("No board subscriptions stored yet — nothing to update. Add one with:  tgdigest board subscribe -c 's/GNULinux thread'")
+                return 0
+            rows: list[object] = []
+            seen_ids: set[int] = set()
+            unknown: list[str] = []
+            if specs:
+                for raw in specs:
+                    row = _resolve_board_row(store, str(raw))  # ConfigError on garbage syntax (exit 2)
+                    if row is None:
+                        unknown.append(str(raw).strip())
+                        continue
+                    cid = int(row["id"])
+                    if cid not in seen_ids:  # alias + pair forms of one subscription collapse to a single pass
+                        seen_ids.add(cid)
+                        rows.append(row)
+                if unknown:
+                    raise ConfigError(
+                        f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
+                        "Subscribe one first with `tgdigest board subscribe -c BOARD/SUBJECT-FILTER` "
+                        "(update only catches up stored subscriptions)"
+                    )
+            else:
+                rows = list(store.list_board_channels())
+            try:
+                synced = asyncio.run(_board_sync_phase(store, rows))
+            except ConfigError:
+                raise  # missing api2ch etc. stays a clean exit-2 error (rule 10)
+            except Exception as exc:  # noqa: BLE001 — e.g. the mirror blew up at client creation; nothing synced
+                print(
+                    f"ERROR updating {len(rows)} subscription(s) from the board: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                synced = set()
+        failures = len(rows) - len(synced)
+        print(f"Done: {len(synced)} subscription(s) updated, {failures} error(s).")
+        return 1 if failures else 0
+
+    if cmd == "subscriptions":
         # opens its own Store (like `telegram channels` — remove+list share one connection there too)
-        return _cmd_board_channels(settings, getattr(args, "remove", None))
+        return _cmd_board_subscriptions(settings, getattr(args, "remove", None), show_all=getattr(args, "show_all", False))
 
     if cmd == "view":
         specs = getattr(args, "specs", None) or []

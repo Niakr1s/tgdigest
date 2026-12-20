@@ -3019,14 +3019,30 @@ credentials = "boards_creds.toml"    # absent — the board provider has no cred
 # required — leaf-without-specs dies in the parser before any command work. summarize now parses on
 # its own (the full leaf set landed with digest integration) — zero-selector rejection and real runs
 # are pinned end-to-end below, NOT here: this argv used to be an exit-2 pin back when the leaf
-# didn't exist, and pinning it as one now would execute a live summarize.
-for _argv in (["board"], ["board", "view"]):
+# didn't exist, and pinning it as one now would execute a live summarize. `channels` is in the list
+# because the leaf was REPLACED by `subscriptions` (the name stays reserved for future single-thread
+# subscription work) — argparse rejects it as an invalid choice, exit 2, before any command runs.
+for _argv in (["board"], ["board", "view"], ["board", "channels"]):
     try:
         with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
             cli_mod.main(_argv)
         raise AssertionError(f"board {_argv!r} must be rejected by argparse before any command runs")
     except SystemExit as exc:
         assert exc.code == 2, (_argv, exc.code)
+
+# `update` on an empty database: honest note, rc 0 — and provably zero network (no client is ever created)
+_update_touches: list[int] = []
+_orig_factory_u0 = bmod.create_board_client                          # captured locally — _orig_client_factory lands further below with the subscribe runs
+bmod.create_board_client = lambda: _update_touches.append(1)
+out_u0 = io.StringIO(); err_u0 = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_u0), contextlib.redirect_stderr(err_u0):
+        rc_u0 = cli_mod.main(["board", "update", "--config", "boardcfg.toml"])
+finally:
+    bmod.create_board_client = _orig_factory_u0
+assert rc_u0 == 0 and _update_touches == [] and err_u0.getvalue() == ""
+assert "No board subscriptions stored yet — nothing to update" in out_u0.getvalue()
+Path("boards_cli.db").unlink(missing_ok=True)
 
 cli_e = SeriesClient()
 cli_e.listing = [fake_summary(101, "GNULinux thread")]
@@ -3062,15 +3078,133 @@ finally:
 assert rc_cli2 == 1 and cli_f.closed is True                                # lifecycle closes even when the pass fails
 assert "ERROR subscribing wrk/Down thread" in err_cli2.getvalue()
 assert "Done: 0 subscription(s) synced, 1 error(s)." in out_cli2.getvalue()
-Path("boards_cli.db").unlink(missing_ok=True)                               # main() closed its store; scratch stays tidy
+
+# --- `update` + `subscriptions` end-to-end on a seeded series -----------------------------------------
+# One lifecycle churn pass through the CLI with two tracked threads carrying stored history: 701 stays
+# listed (+poll at its stored watermark), 702 vanishes (frozen, zero polls, history kept digestible) and
+# 901 is newly adopted via a full-thread fetch. Seeded OP times are deliberately inverted vs the thread
+# numbers so every ordering pin proves "OP datetime, never thread number". boards_cli.db is unlinked
+# again below before digest seeding — nothing leaks into the next section.
+seed_u = Store(Path("boards_cli.db"))
+uid = seed_u.add_board_subscription("s", "GNULinux thread", "upd_series")
+_ts901 = dt.datetime.fromisoformat("2026-12-17T12:00:00+00:00").timestamp()   # earliest OP → leads every ordering surface
+seed_u.add_board_posts(uid, [
+    (702, 850, "2026-12-20T10:00:00+00:00", "old opener body", None),
+    (701, 800, "2026-12-19T10:00:00+00:00", "still-alive opener body", None),
+])
+seed_u.adopt_board_thread(uid, 701, "GNULinux thread (was)", "2026-12-19T10:00:00+00:00")
+seed_u.adopt_board_thread(uid, 702, "", "2026-12-20T10:00:00+00:00")   # empty cached subject → bare-number line under --all
+seed_u.close()
+
+cli_u = SeriesClient()
+cli_u.listing = [fake_summary(701, "GNULinux thread (renamed)", _ts901 + 2 * 86400), fake_summary(901, "GNULinux thread", _ts901)]
+cli_u.after_posts[701] = [FakePost(860, 701, EPOCH, "fresh reply")]
+cli_u.thread_posts[901] = [FakePost(901, 901, _ts901, "new thread opener"), FakePost(960, 901, _ts901 + 3600, "new thread reply")]
+bmod.create_board_client = lambda: cli_u
+out_up = io.StringIO(); err_up = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_up), contextlib.redirect_stderr(err_up):
+        rc_up = cli_mod.main(["board", "update", "--config", "boardcfg.toml"])
+finally:
+    bmod.create_board_client = _orig_client_factory
+assert rc_up == 0 and err_up.getvalue() == "" and cli_u.closed is True       # lifecycle closes even on a clean pass
+assert "upd_series: adopted 1 thread(s), +3 post(s), froze 1" in out_up.getvalue()   # churn narration only shows real churn
+assert "Done: 1 subscription(s) updated, 0 error(s)." in out_up.getvalue()
+# call shapes: one listing per pass; the listed tracked thread polls at its stored watermark AS-IS, the frozen one is never polled, the new match gets a full-thread fetch
+assert [c for c in cli_u.calls if c[0] == "threads"] == [("threads", "s")]
+assert ("posts_after", "s", 701, 800) in cli_u.calls
+assert not any(c[0] == "posts_after" and c[2] == 702 for c in cli_u.calls)   # freeze = zero further polls
+assert ("thread", "s", 901) in cli_u.calls
+
+verify_u = Store(Path("boards_cli.db"))
+_thr_u = {int(r["thread_num"]): r for r in verify_u.list_board_threads(uid)}
+assert len(_thr_u) == 3 and int(_thr_u[701]["active"]) == 1 and int(_thr_u[901]["active"]) == 1 and int(_thr_u[702]["active"]) == 0
+assert _thr_u[701]["subject"] == "GNULinux thread (renamed)"   # still-listed threads refresh their cached metadata
+assert [int(r["thread_num"]) for r in verify_u.list_board_threads(uid)] == [901, 701, 702]   # OP time ascending; numbers deliberately inverted
+assert len(verify_u.board_posts(uid)) == 5 and verify_u.board_thread_watermarks(uid) == {701: 860, 702: 850, 901: 960}
+verify_u.close()
+
+# unknown spec dies clean BEFORE any client is created — update never implicitly subscribes (rule 8)
+_u2_touches: list[int] = []
+bmod.create_board_client = lambda: _u2_touches.append(1)
+out_unk = io.StringIO(); err_unk = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_unk), contextlib.redirect_stderr(err_unk):
+        rc_unk = cli_mod.main(["board", "update", "-c", "no_such_series", "--config", "boardcfg.toml"])
+finally:
+    bmod.create_board_client = _orig_client_factory
+assert rc_unk == 2 and _u2_touches == [] and "not in the database" in err_unk.getvalue()
+
+# `subscriptions` listing: active threads only by default — one indented thread line under each alias header, OP-time order
+out_sub = io.StringIO(); err_sub = io.StringIO()
+with contextlib.redirect_stdout(out_sub), contextlib.redirect_stderr(err_sub):
+    rc_sub = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
+assert rc_sub == 0 and err_sub.getvalue() == ""
+assert "upd_series" in out_sub.getvalue() and "s/GNULinux thread" in out_sub.getvalue()   # alias header row carries spec + stats columns
+assert "#702" not in out_sub.getvalue()                               # frozen threads stay hidden by default
+assert out_sub.getvalue().index("#901") < out_sub.getvalue().index("#701")   # OP time ascending (901 opened earliest)
+assert "GNULinux thread · op 2026-12-17 15:00 · 2 post(s)" in out_sub.getvalue()   # adopted thread: subject + system-local OP stamp + stored count
+
+# --all adds the frozen one with its marker; an empty cached subject renders as a bare number — no duplicate token
+out_suba = io.StringIO(); err_suba = io.StringIO()
+with contextlib.redirect_stdout(out_suba), contextlib.redirect_stderr(err_suba):
+    rc_suba = cli_mod.main(["board", "subscriptions", "--all", "--config", "boardcfg.toml"])
+assert rc_suba == 0 and "#702 · op" in out_suba.getvalue() and "[inactive]" in out_suba.getvalue()
+assert "#702 · #702" not in out_suba.getvalue()
+
+# resume pass: the frozen thread reappears — listing MEMBERSHIP is the switch; it resumes at its stored watermark.
+# Both spec forms of ONE subscription collapse into a single sync pass (alias + pair dedupe).
+cli_u2 = SeriesClient()
+cli_u2.listing = [fake_summary(701, "GNULinux thread (renamed)", _ts901 + 2 * 86400), fake_summary(702, "GNULinux thread (back)", _ts901 - 86400), fake_summary(901, "GNULinux thread", _ts901)]
+cli_u2.after_posts[702] = [FakePost(851, 702, EPOCH, "reply from the frozen thread")]
+bmod.create_board_client = lambda: cli_u2
+out_up2 = io.StringIO(); err_up2 = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_up2), contextlib.redirect_stderr(err_up2):
+        rc_up2 = cli_mod.main(["board", "update", "-c", "upd_series", "-c", "s/GNULinux thread", "--config", "boardcfg.toml"])
+finally:
+    bmod.create_board_client = _orig_client_factory
+assert rc_up2 == 0 and err_up2.getvalue() == ""
+assert out_up2.getvalue().count("upd_series:") == 1                    # dedupe: one pass, one narration line
+assert "upd_series: adopted 0 thread(s), +1 post(s), resumed 1" in out_up2.getvalue()
+assert "Done: 1 subscription(s) updated, 0 error(s)." in out_up2.getvalue()
+assert ("posts_after", "s", 702, 850) in cli_u2.calls                  # resumed at the watermark frozen at, as-is
+
+verify_u2 = Store(Path("boards_cli.db"))
+_thr_r = {int(r["thread_num"]): r for r in verify_u2.list_board_threads(uid)}
+assert int(_thr_r[702]["active"]) == 1 and _thr_r[702]["subject"] == "GNULinux thread (back)"   # reactivation refreshes cached metadata too
+verify_u2.close()
+
+# atomic removal through `subscriptions`: one unknown spec removes NOTHING at all; the valid one cascades posts AND thread rows
+out_rm = io.StringIO(); err_rm = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_rm), contextlib.redirect_stderr(err_rm):
+        rc_rm = cli_mod.main(["board", "subscriptions", "--remove", "upd_series", "--remove", "no_such_alias", "--config", "boardcfg.toml"])
+finally:
+    pass
+assert rc_rm == 2 and "nothing removed" in err_rm.getvalue()
+verify_rm = Store(Path("boards_cli.db"))
+assert len(verify_rm.list_board_channels()) == 1                        # the valid spec removed nothing while its twin was unknown
+verify_rm.close()
+
+out_rm2 = io.StringIO(); err_rm2 = io.StringIO()
+with contextlib.redirect_stdout(out_rm2), contextlib.redirect_stderr(err_rm2):
+    rc_rm2 = cli_mod.main(["board", "subscriptions", "--remove", "upd_series", "--config", "boardcfg.toml"])
+assert rc_rm2 == 0 and err_rm2.getvalue() == "" and "Removed s/GNULinux thread (alias upd_series)" in out_rm2.getvalue()
+verify_rm2 = Store(Path("boards_cli.db"))
+assert verify_rm2.list_board_channels() == []                           # cascade removed the subscription…
+assert len(verify_rm2.board_posts(uid)) == 0 and verify_rm2.list_board_threads(uid) == []   # …posts AND thread rows with it
+verify_rm2.close()
 
 print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex text now — no anchors), deterministic slugs + collision suffixes,"
       " cross-provider alias reservations, foreign-post attribution skip, raw_json best-effort fallback, adoption/rollover/watermark-as-is polling"
       " with boundary dedupe + lifecycle-row registration (cached subject, timestamp-driven OP time),"
       " freeze-on-vanish / resume-and-refresh-on-reappear churn, dead-thread warn-and-skip vs strict propagation,"
-      " subscribe atomicity/idempotency/rollback/zero-match store, CLI namespace end-to-end (exit codes, Done lines, client close lifecycle)")
+      " subscribe atomicity/idempotency/rollback/zero-match store, CLI namespace end-to-end (exit codes, Done lines, client close lifecycle);"
+      " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
+      " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + atomic removal cascade")
 
-# --- board view/summarize/channels end-to-end through cli_mod.main ---------------------------------
+# --- board view/summarize/subscriptions end-to-end through cli_mod.main -------------------------------
 # Fresh board DB seeded directly so period windows are exact: MSK-local day 2026-12-15 spans
 # 2026-12-14T21:00Z .. 2026-12-15T21:00Z. One rollover-shaped history — thread 7 carries #101-#103,
 # thread 8 adopts mid-series with #104-#106; two file-only posts (the rule-7 board analog) sit among
@@ -3293,21 +3427,32 @@ finally:
     dg._chat = real_board_chat                                 # stub restored — later sections see the real call path again
     bmod.create_board_client = real_board_factory              # same for the client factory, every time
 
-# ---- channels listing + atomic removal --------------------------------------------------------------
-rc_c, out_c, err_c = run_board("board", "channels")
+# ---- subscriptions listing + atomic removal -----------------------------------------------------------
+rc_c, out_c, err_c = run_board("board", "subscriptions")
 assert rc_c == 0 and err_c == ""
 c_lines = out_c.splitlines()
 header_idx = next(i for i, l in enumerate(c_lines) if l.startswith("ALIAS"))
-data_rows = [l for l in c_lines[header_idx + 1:] if l.strip()]
-assert len(data_rows) == 2                                     # both subscriptions listed (alias column leads every row)
-assert any(l.startswith("s_gnulinux_thread") and "GNULinux thread" in l for l in data_rows)
-assert any(l.startswith("s_other") for l in data_rows)
+alias_rows = [l for l in c_lines[header_idx + 1:] if l.strip() and not l.startswith("    ")]
+assert len(alias_rows) == 2                                     # both subscriptions listed (one header row each)
+assert any(l.startswith("s_gnulinux_thread") and "GNULinux thread" in l for l in alias_rows)
+assert any(l.startswith("s_other") for l in alias_rows)
+# every catch-up above ran against an EMPTY listing — threads 7/8 vanished from it, so the lifecycle froze them:
+# the default view hides frozen threads entirely (no active threads under either subscription)
+assert "(no active threads)" in out_c and "#7" not in out_c and "[inactive]" not in out_c
+
+rc_call, out_call, _ = run_board("board", "subscriptions", "--all")
+assert rc_call == 0 and "[inactive]" in out_call
+# frozen threads surface with their marker, OP-time order (thread numbers deliberately inverted vs OP dates),
+# empty cached subjects render as bare numbers — no duplicate token anywhere
+assert "#7 · op 2025-01-01 03:00 · 5 post(s)" in out_call       # thread 7 carries posts 100–103 + the day-before witness 107
+assert "#8 · op 2026-12-15 17:00 · 3 post(s)" in out_call       # system-local OP stamps; file-only posts count as stored
+assert out_call.index("#7") < out_call.index("#8")
 
 # One unknown spec among a known one: nothing is removed at all (atomicity, board analog of rule 12).
-rc_r0, _, err_r0 = run_board("board", "channels", "--remove", "s_gnulinux_thread", "--remove", "ghost")
+rc_r0, _, err_r0 = run_board("board", "subscriptions", "--remove", "s_gnulinux_thread", "--remove", "ghost")
 assert rc_r0 == 2 and bstore.find_board_channel("s", "GNULinux thread") is not None
 
-rc_r1, out_r1, _ = run_board("board", "channels", "--remove", "s_other")
+rc_r1, out_r1, _ = run_board("board", "subscriptions", "--remove", "s_other")
 assert rc_r1 == 0 and "Removed s/Other thread (alias s_other) — 0 post(s)" in out_r1
 assert bstore.find_board_channel("s", "Other thread") is None
 
@@ -3316,16 +3461,18 @@ assert len(bstore.board_posts(gnul_id)) == 8                   # the GNULinux hi
 for artifact in (daily_path, day_before_path, merged_path):
     assert artifact.exists(), "written digests survive subscription removal"
 
-# Last subscription out → the empty-state listing branch; its artifacts still linger.
-rc_r2, _, _ = run_board("board", "channels", "--remove", "s_gnulinux_thread")
+# Last subscription out → thread rows cascade with it too; the empty-state listing branch still works.
+rc_r2, _, _ = run_board("board", "subscriptions", "--remove", "s_gnulinux_thread")
 assert rc_r2 == 0 and bstore.find_board_channel("s", "GNULinux thread") is None
-rc_c_empty, out_c_empty, _ = run_board("board", "channels")
+assert bstore.list_board_threads(gnul_id) == []                # lifecycle rows cascade (FK ON DELETE CASCADE)
+rc_c_empty, out_c_empty, _ = run_board("board", "subscriptions")
 assert rc_c_empty == 0 and "No board subscriptions stored yet" in out_c_empty
 
-print("PASS board view/summarize/channels end-to-end: plain/-M rendering (file-only skipped+counted, oldest-first across threads/years,"
+print("PASS board view/summarize end-to-end: plain/-M rendering (file-only skipped+counted, oldest-first across threads/years,"
       " two-segment no-author entries, italic local stamps), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins,"
       " skip-gate zero-network pins, -f regeneration, unknown-spec leniency (ERROR + exit 1, never auto-subscribed), un-syncable ERROR path,"
-      " empty-period honest skip, merged rolling artifact at the out/ root, channels listing + atomic removal with cascade honesty and artifact survival")
+      " empty-period honest skip, merged rolling artifact at the out/ root, subscriptions listing (--all markers, OP-time thread lines) +"
+      " atomic removal with posts/thread-row cascade honesty and artifact survival")
 
 bstore.close()
 Path("boards_cli.db").unlink(missing_ok=True)
