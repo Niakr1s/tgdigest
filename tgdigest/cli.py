@@ -177,15 +177,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
     bsub = bd_sub.add_parser(
         "subscribe", parents=[cfg],
-        help="add a thread-series subscription: BOARD/SUBJECT-FILTER specs are matched case-insensitively "
-             "against live thread titles; every matching numbered thread — including future roll-overs — "
-             "belongs to this one scope. Re-subscribing an existing pair just reports its alias",
+        help="add subscriptions: -m/--multi for thread SERIES (BOARD/SUBJECT-FILTER specs matched "
+             "case-insensitively against live thread titles — every matching numbered thread, including "
+             "future roll-overs, belongs to that one scope) and -s/--single for single-thread WATCHES "
+             "(a 2ch thread URL or BOARD/THREAD-NUM). Re-subscribing/re-watching an existing one just "
+             "reports its alias",
     )
     bsub.add_argument(
-        "-c", "--spec", action="append", required=True, dest="specs", metavar="BOARD/SUBJECT-FILTER",
-        help="board spec like 's/GNULinux thread' (quote it — titles contain spaces), repeatable; "
+        "-m", "--multi", action="append", dest="multis", metavar="BOARD/SUBJECT-FILTER",
+        help="thread-series spec like 's/GNULinux thread' (quote it — titles contain spaces), repeatable; "
              "the filter is a case-insensitive regex matched against thread subjects — a '#' in it "
              "is ordinary regex text, and every matching numbered thread belongs to the series",
+    )
+    bsub.add_argument(
+        "-s", "--single", action="append", dest="singles", metavar="THREAD",
+        help="single-thread watch: a full 2ch URL ('https://2ch.su/s/res/3754911.html', mirror and "
+             "'#post' anchor accepted — the anchor is ignored) or BOARD/THREAD-NUM ('s/3754911'), "
+             "repeatable; the watched thread becomes its own subscription with its own digest stream",
     )
 
     bub = bd_sub.add_parser(
@@ -948,7 +956,7 @@ def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> i
     if unknown:
         raise ConfigError(
             f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing shown. "
-            "Subscribe one first with `tgdigest board subscribe -c BOARD/SUBJECT-FILTER`"
+            "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER`"
         )
 
     for row in targets.values():
@@ -1034,7 +1042,7 @@ def _cmd_board_subscriptions(
             rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
 
         if not rows:
-            print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -c 's/GNULinux thread'")
+            print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -m 's/GNULinux thread'")
             return 0
 
         alias_w = max(len(str(r["alias"])) for r in rows) + 2
@@ -1195,7 +1203,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                 failures += 1
                 print(
                     f"ERROR {str(raw).strip()}: not a stored board subscription — skipping. "
-                    "Subscribe it first with `tgdigest board subscribe -c BOARD/SUBJECT-FILTER`",
+                    "Subscribe it first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER`",
                     file=sys.stderr,
                 )
                 continue
@@ -1346,9 +1354,17 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
     cmd = args.command
 
     if cmd == "subscribe":
-        specs = getattr(args, "specs", None) or []
+        # Two spec kinds, one validate-all-first contract across BOTH (boards.subscribe_boards parses
+        # everything before any storage/network work); at least one of the two flags is required.
+        multis = getattr(args, "multis", None) or []
+        singles = getattr(args, "singles", None) or []
+        if not multis and not singles:
+            raise ConfigError(
+                "nothing to subscribe — give at least one -m/--multi (BOARD/SUBJECT-FILTER series) "
+                "or -s/--single (2ch thread URL or BOARD/THREAD-NUM watch)"
+            )
         with Store(settings.paths.db) as store:
-            results, failures = asyncio.run(_board_subscribe_async(store, specs))
+            results, failures = asyncio.run(_board_subscribe_async(store, multis, singles))
         print(f"Done: {len(results)} subscription(s) synced, {failures} error(s).")
         return 1 if failures else 0
 
@@ -1359,7 +1375,7 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         specs = getattr(args, "specs", None) or []
         with Store(settings.paths.db) as store:
             if not specs and not store.list_board_channels():
-                print("No board subscriptions stored yet — nothing to update. Add one with:  tgdigest board subscribe -c 's/GNULinux thread'")
+                print("No board subscriptions stored yet — nothing to update. Add one with:  tgdigest board subscribe -m 's/GNULinux thread'")
                 return 0
             rows: list[object] = []
             seen_ids: set[int] = set()
@@ -1377,7 +1393,7 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
                 if unknown:
                     raise ConfigError(
                         f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
-                        "Subscribe one first with `tgdigest board subscribe -c BOARD/SUBJECT-FILTER` "
+                        "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER` "
                         "(update only catches up stored subscriptions)"
                     )
             else:
@@ -1416,10 +1432,10 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         return _run_board_summarize(settings, store, args)
 
 
-async def _board_subscribe_async(store: Store, specs: list[str]):
+async def _board_subscribe_async(store: Store, multis: list[str], singles: list[str]):
     """One async phase for `board subscribe` — client lifecycle lives here so the sync surfaces and
     tests keep working with injected fake clients. Spec parsing (and its exit-2 validation) happens
-    inside boards.subscribe_boards BEFORE any storage or network work."""
+    inside boards.subscribe_boards BEFORE any storage or network work, across BOTH spec kinds."""
     from . import boards as bdmod
 
     try:
@@ -1429,7 +1445,7 @@ async def _board_subscribe_async(store: Store, specs: list[str]):
             f"the board provider needs the api2ch package ({exc}) — reinstall with `.venv/bin/python -m pip install -e .`"
         ) from None
     try:
-        return await bdmod.subscribe_boards(client, store, specs)
+        return await bdmod.subscribe_boards(client, store, multis, watch_specs=singles)
     finally:
         await client.close()
 

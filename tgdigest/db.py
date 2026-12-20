@@ -59,18 +59,22 @@ CREATE TABLE IF NOT EXISTS users (
     fetched_at  TEXT                        -- ISO-8601 UTC when this identity was resolved
 );
 
--- 2ch board thread-series subscriptions — the parallel provider to `channels`. One row is one
--- subscription: a board code plus a case-insensitive subject filter matched against live thread
--- listings; every numbered thread matching it accumulates as ONE digest scope (the series — a
--- rollover is just another match appearing). Per-thread lifecycle state lives in `board_threads`
--- below; this table keeps no per-thread bookkeeping of its own.
+-- 2ch board subscriptions — the parallel provider to `channels`. One row is one subscription of
+-- EITHER kind: a thread SERIES (board code + case-insensitive subject filter matched against live
+-- thread listings; every numbered thread matching it accumulates as ONE digest scope — a rollover is
+-- just another match appearing) or a single-thread WATCH (`thread_num` set; the tracked numbered
+-- thread IS the whole subscription). Per-thread lifecycle state lives in `board_threads` below; this
+-- table keeps no per-thread bookkeeping of its own. Watch rows store subject_filter = str(thread_num)
+-- as a sentinel, so pair-form spec resolution (BOARD/THREAD-NUM) keeps working through the same
+-- lookup, and a partial unique index allows at most one watch per numbered thread per board.
 -- The alias is a deterministic slug assigned at subscribe time (no LLM fill pass); its global
 -- uniqueness against Telegram channel aliases is code-enforced at assignment, keeping `-c <token>`
 -- resolution and digest filenames collision-free across providers.
 CREATE TABLE IF NOT EXISTS board_channels (
     id              INTEGER PRIMARY KEY,          -- surrogate key; FK target for board_posts
     board           TEXT NOT NULL,                -- 2ch board code ("s", "wrk", …) — the spec prefix before the first "/"
-    subject_filter  TEXT NOT NULL,                -- user-supplied regex (matched case-insensitively against thread subjects), stored verbatim
+    subject_filter  TEXT NOT NULL,                -- series: user-supplied regex (matched case-insensitively against thread subjects), stored verbatim; watch: str(thread_num) sentinel
+    thread_num      INTEGER,                      -- single-thread watch: the tracked numbered thread; NULL for every series row
     alias           TEXT NOT NULL UNIQUE,         -- short lowercase spec token; unique across providers (code-checked at assignment)
     added_at        TEXT NOT NULL DEFAULT (datetime('now')),
     last_fetched_at TEXT,                         -- ISO-8601 UTC of the most recent successful board fetch
@@ -136,6 +140,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
     topic_cols = {row["name"] for row in conn.execute("PRAGMA table_info(topics)")}
     if "alias" not in topic_cols:
         conn.execute("ALTER TABLE topics ADD COLUMN alias TEXT")
+    # Watch support lives here for the same reason (legacy board_channels may predate the column).
+    # The partial unique index allows at most ONE watch per numbered thread per board; NULLs (every
+    # series row) never collide, so series semantics are untouched. Idempotent on every open.
+    bc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(board_channels)")}
+    if "thread_num" not in bc_cols:
+        conn.execute("ALTER TABLE board_channels ADD COLUMN thread_num INTEGER")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_board_watch ON board_channels(board, thread_num) WHERE thread_num IS NOT NULL"
+    )
     # Thread index lives here (not in SCHEMA): on legacy databases the column is added by the
     # ALTERs above, so an index created earlier would reference a missing column. Idempotent.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(channel_tg_id, thread_id)")
@@ -473,8 +486,13 @@ class Store:
 
     # -- 2ch board subscriptions --------------------------------------------------
 
-    def add_board_subscription(self, board: str, subject_filter: str, alias: str) -> int:
+    def add_board_subscription(self, board: str, subject_filter: str, alias: str, *, thread_num: int | None = None) -> int:
         """Insert a board subscription; returns its row id.
+
+        Series rows pass no thread_num (NULL — listing reconciliation decides their scope). Watch
+        rows carry the tracked numbered thread AND store it as the subject_filter sentinel
+        (`str(thread_num)`), so pair-form resolution reaches them through the same lookup; the
+        partial unique index allows only one watch per board+thread.
 
         The UNIQUE(board, subject_filter) and unique-alias constraints are backstops only — the
         subscribe flow looks for an existing match first (re-subscribing is idempotent), and the
@@ -482,8 +500,8 @@ class Store:
         assignment (a DB index cannot span two tables).
         """
         cur = self._conn.execute(
-            "INSERT INTO board_channels (board, subject_filter, alias) VALUES (?, ?, ?)",
-            (board, subject_filter, alias),
+            "INSERT INTO board_channels (board, subject_filter, alias, thread_num) VALUES (?, ?, ?, ?)",
+            (board, subject_filter, alias, thread_num),
         )
         self._conn.commit()
         return int(cur.lastrowid)
@@ -505,7 +523,7 @@ class Store:
         """Subscription inventory with post stats — mirrors list_channels for the listing surface."""
         return self._conn.execute(
             """
-            SELECT b.id, b.board, b.subject_filter, b.alias, b.added_at, b.last_fetched_at,
+            SELECT b.id, b.board, b.subject_filter, b.thread_num, b.alias, b.added_at, b.last_fetched_at,
                    COUNT(p.id) AS post_count, MAX(p.date) AS latest_post
             FROM board_channels b
             LEFT JOIN board_posts p ON p.channel_id = b.id

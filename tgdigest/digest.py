@@ -703,11 +703,21 @@ def summarize_board(
 
     run_now = dt.datetime.now().astimezone()  # system-local stamp, like every other timestamp surface
     threads_in_period = len({int(r["thread_num"]) for r in rows})  # header stats count everything stored — file-only activity included
+    if row["thread_num"] is not None:
+        # Watch subscription: one tracked numbered thread IS the whole scope — no regex, no roll-overs.
+        series_line = (
+            f"- Board thread: watched 2ch /{row['board']}/{int(row['thread_num'])} "
+            "(single-thread subscription; full history in period below)\n"
+        )
+    else:
+        series_line = (
+            f"- Board series: 2ch /{row['board']}/ · threads matching `{row['subject_filter']}` "
+            "(all matching numbered threads, roll-overs included)\n"
+        )
     header = (
         f"# {alias} — digest\n\n"
-        f"- Board series: 2ch /{row['board']}/ · threads matching `{row['subject_filter']}` "
-        "(all matching numbered threads, roll-overs included)\n"
-        f"- Posts in period: {len(rows)} (post ids {shaped[0]['message_id']}–{shaped[-1]['message_id']})"
+        + series_line
+        + f"- Posts in period: {len(rows)} (post ids {shaped[0]['message_id']}–{shaped[-1]['message_id']})"
         + (f", skipped {skipped_empty} without text" if skipped_empty else "")
         + f"\n- Threads in period: {threads_in_period}\n"
         + f"- Period: {period.description} · times shown in {period.tz_label}\n"

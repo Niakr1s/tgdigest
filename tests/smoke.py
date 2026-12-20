@@ -2711,6 +2711,8 @@ class SeriesClient:
         self.listing = []             # summaries returned by threads()
         self.thread_posts = {}        # adopted-thread num -> posts list
         self.after_posts = {}         # polled thread num -> posts list
+        self.thread_titles = {}       # thread num -> title attached to full-thread responses (watch-add seeds the subject cache)
+        self.thread_closed = set()    # thread nums whose response reports is_closed — freeze-at-add pins
         self.closed = False
 
     async def threads(self, board):
@@ -2723,7 +2725,14 @@ class SeriesClient:
         self.calls.append(("thread", board, num))
         if num in self.thread_errors:
             raise self.thread_errors[num]
-        return SimpleNamespace(posts=self.thread_posts.get(num, []))
+        # Extra attributes ride along only when scripted — series sync never reads them (duck-typing),
+        # while watch-add reads .title/.is_closed through getattr guards.
+        ns = SimpleNamespace(posts=self.thread_posts.get(num, []))
+        if num in self.thread_titles:
+            ns.title = self.thread_titles[num]
+        if num in self.thread_closed:
+            ns.is_closed = 1
+        return ns
 
     async def posts_after(self, board, tnum, wm):
         self.calls.append(("posts_after", board, tnum, wm))
@@ -3010,6 +3019,170 @@ assert out_s4.getvalue().count("Subscribing wrk/Oil thread") == 1            # i
 assert ss.board_channel_by_alias("wrk_oil_thread")["board"] == "wrk"         # slug assigned; no collision against the reserved set here
 ss.close(); sub_p.unlink()
 
+# --- parse_watch_spec: URL and pair forms, clean rejections (pure, zero I/O) -----------------------
+assert bmod.parse_watch_spec("s/3754911") == ("s", 3754911)                             # pair form — the digits ARE the thread number
+assert bmod.parse_watch_spec(" WRK /3754911 ") == ("wrk", 3754911)                      # board lowercased, whitespace trimmed
+assert bmod.parse_watch_spec("https://2ch.su/s/res/3754911.html") == ("s", 3754911)     # pasted URL — current mirror
+assert bmod.parse_watch_spec("https://2ch.pm/s/res/3754911.html") == ("s", 3754911)     # historical mirrors recognized (api2ch link model)
+assert bmod.parse_watch_spec("https://2ch.su/s/res/3754911.html#851") == ("s", 3754911) # post anchor accepted and IGNORED — the watch covers the whole thread
+for _bad in ("s/gnulinux", "3754911", "/3754911", "s/", "s/+3754911", "s/0", "s/03754911", "s/375a911", "wr k/3754911", "", "not a url or pair", "https://example.com/s/res/3754911.html"):
+    try:
+        bmod.parse_watch_spec(_bad)
+        raise AssertionError(f"bad watch spec {_bad!r} must be a clean ConfigError")
+    except ConfigError as exc:
+        assert str(exc), "error messages are never empty"
+try:
+    bmod.parse_watch_spec("s/abc")
+except ConfigError as exc:
+    assert "BOARD/THREAD-NUM" in str(exc) and "https://2ch.su" in str(exc)   # the error names BOTH accepted forms
+
+# --- watch storage backstops: thread_num column + partial unique index, legacy-DB migration ----------
+leg_p = Path("boards_watch_legacy.db")
+if leg_p.exists():
+    leg_p.unlink()
+_conn0 = sqlite3.connect(leg_p)
+# Pre-watch schema — exactly what an older database on disk looks like.
+_conn0.executescript("""
+CREATE TABLE board_channels (
+    id INTEGER PRIMARY KEY, board TEXT NOT NULL, subject_filter TEXT NOT NULL,
+    alias TEXT NOT NULL UNIQUE, added_at TEXT NOT NULL DEFAULT (datetime('now')), last_fetched_at TEXT,
+    UNIQUE(board, subject_filter));
+INSERT INTO board_channels (board, subject_filter, alias) VALUES ('s', 'Old series', 'old_series');
+""")
+_conn0.commit(); _conn0.close()
+ws_leg = Store(leg_p)   # open runs the additive migration: ALTER + partial unique index
+assert ws_leg.find_board_channel("s", "Old series")["thread_num"] is None        # legacy rows read cleanly post-migration (NULL ≠ watch)
+ws_leg.add_board_subscription("s", "Watched thing", "s_watch_1", thread_num=3754911)   # watch row via the public API + sentinel pair
+_c2 = sqlite3.connect(leg_p)
+try:
+    _c2.execute("INSERT INTO board_channels (board, subject_filter, alias, thread_num) VALUES ('s', 'Different filter text', 'watch_dup', 3754911)")
+    _c2.commit()
+    raise AssertionError("the partial unique index must reject a second watch on the same board+thread")
+except sqlite3.IntegrityError:
+    pass
+_c2.close()
+ws_leg.add_board_subscription("s", "Another series", "another_series")           # NULL thread_num never collides — series semantics untouched
+assert ws_leg.find_board_channel("s", "Watched thing")["thread_num"] == 3754911  # sentinel pair round-trips through the same lookup
+ws_leg.close(); leg_p.unlink()
+
+# --- watch add flow: fetch-first retryable adds, .title/.op lifecycle seeds, is_closed freeze ---------
+T_W = EPOCH - 3 * 86400   # fixed opener epoch — 2025-12-29T00:00:00Z, distinct from every other seed's times
+wp = Path("boards_watchadd.db")
+wss = Store(wp)
+
+cli_wa = SeriesClient()   # NOTE: no listing scripted at all — a watch add must NEVER call threads()
+cli_wa.thread_titles[3754911] = "Watched Thread"
+cli_wa.thread_posts[3754911] = [FakePost(3754911, 3754911, T_W, "op of watched thread"), FakePost(3754920, 3754911, T_W + 60, "reply")]
+out_wa, err_wa = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_wa), contextlib.redirect_stderr(err_wa):
+    results_wa, fails_wa = asyncio.run(bmod.subscribe_boards(cli_wa, wss, [], watch_specs=["https://2ch.su/s/res/3754911.html"]))
+assert (len(results_wa), fails_wa) == (1, 0) and err_wa.getvalue() == ""
+assert cli_wa.calls == [("thread", "s", 3754911)]               # exactly one full-thread fetch — zero listing work at add time
+_row_w = wss.find_board_channel("s", "3754911")
+assert _row_w is not None and _row_w["alias"] == "s_3754911" and int(_row_w["thread_num"]) == 3754911   # deterministic slug = the digest filename pattern <board>_<thread id>
+assert len(wss.board_posts(int(_row_w["id"]))) == 2 and wss.board_thread_watermarks(int(_row_w["id"])) == {3754911: 3754920}
+_thr_w = wss.list_board_threads(int(_row_w["id"]))
+assert len(_thr_w) == 1 and _thr_w[0]["subject"] == "Watched Thread"          # subject seeded from the response's own .title (no listing entry exists for a watch)
+assert _thr_w[0]["created_ts"] == "2025-12-29T00:00:00+00:00" and int(_thr_w[0]["active"]) == 1   # OP time from the opening post's timestamp; active until proven dead/closed
+assert "s_3754911: adopted 1 thread(s), +2 post(s)" in out_wa.getvalue()      # narration uniform with series results
+
+# re-watching is idempotent — pair form of the same thread reports the stored alias, zero network work
+_calls_before = len(cli_wa.calls)
+out_wa2 = io.StringIO()
+with contextlib.redirect_stdout(out_wa2):
+    results_wa2, fails_wa2 = asyncio.run(bmod.subscribe_boards(cli_wa, wss, [], watch_specs=["s/3754911"]))
+assert (len(results_wa2), fails_wa2) == (0, 0) and "already watched as s_3754911" in out_wa2.getvalue()
+assert len(cli_wa.calls) == _calls_before
+
+# dead thread at add: ERROR line, NOTHING stored — retryable by construction (fetch precedes any insert)
+cli_wd = SeriesClient()
+cli_wd.thread_errors[999] = Api2chHTTPError("not found", code=404)
+out_wd, err_wd = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_wd), contextlib.redirect_stderr(err_wd):
+    results_wd, fails_wd = asyncio.run(bmod.subscribe_boards(cli_wd, wss, [], watch_specs=["s/999"]))
+assert (len(results_wd), fails_wd) == (0, 1)
+assert "ERROR watching s/999" in err_wd.getvalue() and "(nothing stored)" in err_wd.getvalue()
+assert wss.find_board_channel("s", "999") is None                           # nothing left behind — a retry later just works again
+assert wss.board_channel_by_alias("s_3754911") is not None                  # the failure touched no other subscription
+
+# is_closed at add: stored + frozen immediately (terminal for a watch), warning on stderr, never polled
+cli_wc = SeriesClient()
+cli_wc.thread_posts[555] = [FakePost(555, 555, EPOCH, "closed thread opener")]
+cli_wc.thread_closed.add(555)
+out_wc, err_wc = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_wc), contextlib.redirect_stderr(err_wc):
+    results_wc, fails_wc = asyncio.run(bmod.subscribe_boards(cli_wc, wss, [], watch_specs=["s/555"]))
+assert (len(results_wc), fails_wc) == (1, 0) and "reports closed" in err_wc.getvalue()
+_row_c = wss.find_board_channel("s", "555")
+assert _row_c is not None and int(wss.list_board_threads(int(_row_c["id"]))[0]["active"]) == 0   # frozen at add — history digestible, polling never starts
+_calls_wc = len(cli_wc.calls)
+res_wc_sync = asyncio.run(bmod.sync_board(cli_wc, wss, _row_c))             # a later pass does ZERO network work for a closed watch
+assert res_wc_sync.new_posts == 0 and res_wc_sync.matched_threads == 0 and len(cli_wc.calls) == _calls_wc
+
+# cross-kind pair collisions: each kind's sentinel/form check rejects the other with a clean per-spec ERROR, zero network
+cli_wx = SeriesClient()
+out_wx, err_wx = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_wx), contextlib.redirect_stderr(err_wx):
+    results_wx, fails_wx = asyncio.run(bmod.subscribe_boards(cli_wx, wss, ["s/3754911"], watch_specs=[]))   # series whose filter text IS the watched number
+assert (len(results_wx), fails_wx) == (0, 1) and cli_wx.calls == []         # rejected before any fetch — UNIQUE would block it anyway
+assert "held by single-thread watch 's_3754911'" in err_wx.getvalue()
+# mirrored direction: a stored series owning the pair makes the WATCH spec fail cleanly too
+wp2 = Path("boards_watchadd2.db")
+wss2 = Store(wp2)
+cli_srx = SeriesClient()
+cli_srx.listing = [fake_summary(3754911, "thread 3754911 discussion")]      # series with a literal-digit filter matches by regex search
+cli_srx.thread_posts[3754911] = [FakePost(3754911, 3754911, EPOCH, "op")]
+asyncio.run(bmod.subscribe_boards(cli_srx, wss2, ["s/3754911"]))            # the series stores fine on its own
+assert wss2.find_board_channel("s", "3754911")["thread_num"] is None        # it's a SERIES row — no thread_num
+cli_wy = SeriesClient()
+out_wy, err_wy = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_wy), contextlib.redirect_stderr(err_wy):
+    results_wy, fails_wy = asyncio.run(bmod.subscribe_boards(cli_wy, wss2, [], watch_specs=["s/3754911"]))
+assert (len(results_wy), fails_wy) == (0, 1) and cli_wy.calls == []         # zero network for the rejected watch add
+assert "held by series subscription" in err_wy.getvalue()
+wss2.close(); wp2.unlink()
+
+# --- watch sync semantics: watermark-as-is polling, terminal death-freeze, freshness on no-ops --------
+cli_ws = SeriesClient()   # polls the successfully-added watch above at its stored watermark AS-IS
+cli_ws.after_posts[3754911] = [
+    FakePost(3754920, 3754911, T_W + 60, "redelivered boundary post"),      # inclusive cursor — INSERT OR IGNORE dedupes it
+    FakePost(3754930, 3754911, T_W + 120, "new reply"),
+]
+res_ws = asyncio.run(bmod.sync_board(cli_ws, wss, _row_w))
+assert cli_ws.calls == [("posts_after", "s", 3754911, 3754920)]             # exactly the stored watermark, no listing call anywhere
+assert res_ws.new_posts == 1 and len(wss.board_posts(int(_row_w["id"]))) == 3   # boundary deduped; history grows by one
+
+# seeded watch for the death path: genuine absence freezes it terminally — history stays, polling stops forever
+cid_d = wss.add_board_subscription("s", "888", "s_888", thread_num=888)
+wss.add_board_posts(cid_d, [(888, 900, "2026-12-15T10:00:00+00:00", "old opener body", None)])
+wss.adopt_board_thread(cid_d, 888, "", "2026-12-15T10:00:00+00:00")
+cli_wdead = SeriesClient()
+cli_wdead.after_errors[888] = Api2chHTTPError("not found", code=404)
+out_fd, err_fd = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_fd), contextlib.redirect_stderr(err_fd):
+    res_fd = asyncio.run(bmod.sync_board(cli_wdead, wss, wss.find_board_channel("s", "888")))
+assert res_fd.deactivated == [888] and "watched thread #888" in err_fd.getvalue() and "gone" in err_fd.getvalue()
+assert len(wss.board_posts(cid_d)) == 1                                     # stored history survives the death — digestible forever
+_calls_dead = len(cli_wdead.calls)
+res_fd2 = asyncio.run(bmod.sync_board(cli_wdead, wss, wss.find_board_channel("s", "888")))   # frozen watch: zero further polls...
+assert res_fd2.new_posts == 0 and len(cli_wdead.calls) == _calls_dead       # ...but the pass still stamps freshness (checked below via row state)
+assert wss.find_board_channel("s", "888")["last_fetched_at"] is not None    # no-op passes keep the freshness contract
+
+# strict propagation: anything that isn't genuine absence surfaces — tolerance is reserved for dead threads
+cli_wstrict = SeriesClient()
+cli_wstrict.after_errors[3754911] = Api2chHTTPError("mirror blew up", code=500)
+try:
+    asyncio.run(bmod.sync_board(cli_wstrict, wss, _row_w))
+    raise AssertionError("a 500 on a watch poll must propagate like everywhere else")
+except Api2chHTTPError as exc:
+    assert exc.code == 500
+wss.close(); wp.unlink()
+print("PASS watch storage/add/sync semantics: thread_num column + partial unique index (legacy-DB migration), "
+      "watch-spec parsing (URL forms, mirrors, anchors ignored, clean rejections), fetch-first retryable adds "
+      "(.title/.op lifecycle seeds, is_closed freeze-at-add), idempotent re-watch, cross-kind pair collisions "
+      "rejected zero-network in both directions, watermark-as-is polling with boundary dedupe, terminal death-freeze "
+      "with history kept + freshness stamps on no-ops, strict propagation of non-absence errors")
+
 # --- board namespace end-to-end through cli_mod.main (stubbed client factory) --------------------------------
 Path("boardcfg.toml").write_text("""\
 [paths]
@@ -3034,6 +3207,19 @@ for _argv in (["board"], ["board", "view"], ["board", "channels"]):
     except SystemExit as exc:
         assert exc.code == 2, (_argv, exc.code)
 
+# subscribe with neither spec kind: clean exit-2 naming BOTH flags — zero network, zero storage
+_sub_touches: list[int] = []
+_orig_factory_sn = bmod.create_board_client
+bmod.create_board_client = lambda: _sub_touches.append(1)
+out_sn, err_sn = io.StringIO(), io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_sn), contextlib.redirect_stderr(err_sn):
+        rc_sn = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml"])
+finally:
+    bmod.create_board_client = _orig_factory_sn
+assert rc_sn == 2 and err_sn.getvalue().startswith("error:") and _sub_touches == []
+assert "-m/--multi" in err_sn.getvalue() and "-s/--single" in err_sn.getvalue()
+
 # `update` on an empty database: honest note, rc 0 — and provably zero network (no client is ever created)
 _update_touches: list[int] = []
 _orig_factory_u0 = bmod.create_board_client                          # captured locally — _orig_client_factory lands further below with the subscribe runs
@@ -3056,7 +3242,7 @@ bmod.create_board_client = lambda: cli_e
 out_cli = io.StringIO(); err_cli = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_cli), contextlib.redirect_stderr(err_cli):
-        rc_cli = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-c", "s/GNULinux thread"])
+        rc_cli = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "s/GNULinux thread"])
 finally:
     bmod.create_board_client = _orig_client_factory                         # stub restored — later sections see the real factory again
 assert rc_cli == 0 and cli_e.closed is True                                 # client lifecycle closes even on success (awaited in _board_subscribe_async)
@@ -3076,7 +3262,7 @@ bmod.create_board_client = lambda: cli_f
 out_cli2 = io.StringIO(); err_cli2 = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_cli2), contextlib.redirect_stderr(err_cli2):
-        rc_cli2 = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-c", "wrk/Down thread"])
+        rc_cli2 = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "wrk/Down thread"])
 finally:
     bmod.create_board_client = _orig_client_factory
 assert rc_cli2 == 1 and cli_f.closed is True                                # lifecycle closes even when the pass fails
@@ -3519,6 +3705,90 @@ print("PASS board view/summarize end-to-end: thread-grouped plain/-M rendering (
 
 bstore.close()
 Path("boards_cli.db").unlink(missing_ok=True)
+
+# --- watch digest end-to-end: alias-addressed spec, watermark catch-up, the watch header variant ----
+# Fresh DB with ONE watch subscription (sentinel pair + thread_num), seeded directly so windows are exact.
+wdb = Path("boards_cli.db")
+wstore = Store(wdb)
+watch_id = wstore.add_board_subscription("s", "424242", "s_424242", thread_num=424242)
+assert wstore.add_board_posts(watch_id, [
+    (424242, 501, "2026-12-15T09:30:00+00:00", "watched opener", None),        # local 12:30 MSK — inside the day window
+    (424242, 502, "2026-12-15T12:00:00+00:00", "", '{"type": "file"}'),        # file-only — counted in headers, never prompted
+]) == 2
+wstore.adopt_board_thread(watch_id, 424242, "Watched thread subject", "2026-12-15T09:30:00+00:00")
+
+# view over the watch is pure DB — alias-addressed like every other surface
+rc_wv, out_wv, err_wv = run_board("board", "view", "-c", "s_424242")
+assert rc_wv == 0 and err_wv == "" and out_wv.splitlines()[0].startswith("s_424242 (s/424242)")
+assert "watched opener" in out_wv and "Watched thread subject (#424242)" in out_wv
+
+# summarize: catch-up polls the watermark AS-IS (one redelivered boundary + one new post), then one LLM pass;
+# the header carries the watch variant line instead of the regex-filter series line, and the filename falls
+# straight out of the alias contract — <alias>_<period>.md under out/<label>/, no special casing anywhere.
+cli_watch = SeriesClient()
+WT = int(dt.datetime(2026, 12, 15, 12, 0, tzinfo=dt.timezone.utc).timestamp())   # epoch ints — _post_items' contract (like every other fake here)
+cli_watch.after_posts[424242] = [
+    FakePost(501, 424242, WT - 9000, "redelivered boundary post"),   # inclusive cursor — dedupes on insert
+    FakePost(520, 424242, WT, "watched reply"),                       # genuinely new
+]
+bmod.create_board_client = lambda: cli_watch
+dg._chat = board_chat_stub
+n_stub_before = len(board_stub_calls)
+try:
+    rc_wd, out_wd, err_wd = run_board("board", "summarize", "-c", "s_424242", "--day", "2026-12-15")
+finally:
+    dg._chat = real_board_chat
+    bmod.create_board_client = real_board_factory
+
+assert rc_wd == 0 and err_wd == "" and cli_watch.closed is True
+assert cli_watch.calls == [("posts_after", "s", 424242, 502)]                # watermark-as-is poll (MAX post_num — file-only counts); ZERO listing calls — watches never reconcile
+assert "s_424242: adopted 0 thread(s), +1 post(s)" in out_wd                # catch-up narration uniform with series (nothing new to adopt; boundary deduped)
+watch_path = dg.board_output_path(board_settings, "s_424242", resolve_periods(board_flags(day="2026-12-15"))[0])
+assert watch_path.name == "s_424242_2026-12-15.md" and watch_path.parent.name == "2026-12-15"   # the rule-9 contract, verbatim for watches
+assert f"[s_424242] digest written to {watch_path}" in out_wd
+assert len(board_stub_calls) == n_stub_before + 1                            # exactly one LLM pass
+
+wcontent = watch_path.read_text(encoding="utf-8")
+assert "- Board thread: watched 2ch /s/424242 (single-thread subscription; full history in period below)" in wcontent   # the watch header variant
+assert "- Board series:" not in wcontent                                      # ...replaces, never complements, the regex-filter line
+assert "- Posts in period: 3 (post ids 501–520), skipped 1 without text" in wcontent   # file-only counted; boundary post deduped by the UNIQUE backstop
+assert "watched reply" in wcontent and "## Posts (2)" in wcontent             # new post stored AND rendered in the tail
+
+# The skip gate + -f contract holds for watches exactly like series (fixed filename = same artifact).
+gate_touches: list[int] = []
+bmod.create_board_client = lambda: gate_touches.append(1)
+try:
+    rc_wg, out_wg, _ = run_board("board", "summarize", "-c", "s_424242", "--day", "2026-12-15")
+finally:
+    bmod.create_board_client = real_board_factory
+assert rc_wg == 0 and gate_touches == [] and len(board_stub_calls) == n_stub_before + 1   # existing file → zero network, zero LLM
+assert f"[s_424242] {watch_path} exists — skipping (-f to regenerate)" in out_wg
+
+# uniform participation: the subscriptions listing shows the watch like any subscription — alias row +
+# indented thread line ending with its display-time URL (watch rows have no listing entry; the thread
+# line comes from the lifecycle registry seeded at add time).
+rc_wsl, out_wsl, err_wsl = run_board("board", "subscriptions")
+assert rc_wsl == 0 and err_wsl == ""
+assert any(l.startswith("s_424242") for l in out_wsl.splitlines())                       # alias header row
+assert "#424242" in out_wsl and "https://2ch.su/s/res/424242.html" in out_wsl             # thread line + derived URL
+assert "[inactive]" not in out_wsl                                                        # alive watch — no marker
+
+# atomic removal covers watches identically: posts AND lifecycle rows cascade; the written digest is a
+# user artifact and survives (rule 12's board flavor).
+rc_wr, out_wr, err_wr = run_board("board", "subscriptions", "--remove", "s_424242")
+assert rc_wr == 0 and err_wr == "" and watch_path.exists()      # removal never touches written artifacts
+wstore.close()
+_probe = Store(wdb)                                             # fresh reader: the watch row is gone, cascade included
+assert _probe.find_board_channel("s", "424242") is None         # sentinel pair no longer resolves
+_probe.close()
+_casc = sqlite3.connect(wdb)
+assert _casc.execute("SELECT COUNT(*) FROM board_threads").fetchone()[0] == 0   # lifecycle rows cascaded with the subscription
+assert _casc.execute("SELECT COUNT(*) FROM board_posts").fetchone()[0] == 0     # posts too — FK ON DELETE CASCADE
+_casc.close()
+wdb.unlink(missing_ok=True); watch_path.unlink(missing_ok=True)
+print("PASS watch digest end-to-end: alias-addressed view/summarize over a watch row, watermark-as-is catch-up with zero listing work,"
+      " the `Board thread:` header variant replacing the series line, <alias>_<period>.md filename contract verbatim, file-only counting,"
+      " skip-gate/-f parity with series, subscriptions listing + atomic removal (posts/lifecycle cascade, digest artifact survives)")
 
 # --- board list: live discovery listing — fake client, zero network ---------------------------------
 # Oldest OP first regardless of thread numbers (the namespace-wide ordering key); listings repeat

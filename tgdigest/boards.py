@@ -1,12 +1,19 @@
-"""2ch board fetching via api2ch — thread-series subscriptions.
+"""2ch board fetching via api2ch — thread-series subscriptions and single-thread watches.
 
-A subscription tracks one board plus a subject filter: every numbered thread whose title matches
-the (case-insensitive) regex belongs to that ONE digest scope, so perекат roll-overs need no extra
-machinery — a new matching thread number is simply discovered and adopted by the next sync, while
-active older threads keep being polled past their watermarks. Threads that vanish from listings
+A SERIES subscription tracks one board plus a subject filter: every numbered thread whose title
+matches the (case-insensitive) regex belongs to that ONE digest scope, so перекат roll-overs need no
+extra machinery — a new matching thread number is simply discovered and adopted by the next sync,
+while active older threads keep being polled past their watermarks. Threads that vanish from listings
 freeze (stored history stays fully digestible but they are never polled again) and reactivate if
 they ever reappear; freeze keys off LISTING MEMBERSHIP by thread number, not regex re-matching — a
 tracked thread whose title drifts away from the filter keeps polling.
+
+A WATCH subscription tracks ONE numbered thread directly (spec: BOARD/THREAD-NUM or a pasted 2ch
+thread URL). It skips listing reconciliation entirely — a watched thread may legitimately never
+appear in the board's top-of-board listing — and simply polls its watermark; genuine death (the
+same 404/-3/-31 signals as series) freezes it terminally, history staying digestible. Watch rows
+store the thread number as their subject_filter sentinel, so every pair-form lookup reaches them
+through the same machinery.
 
 Contract notes (verified against api2ch 2.1 docs/source):
 
@@ -112,6 +119,42 @@ def thread_url(board: str, thread_num: int) -> str:
     from api2ch.links import ThreadLink  # lazy per repo convention
 
     return ThreadLink(board, int(thread_num)).url()
+
+
+def parse_watch_spec(spec: object) -> tuple[str, int]:
+    """Parse a single-thread WATCH spec into (board_code, thread_num).
+
+    Two accepted forms, both clean ConfigErrors (exit 2) before any storage or network work on
+    garbage — the same validate-all-first contract as parse_board_spec:
+
+    - a full 2ch thread URL (`https://2ch.su/s/res/3754911.html`): current and historical mirrors
+      are recognized by api2ch's own link parser; an optional `#<post>` anchor is accepted and
+      IGNORED — the watch tracks the whole thread, not one post;
+    - BOARD/THREAD-NUM (`s/3754911`): split at the first "/", board code `[a-z0-9_]+`, the remainder
+      a positive integer (leading `+`/zeros and non-digit garbage are rejected, never guessed).
+
+    Note the pair form is intentionally NOT distinguished from a series spec by its shape — the
+    `-m`/`-s` flag decides the kind; `s/3754911` as a series filter is legitimate regex text too."""
+    s = str(spec).strip()
+    if "://" in s:
+        from api2ch.links import parse_link  # lazy per repo convention
+
+        try:
+            link = parse_link(s)
+        except ValueError as exc:  # ThreadLink validation refuses malformed ids inside URL-ish input
+            raise ConfigError(f"invalid thread URL {spec!r} ({exc})") from None
+        if link is not None:
+            return link.board, link.thread_id  # anchor dropped: the watch covers the whole thread
+    if "/" in s:
+        board, _, num_s = s.partition("/")
+        board = board.strip().lower()
+        num_s = num_s.strip()
+        if _BOARD_RE.fullmatch(board) and re.fullmatch(r"[1-9][0-9]*", num_s):
+            return board, int(num_s)
+    raise ConfigError(
+        f"invalid watch spec {spec!r} — expected a 2ch thread URL (e.g. 'https://2ch.su/s/res/3754911.html') "
+        "or BOARD/THREAD-NUM (e.g. 's/3754911')"
+    )
 
 
 def _reserved_aliases(store: Store) -> set[str]:
@@ -227,10 +270,90 @@ def _is_dead_thread(exc: BaseException) -> bool:
     return False
 
 
+def _watch_meta(resp, thread_num: int) -> tuple[str, str]:
+    """(subject, OP-time ISO-UTC) from a full-thread fetch — watches have no listing entry to read.
+
+    The subject is the response's own title; the OP time comes from the opening post (the one whose
+    num equals the thread number, falling back to the first post). Duck-typed getattr keeps fake
+    clients honest without a protocol class."""
+    subject = str(getattr(resp, "title", "") or "").strip()
+    posts = list(getattr(resp, "posts", None) or [])
+    opener = next((p for p in posts if int(p.num) == thread_num), posts[0] if posts else None)
+    ts = getattr(opener, "timestamp", None) if opener is not None else None
+    created = _iso_utc(ts) if ts is not None else dt.datetime.now(dt.timezone.utc).isoformat()
+    return subject, created
+
+
+async def _sync_watch(client, store: Store, row) -> BoardSyncResult:
+    """Catch-up pass over a single-thread watch — NO listing reconciliation at all.
+
+    A watched thread may legitimately never appear in the board's top-of-board listing (listings
+    cover only what's currently on the index page), so membership signals mean nothing here: poll
+    `posts_after(board, num, watermark)` passing the stored watermark AS-IS — the inclusive cursor
+    plus INSERT OR IGNORE dedupe any re-delivered boundary post, and _post_items' parent_id rule
+    keeps attribution honest. There is no reactivation path either: death (404/-3/-31, the same
+    genuine-absence signals as series) freezes the watch TERMINALLY with a warning — stored history
+    stays fully digestible and later passes do zero network work for it; every other error
+    propagates (tolerance is reserved for absence). A missing lifecycle row or watermark is treated
+    defensively: the row gets adopted optimistically, an unmaintainable state tops up via a full
+    thread() fetch instead of polling None."""
+    board = str(row["board"])
+    cid = int(row["id"])
+    tnum = int(row["thread_num"])
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    life = {int(r["thread_num"]): r for r in store.list_board_threads(cid)}
+    row_life = life.get(tnum)
+    if row_life is None:
+        # Defensive repair (hand-edited DB state): register the watch's thread optimistically, like
+        # the legacy backfill does — the add flow always adopts a real row otherwise.
+        store.adopt_board_thread(cid, tnum, "", now_iso)
+    elif not int(row_life["active"]):
+        # Frozen (dead or closed): terminal for a watch — zero further polls, history stays digestible.
+        store.touch_board_fetched(cid, now_iso)
+        return BoardSyncResult(
+            channel_id=cid, board=board, subject_filter=str(row["subject_filter"]), alias=str(row["alias"]),
+            matched_threads=0, adopted_threads=[], deactivated=[], reactivated=[], new_posts=0,
+        )
+
+    tracked = store.board_thread_watermarks(cid)
+    wm = tracked.get(tnum)
+    try:
+        if wm is None:
+            resp = await client.thread(board, tnum)  # no stored posts — a poll would be meaningless; full fetch instead
+            items = _post_items(resp.posts, tnum)
+        else:
+            resp = await client.posts_after(board, tnum, wm)
+            items = _post_items(resp.posts, tnum)
+    except Exception as exc:  # noqa: BLE001 — same tolerance shape as series syncing
+        if _is_dead_thread(exc):
+            print(
+                f"warning: watched thread #{tnum} on board {board} is gone ({exc}) — frozen; "
+                "stored history kept",
+                file=sys.stderr,
+                flush=True,
+            )
+            store.set_board_thread_active(cid, tnum, False)
+            store.touch_board_fetched(cid, now_iso)
+            return BoardSyncResult(
+                channel_id=cid, board=board, subject_filter=str(row["subject_filter"]), alias=str(row["alias"]),
+                matched_threads=1, adopted_threads=[], deactivated=[tnum], reactivated=[], new_posts=0,
+            )
+        raise
+
+    new_posts = store.add_board_posts(cid, items) if items else 0
+    store.touch_board_fetched(cid, now_iso)
+    return BoardSyncResult(
+        channel_id=cid, board=board, subject_filter=str(row["subject_filter"]), alias=str(row["alias"]),
+        matched_threads=1, adopted_threads=[], deactivated=[], reactivated=[], new_posts=new_posts,
+    )
+
+
 async def sync_board(client, store: Store, row) -> BoardSyncResult:
     """One lifecycle-aware catch-up / initial-sync pass over a stored subscription.
 
-    Listing membership decides everything — listed ⇒ active:
+    Watches dispatch to `_sync_watch` (no listing reconciliation — see its docstring); everything
+    below is the series path. Listing membership decides everything — listed ⇒ active:
 
     1. list the board and collect every numbered thread's summary, deduped by num (listings can
        repeat entries); the subset whose subject matches the regex is what gets adopted;
@@ -257,6 +380,12 @@ async def sync_board(client, store: Store, row) -> BoardSyncResult:
     """
     board = str(row["board"])
     cid = int(row["id"])
+
+    # Watch rows dispatch away from listing reconciliation entirely — a watched thread may never
+    # appear in the board's listing, so membership signals would freeze it wrongly.
+    if row["thread_num"] is not None:
+        return await _sync_watch(client, store, row)
+
     subject_filter = str(row["subject_filter"])
     pattern = re.compile(subject_filter, re.IGNORECASE)  # validated at parse/insert time
 
@@ -343,18 +472,29 @@ async def sync_board(client, store: Store, row) -> BoardSyncResult:
     )
 
 
-async def subscribe_boards(client, store: Store, specs: list[str]) -> tuple[list[BoardSyncResult], int]:
-    """Add thread-series subscriptions and run their first sync pass.
+async def subscribe_boards(
+    client, store: Store, specs: list[str], *, watch_specs: list[str] | None = None
+) -> tuple[list[BoardSyncResult], int]:
+    """Add thread-series subscriptions (and optionally single-thread watches), then run first passes.
 
-    Every spec is parsed — and its regex validated — before ANY storage or network work: one bad
-    spec subscribes nothing at all, mirroring channels --remove's validate-all-first atomicity.
-    Re-subscribing an existing (board, filter) pair is idempotent: the stored alias is reported and
-    no fetch happens for it. A sync failure rolls its subscription back so `subscribe` stays a
-    working retry path; per-spec failures print ERROR lines and continue with the others. Zero
-    matches still STORE the subscription plus a stderr warning — later syncs adopt new numbered
-    threads automatically, which is exactly what the rollover model promises.
-    """
+    EVERY spec of BOTH kinds is parsed — series regexes and watch URLs/numbers validated — before
+    ANY storage or network work: one bad spec subscribes nothing at all, mirroring channels
+    --remove's validate-all-first atomicity. Re-subscribing an existing (board, filter) pair is
+    idempotent: the stored alias is reported and no fetch happens for it; the same holds for
+    re-watching a thread already watched. A series sync failure rolls its subscription back so
+    `subscribe` stays a working retry path; per-spec failures print ERROR lines and continue with
+    the others. Zero matches still STORE the subscription plus a stderr warning — later syncs adopt
+    new numbered threads automatically, which is exactly what the rollover model promises.
+
+    Watch adds fetch the thread FIRST (before any insert), so a dead/404 thread stores nothing and
+    stays retryable by construction; the lifecycle row comes from the full-thread response itself
+    (`.title` seeds the subject cache, the opening post's timestamp its OP time). A thread reporting
+    `is_closed` is frozen at add time — history stays digestible but it is never polled again.
+    Cross-kind pair collisions (a series whose filter text equals a watched thread number on the
+    same board) are clean per-spec ERRORs: the UNIQUE(board, subject_filter) backstop would reject
+    the insert anyway."""
     parsed = [parse_board_spec(s) for s in specs]  # ConfigError → exit 2 before any work
+    watch_parsed = [parse_watch_spec(s) for s in (watch_specs or [])]  # same validate-all-first contract
 
     results: list[BoardSyncResult] = []
     failures = 0
@@ -367,6 +507,17 @@ async def subscribe_boards(client, store: Store, specs: list[str]) -> tuple[list
 
         existing = store.find_board_channel(board, subject)
         if existing is not None:
+            if existing["thread_num"] is not None:
+                # The pair is owned by a single-thread watch (its sentinel filter equals this series'
+                # filter text) — UNIQUE(board, subject_filter) would reject the insert anyway.
+                failures += 1
+                print(
+                    f"ERROR subscribing {board}/{subject}: that pair is held by single-thread watch "
+                    f"'{existing['alias']}' (thread #{existing['thread_num']}) — nothing stored",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
             print(
                 f"  {board}/{subject} already subscribed as {existing['alias']} — skipping", flush=True
             )
@@ -397,4 +548,70 @@ async def subscribe_boards(client, store: Store, specs: list[str]) -> tuple[list
             flush=True,
         )
         results.append(result)
+
+    # -- single-thread watches ---------------------------------------------------------------------
+    seen_watches: set[tuple[str, int]] = set()
+    for board, tnum in watch_parsed:
+        if (board, tnum) in seen_watches:
+            continue  # duplicate spec within one run — first occurrence wins
+        seen_watches.add((board, tnum))
+
+        sentinel = str(tnum)
+        existing = store.find_board_channel(board, sentinel)
+        if existing is not None:
+            if existing["thread_num"] is not None:
+                print(
+                    f"  {board}/{tnum} already watched as {existing['alias']} — skipping", flush=True
+                )
+                continue
+            # A SERIES owns this pair (its filter text equals the thread number) — same UNIQUE
+            # backstop situation as the series loop's watch-collision branch, mirrored.
+            failures += 1
+            print(
+                f"ERROR watching {board}/{tnum}: that pair is held by series subscription "
+                f"'{existing['alias']}' (filter '{sentinel}') — nothing stored",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+
+        # Fetch FIRST: a dead/404 thread stores nothing at all, so the add stays retryable without
+        # any rollback machinery — cleaner than series' insert-then-sync-rollback by construction.
+        try:
+            resp = await client.thread(board, tnum)
+        except Exception as exc:  # noqa: BLE001 — one bad watch cannot abort the run
+            failures += 1
+            print(f"ERROR watching {board}/{tnum}: {exc} (nothing stored)", file=sys.stderr, flush=True)
+            continue
+
+        alias = board_slug(board, sentinel, taken)
+        taken.add(alias)  # same-run uniqueness against series aliases and Telegram tokens alike
+        cid = store.add_board_subscription(board, sentinel, alias, thread_num=tnum)
+        try:
+            new_posts = store.add_board_posts(cid, _post_items(resp.posts, tnum))
+            subject, created = _watch_meta(resp, tnum)
+            store.adopt_board_thread(cid, tnum, subject, created)  # active=1 unless the thread says closed
+            if getattr(resp, "is_closed", 0):
+                # Closed at add: freeze immediately — history stays digestible, polling never starts.
+                store.set_board_thread_active(cid, tnum, False)
+        except Exception as exc:  # noqa: BLE001 — defensive rollback keeps the add retryable
+            failures += 1
+            store.remove_board_channel(cid)
+            print(f"ERROR watching {board}/{tnum}: {exc} (nothing stored)", file=sys.stderr, flush=True)
+            continue
+
+        if getattr(resp, "is_closed", 0):
+            print(
+                f"warning: thread #{tnum} on board {board} reports closed — watch stored and frozen; "
+                "history stays digestible but it will never be polled",
+                file=sys.stderr,
+                flush=True,
+            )
+        print(f"  {alias}: adopted 1 thread(s), +{new_posts} post(s)", flush=True)  # narration uniform with series results
+        results.append(
+            BoardSyncResult(
+                channel_id=cid, board=board, subject_filter=sentinel, alias=alias,
+                matched_threads=1, adopted_threads=[tnum], new_posts=new_posts,
+            )
+        )
     return results, failures
