@@ -202,8 +202,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     bview = bd_sub.add_parser(
         "view", parents=[cfg],
-        help="print a subscription's stored text posts to stdout, oldest first across the whole "
-             "thread series (file-only posts are skipped but counted; read-only — never fetches)",
+        help="print a subscription's stored text posts to stdout, grouped by thread (threads ordered "
+             "by OP-post datetime, oldest first within each) — file-only posts are skipped but counted; "
+             "read-only, never fetches",
     )
     bview.add_argument(
         "-c", "--spec", action="append", required=True, dest="specs", metavar="SPEC",
@@ -916,11 +917,14 @@ def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> i
     Board sibling of `_cmd_view`: all specs are validated first (unknown → ConfigError before any
     output), targets dedupe on channel id with insertion order preserved, and file-only posts (the
     board analog of media-only) are skipped but counted in the header so nothing hides silently.
-    Plain mode prints `[#<post_num> | <local timestamp>]` entries — no author segment ever, because
-    2ch exposes no reliable authorship; markdown mode adds an H1 head and bare `### <id>` headings
-    with italic timestamps via the shared digest.posts_markdown renderer (rows shaped by
-    digest.board_post_rows). Blank lines inside one post collapse on every surface (render-time only)."""
-    from .digest import board_post_rows, post_line, posts_markdown
+    Output is thread-grouped — one section per numbered thread ordered by OP-post datetime (never
+    the thread number), each chronological inside, the same structure the digest prompt/tails use:
+    `--- Thread: <subject> (#<num>) ---` separators plain / H2 headings with -M. Plain mode prints
+    `[#<post_num> | <local timestamp>]` entries — no author segment ever, because 2ch exposes no
+    reliable authorship; markdown mode adds an H1 head and bare `### <id>` headings with italic
+    timestamps via the shared digest.posts_markdown renderer (rows shaped by digest.board_post_rows).
+    Blank lines inside one post collapse on every surface (render-time only)."""
+    from .digest import board_post_rows, board_sections, post_line, posts_markdown
 
     targets: dict[int, object] = {}  # channel_id -> row; insertion order preserved for output order
     unknown: list[str] = []
@@ -953,14 +957,17 @@ def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> i
         if skipped:
             head += f" · {skipped} file-only skipped"
 
-        shaped = board_post_rows(kept)  # message_id = board-wide post num; no sender/reply keys
+        shaped = board_post_rows(kept)  # message_id = board-wide post num; thread_num drives grouping; no sender/reply keys
+        meta = {int(t["thread_num"]): (str(t["subject"] or ""), str(t["created_ts"] or "")) for t in store.list_board_threads(cid)}
+        sections = board_sections(shaped, meta)  # OP-datetime order — the structure digests prompt/tail with too
         if markdown:
             print(f"# {head}")
-            print(posts_markdown(shaped))  # bare-`### <id>` headings + italic timestamp lines; no separators
+            print(posts_markdown(shaped, sections=sections, section_heading=""))  # H2 thread headings over bare-`### <id>` entries; no separators
         else:
             # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
+            parts = [f"--- {lab} ---\n\n" + "\n\n".join(post_line(r, 0) for r in grp) for lab, grp in sections]
             print(head)
-            print("\n\n".join(post_line(r, 0) for r in shaped))  # blank line between posts
+            print("\n\n".join(parts))  # blank line between posts; separators delimit threads
         print()
     return 0
 

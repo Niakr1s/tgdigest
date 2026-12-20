@@ -68,6 +68,9 @@ ids are board-wide numbers unique across the series.
 
 Write a concise Markdown digest for a reader who has not seen the thread series and wants to know
 what happened. Rules:
+- The posts arrive grouped into per-thread sections because a series rolls over into new numbered
+  threads; follow the conversation across them in order, but keep each thread's discussion
+  recognizable — never merge exchanges from two different threads into one point.
 - Group related posts under short thematic headings (## heading) or as bullets;
   if the posts are unrelated one-liners, keep them as bullets grouped loosely by topic.
 - Lead with the most important items; be factual — do not invent anything that is
@@ -361,18 +364,24 @@ def _markdown_block(r, senders) -> str:
     return f"### {mid}\n\n*{stamp}*\n\n{body}"
 
 
-def posts_markdown(rows, senders=None, sections=None) -> str:
+def posts_markdown(rows, senders=None, sections=None, section_heading: str = "Topic") -> str:
     """Markdown rendering of post rows — the single renderer shared by `view -M` and the digest's
     appended posts section, so both surfaces are structurally identical.
 
-    Flat (plain channel / topic-scoped): entries oldest-first. Forum-shaped whole-channel runs
-    pass `sections` from forum_sections() and get H2 topic headings above their entries (NULL
-    bucket first, topics by earliest post) — the same grouping the prompt uses. Reply targets and
-    body mentions are linkified anchors (`_md_links`, rule 9); section labels keep bare topic ids
-    (`## Topic: <title> (#<tid>)` — a topic id is not a message id)."""
+    Flat (plain channel / topic-scoped): entries oldest-first. Grouped runs pass `sections` (Telegram
+    from forum_sections(), boards from board_sections()) and get an H2 heading above each group —
+    the same grouping their prompt uses. Reply targets and body mentions are linkified anchors
+    (`_md_links`, rule 9); section labels keep bare ids (`## Topic: <title> (#<tid>)` — a topic id is
+    not a message id). `section_heading` names the kind prepended to labels; Telegram's default keeps
+    forum output byte-identical, while boards pass "" because their labels already carry the word
+    ("Thread: ...")."""
     if not sections:
         return "\n\n".join(_markdown_block(r, senders) for r in rows)
-    parts = [f"## Topic: {lab}\n\n" + "\n\n".join(_markdown_block(r, senders) for r in grp) for lab, grp in sections]
+
+    def heading(lab: str) -> str:
+        return f"## {section_heading}: {lab}" if section_heading else f"## {lab}"
+
+    parts = [heading(lab) + "\n\n" + "\n\n".join(_markdown_block(r, senders) for r in grp) for lab, grp in sections]
     return "\n\n".join(parts)
 
 
@@ -542,20 +551,65 @@ def board_post_rows(rows) -> list[dict]:
     """Shape stored 2ch rows into the renderers' row contract — zero renderer surgery.
 
     `post_num` (board-wide unique per series) flows in as `message_id`, so citations, `### <id>`
-    headings and anchor links are board post ids verbatim. The shaped dicts deliberately carry NO
-    sender/reply keys: `_row_sender_id`/`_display_reply` guard on key presence and drop the author
-    segment everywhere (rule 14's NULL-sender omission), which is exactly the nameless shape boards
-    need — 2ch exposes no reliable authorship. Rows arrive ordered by post_num (both source queries)."""
-    return [{"message_id": int(r["post_num"]), "date": r["date"], "text": r["text"] or ""} for r in rows]
+    headings and anchor links are board post ids verbatim; `thread_num` rides along for section
+    grouping (`board_sections`). The shaped dicts deliberately carry NO sender/reply keys:
+    `_row_sender_id`/`_display_reply` guard on key presence and drop the author segment everywhere
+    (rule 14's NULL-sender omission), which is exactly the nameless shape boards need — 2ch exposes
+    no reliable authorship. Rows arrive ordered by post_num (both source queries)."""
+    return [
+        {"message_id": int(r["post_num"]), "thread_num": int(r["thread_num"]), "date": r["date"], "text": r["text"] or ""}
+        for r in rows
+    ]
 
 
-def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit: int) -> str:
-    """Board prompt body — the flat chronological shape of `_posts_user_content` with a series header.
+def board_sections(rows, meta=None) -> list[tuple[str, list]]:
+    """Ordered display sections for one series' rows: [(label, rows), ...] — the thread-grouped
+    structure shared by `board view` and `summarize_board`.
 
-    Thread-series posts are ONE continuing conversation (rollovers included), so there is no topic
-    grouping and no author segment; post_line renders `[#<post_id> | <timestamp>]` per post."""
-    header = f"Thread series: {alias}\nPosts ({len(rows)}), chronological:\n\n"
-    return header + "\n\n".join(post_line(r, per_post_char_limit) for r in rows)
+    Posts group by thread number; threads order by OP-post datetime ascending (the registry's
+    `created_ts`, never the thread number) with the thread number breaking ties — rows arrive
+    oldest-first by post num within a thread, so each section stays chronological like flat output.
+    `meta` maps thread numbers to `(subject, created_ts)` from the board_threads registry
+    (store.list_board_threads); labels are `Thread: <subject> (#<num>)` with subjects verbatim and a
+    bare `#<num>` fallback when no subject is cached. A thread missing from meta orders defensively
+    by its first stored post's date. Empty input yields []."""
+    if not rows:
+        return []
+    meta = meta or {}
+    by_thread: dict[int, list] = {}
+    for r in rows:
+        by_thread.setdefault(int(r["thread_num"]), []).append(r)
+
+    def sort_key(num: int):
+        entry = meta.get(num)
+        if entry and entry[1]:
+            return (str(entry[1]), num)  # registry OP time — the ordering key, ISO-UTC so string sort is chronological
+        return (str(by_thread[num][0].get("date") or ""), num)  # defensive: no lifecycle row, order by first stored post
+
+    sections = []
+    for num in sorted(by_thread, key=sort_key):
+        entry = meta.get(num)
+        subject = str(entry[0] or "").strip() if entry else ""
+        sections.append((f"Thread: {subject} (#{num})" if subject else f"#{num}", by_thread[num]))
+    return sections
+
+
+def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit: int, sections=None) -> str:
+    """Board prompt body — series header plus the same per-thread sections `board view` prints.
+
+    Thread-series posts are ONE continuing conversation across roll-overs (the system prompt says
+    so), but presentation is grouped exactly like the view: OP-datetime-ordered thread sections,
+    each chronological inside. Post lines stay author-less (`[#<post_id> | <timestamp>]`) — 2ch
+    exposes no reliable authorship. The flat fallback only serves rows without thread attribution."""
+    if not sections:
+        header = f"Thread series: {alias}\nPosts ({len(rows)}), chronological:\n\n"
+        return header + "\n\n".join(post_line(r, per_post_char_limit) for r in rows)
+    header = (
+        f"Thread series: {alias}\nPosts ({len(rows)}), grouped by thread — sections below,"
+        " each chronological:\n\n"
+    )
+    blocks = [f"--- {lab} ---\n" + "\n\n".join(post_line(r, per_post_char_limit) for r in grp) for lab, grp in sections]
+    return header + "\n\n".join(blocks)
 
 
 def board_output_path(settings: Settings, alias: str, period: Period, *, merged: bool = False) -> Path:
@@ -582,6 +636,11 @@ def summarize_board(
     always-appended `## Posts (<N>)` section rendered by the shared `posts_markdown` — rows shaped
     via `board_post_rows`, so entries carry bare headings + italic timestamps with NO author segment.
 
+    Presentation is thread-grouped like `board view`: posts split into per-thread sections ordered
+    by OP-post datetime (the board_threads registry, never the thread number), both in the prompt
+    and in the tail; frozen threads' history digests exactly like active ones. The header states how
+    many threads are represented in the period.
+
     The model prompt is the board system prompt (`_board_summarize_system_prompt`) with the same
     `[digest].language` directive as Telegram; progress lines match the Telegram shape so both
     namespaces narrate identically. Returns the written path (None when nothing could be digested)."""
@@ -598,12 +657,14 @@ def summarize_board(
         return None
 
     shaped = board_post_rows(kept)
+    meta = {int(t["thread_num"]): (str(t["subject"] or ""), str(t["created_ts"] or "")) for t in store.list_board_threads(int(row["id"]))}
+    sections = board_sections(shaped, meta)  # OP-datetime order — the same structure view prints and subscriptions lists by
     print(f"[{alias}] {len(kept)} text post(s) — generating digest ...", flush=True)
 
     body = _chat(
         settings,
         _board_summarize_system_prompt(settings.digest.language),
-        _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit),
+        _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit, sections),
     )
     # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file
     # anchors; invented/out-of-period refs stay inert rather than bare. Deterministic — tails never
@@ -611,16 +672,18 @@ def summarize_board(
     body = _md_links(body)
 
     run_now = dt.datetime.now().astimezone()  # system-local stamp, like every other timestamp surface
+    threads_in_period = len({int(r["thread_num"]) for r in rows})  # header stats count everything stored — file-only activity included
     header = (
         f"# {alias} — digest\n\n"
         f"- Board series: 2ch /{row['board']}/ · threads matching `{row['subject_filter']}` "
         "(all matching numbered threads, roll-overs included)\n"
         f"- Posts in period: {len(rows)} (post ids {shaped[0]['message_id']}–{shaped[-1]['message_id']})"
         + (f", skipped {skipped_empty} without text" if skipped_empty else "")
-        + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
+        + f"\n- Threads in period: {threads_in_period}\n"
+        + f"- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
-    posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped)
+    posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped, sections=sections, section_heading="")
     text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
 
     path = board_output_path(settings, alias, period, merged=merged)

@@ -3124,6 +3124,17 @@ assert [int(r["thread_num"]) for r in verify_u.list_board_threads(uid)] == [901,
 assert len(verify_u.board_posts(uid)) == 5 and verify_u.board_thread_watermarks(uid) == {701: 860, 702: 850, 901: 960}
 verify_u.close()
 
+# grouped view over the churn state: sections follow OP datetime regardless of thread numbers; cached
+# subjects label their section verbatim (`Thread: <subject> (#<num>)`), uncached ones fall back to bare
+# `#<num>`; the frozen thread keeps its stored history visible (history stays digestible)
+out_view = io.StringIO(); err_view = io.StringIO()
+with contextlib.redirect_stdout(out_view), contextlib.redirect_stderr(err_view):
+    rc_view = cli_mod.main(["board", "view", "-c", "upd_series", "--config", "boardcfg.toml"])
+assert rc_view == 0 and err_view.getvalue() == ""
+v_out = out_view.getvalue()
+assert v_out.index("--- Thread: GNULinux thread (#901) ---") < v_out.index("--- Thread: GNULinux thread (renamed) (#701) ---") < v_out.index("--- #702 ---")
+assert "old opener body" in v_out, "a frozen thread's history still renders — lifecycle freezes polling, not readability"
+
 # unknown spec dies clean BEFORE any client is created — update never implicitly subscribes (rule 8)
 _u2_touches: list[int] = []
 bmod.create_board_client = lambda: _u2_touches.append(1)
@@ -3199,7 +3210,7 @@ verify_rm2.close()
 print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex text now — no anchors), deterministic slugs + collision suffixes,"
       " cross-provider alias reservations, foreign-post attribution skip, raw_json best-effort fallback, adoption/rollover/watermark-as-is polling"
       " with boundary dedupe + lifecycle-row registration (cached subject, timestamp-driven OP time),"
-      " freeze-on-vanish / resume-and-refresh-on-reappear churn, dead-thread warn-and-skip vs strict propagation,"
+      " freeze-on-vanish / resume-and-refresh-on-reappear churn (+ grouped view over the churn state), dead-thread warn-and-skip vs strict propagation,"
       " subscribe atomicity/idempotency/rollback/zero-match store, CLI namespace end-to-end (exit codes, Done lines, client close lifecycle);"
       " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
       " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + atomic removal cascade")
@@ -3263,8 +3274,12 @@ rc_v, out_v, err_v = run_board("board", "view", "-c", "s_gnulinux_thread")
 assert rc_v == 0 and err_v == ""
 head_v = "s_gnulinux_thread (s/GNULinux thread) — 5 post(s), oldest first · 2 file-only skipped"
 assert out_v.splitlines()[0] == head_v, out_v.splitlines()[0]
-# Oldest-first across threads AND years: the 2025 witness leads, thread-8 posts trail.
+# Thread-grouped view: one section per numbered thread ordered by OP datetime (the backfilled registry
+# time puts the 2025-era witness's thread first), each chronological inside. This seed caches no
+# subjects, so labels fall back to bare numbers — and file-only posts never open empty sections.
 assert out_v.index("[#100 |") < out_v.index("[#101 |") < out_v.index("[#104 |")
+assert "--- #7 ---" in out_v and "--- #8 ---" in out_v                           # exactly the two thread separators
+assert out_v.index("--- #7 ---") < out_v.index("[#100 |") and out_v.index("[#103") < out_v.index("--- #8 ---") < out_v.index("[#104 |")
 # Plain entries are `[#id | local ts]` — exactly two segments, never an author (2ch has no reliable one).
 assert "[#100 | 2025-01-01 03:00]" in out_v and "[#101 | 2026-12-15 12:30]" in out_v
 assert "post one body\n\n[#103" in out_v, "blank line between posts; file-only #102 silently absent from the flow"
@@ -3274,6 +3289,8 @@ rc_vm, out_vm, err_vm = run_board("board", "view", "-c", "s_gnulinux_thread", "-
 assert rc_vm == 0 and err_vm == ""
 assert out_vm.splitlines()[0] == "# " + head_v
 assert out_vm.count("### ") == 5                       # text posts only; no ### 102 / ### 105 headings
+assert out_vm.count("## #7") == 1 and out_vm.count("## #8") == 1   # thread sections as H2 headings, same OP order as plain
+assert out_vm.index("## #7") < out_vm.index("## #8")
 assert "*2026-12-15 12:30*" in out_vm and "*2026-12-15 18:00*" in out_vm   # italic stamps, system-local, date-only (no author)
 assert "### 100" in out_vm                            # the year-old witness still renders
 
@@ -3307,11 +3324,15 @@ try:
 
     assert len(board_stub_calls) == 1, "exactly one LLM pass per scope per period"
     sys_p1, user_p1 = board_stub_calls[0]
-    # System prompt pins — nameless-conversation rules + the auto-language directive's series subject.
+    # System prompt pins — nameless-conversation rules, the keep-threads-distinct rule for grouped
+    # sections, and the auto-language directive's series subject.
     assert "2ch does not expose reliable authorship" in sys_p1 and "ONE continuing conversation" in sys_p1
+    assert "never merge exchanges from two different threads" in sys_p1, "grouped runs carry the thread-distinctness rule"
     assert "thread series' dominant language" in sys_p1, "auto language rule references the thread series"
-    # User content pins — alias header, two-segment post lines with local stamps, no author anywhere.
-    assert user_p1.startswith("Thread series: s_gnulinux_thread\nPosts (4), chronological:\n\n")
+    # User content pins — the same per-thread grouping `board view` prints (bare labels on this
+    # subject-less seed), alias header, two-segment post lines with local stamps, no author anywhere.
+    assert user_p1.startswith("Thread series: s_gnulinux_thread\nPosts (4), grouped by thread — sections below, each chronological:\n\n")
+    assert "--- #7 ---" in user_p1 and user_p1.index("[#101") < user_p1.index("--- #8 ---")   # OP-ordered sections
     assert "[#101 | 2026-12-15 12:30]" in user_p1 and "[#106 | 2026-12-15 18:00]" in user_p1
     assert "ancient noise" not in user_p1, "post outside the period never reaches the prompt"
     assert '"type": "file"' not in user_p1 and " | unknown(" not in user_p1
@@ -3320,9 +3341,11 @@ try:
     assert "# s_gnulinux_thread — digest" in content_s1
     assert "- Board series: 2ch /s/ · threads matching `GNULinux thread` (all matching numbered threads, roll-overs included)" in content_s1
     assert "- Posts in period: 6 (post ids 101–106), skipped 2 without text" in content_s1   # en-dash range; file-only counted
+    assert "- Threads in period: 2\n" in content_s1                            # both seeded threads represented inside the window
     assert f"- Period: {day_pe.description} · times shown in" in content_s1
     assert "[#101](#101)" in content_s1, "stubbed citation linkified to its own tail anchor (rule 9 board analog)"
     assert "## Posts (4)" in content_s1 and content_s1.count("### ") == 4               # always-appended tail; headings only for text posts
+    assert content_s1.index("## #7") < content_s1.index("## #8")                           # grouped tail mirrors the prompt/view section order
     assert "*2026-12-15 12:30*" in content_s1 and "*2026-12-15 18:00*" in content_s1
     assert "ancient noise" not in content_s1 and "unknown(" not in content_s1
     assert "Done: 1 digest(s) written, 0 error(s)." in out_s1          # Done line follows the per-scope write lines
@@ -3395,9 +3418,10 @@ try:
     assert day_before_path.exists() and f"[s_gnulinux_thread] {daily_path} exists — skipping" in out_m
     assert len(board_stub_calls) == 3, "only the missing day gets a digest pass"
     sys_p7, user_p7 = board_stub_calls[2]
-    assert "[#107 | 2026-12-14 23:59]" in user_p7 and "post one body" not in user_p7   # window boundaries hold (half-open)
+    assert "--- #7 ---" in user_p7 and "[#107 | 2026-12-14 23:59]" in user_p7 and "post one body" not in user_p7   # grouped shape + window boundaries hold (half-open)
     day_before_content = day_before_path.read_text(encoding="utf-8")
     assert "day-before body" in day_before_content and "- Posts in period: 1 (post ids 107–107)" in day_before_content
+    assert "- Threads in period: 1\n" in day_before_content                    # single-thread window counts honestly
     assert cli_s7.closed is True
     assert "Done: 1 digest(s) written, 1 skipped (digest exists), 0 error(s)." in out_m
 
@@ -3468,8 +3492,7 @@ assert bstore.list_board_threads(gnul_id) == []                # lifecycle rows 
 rc_c_empty, out_c_empty, _ = run_board("board", "subscriptions")
 assert rc_c_empty == 0 and "No board subscriptions stored yet" in out_c_empty
 
-print("PASS board view/summarize end-to-end: plain/-M rendering (file-only skipped+counted, oldest-first across threads/years,"
-      " two-segment no-author entries, italic local stamps), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins,"
+print("PASS board view/summarize end-to-end: thread-grouped plain/-M rendering (OP-datetime section order regardless of thread numbers, bare-number labels on subject-less seeds, frozen history visible, file-only skipped+counted, two-segment no-author entries, italic local stamps), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins (grouped sections, threads-in-period stat),"
       " skip-gate zero-network pins, -f regeneration, unknown-spec leniency (ERROR + exit 1, never auto-subscribed), un-syncable ERROR path,"
       " empty-period honest skip, merged rolling artifact at the out/ root, subscriptions listing (--all markers, OP-time thread lines) +"
       " atomic removal with posts/thread-row cascade honesty and artifact survival")
