@@ -2531,5 +2531,80 @@ if disp_start is not None:
 print("PASS alias-next-to-id stdout: bare opener + named result for raw-id fetches, aliases on both"
       " update lines, view/remove/topics headers; @username surfaces bit-for-bit unchanged")
 
+# --------------------------------------------------- 2ch board storage ----
+# Parallel provider tables (board_channels + board_posts), pure-DB — the api2ch fetch layer lands on
+# top in a later commit. Isolated scratch DBs keep every count exact, like the alias-fill section.
+board_p = Path("boards_store.db")
+sb = Store(board_p)
+
+cid = sb.add_board_subscription("s", "GNULinux thread", "s_gnulinux_thread")
+assert isinstance(cid, int) and cid > 0
+assert sb.find_board_channel("s", "GNULinux thread")["id"] == cid       # exact-spec lookup (re-subscribe check)
+assert sb.board_channel_by_alias("s_gnulinux_thread")["board"] == "s"
+# DB backstops: the same board+filter pair and a duplicate alias both violate UNIQUE constraints
+for dup in (("s", "GNULinux thread", "another"), ("wrk", "other series", "s_gnulinux_thread")):
+    try:
+        sb.add_board_subscription(*dup)
+        raise AssertionError(f"UNIQUE constraint must reject {dup!r}")
+    except sqlite3.IntegrityError:
+        pass
+
+# posts: INSERT OR IGNORE dedupe across overlapping catch-up windows; counts mean "actually inserted"
+n1 = sb.add_board_posts(cid, [
+    (2165, 100, "2026-12-19T00:00:00+00:00", "opener #2165", None),
+    (2165, 101, "2026-12-19T01:30:00+00:00", "reply in old thread", None),
+])
+n2 = sb.add_board_posts(cid, [
+    (2165, 101, "2026-12-19T01:30:00+00:00", "reply in old thread", None),   # overlap -> ignored
+    (2166, 500, "2026-12-20T08:00:00+00:00", "", None),                        # rollover opener; file-only shape is text=''
+])
+assert (n1, n2) == (2, 1), (n1, n2)
+
+# watermarks derive the tracked-thread set + per-thread catch-up cursors from posts alone
+assert sb.board_thread_watermarks(cid) == {2165: 101, 2166: 500}
+empty_cid = sb.add_board_subscription("wrk", "Нефтяной тред?", "wrk_oil")
+assert sb.board_thread_watermarks(empty_cid) == {}
+
+# range windows: half-open [start, end), oldest-first by post_num ACROSS threads (one series scope)
+in_range = sb.board_posts_in_range(cid, "2026-12-19T00:00:00+00:00", "2026-12-20T08:00:00+00:00")
+assert [r["post_num"] for r in in_range] == [100, 101], in_range          # end-exclusive: post 500 excluded
+one_day = sb.board_posts_in_range(cid, "2026-12-20T08:00:00+00:00", "2026-12-21T00:00:00+00:00")
+assert [r["post_num"] for r in one_day] == [500], one_day                  # start-inclusive
+
+# full listing + stats, including the never-fetched subscription (LEFT JOIN zeros)
+rows = {int(r["id"]): r for r in sb.list_board_channels()}
+assert rows[cid]["post_count"] == 3 and rows[cid]["latest_post"].startswith("2026-12-20")
+assert rows[empty_cid]["post_count"] == 0 and rows[empty_cid]["latest_post"] is None
+sb.touch_board_fetched(cid, "2026-12-20T12:00:00+00:00")
+assert sb.find_board_channel("s", "GNULinux thread")["last_fetched_at"] == "2026-12-20T12:00:00+00:00"
+
+# removal cascades to posts (FK ON DELETE CASCADE) and reports existence honestly
+assert sb.remove_board_channel(cid) is True
+assert sb.board_posts(cid) == [] and sb.board_thread_watermarks(cid) == {}
+assert sb.remove_board_channel(cid) is False
+sb.close(); board_p.unlink()
+
+# legacy DB pin: an old-schema database gains both board tables on open (SCHEMA's CREATE IF NOT EXISTS),
+# no ALTER needed — fresh tables, not columns on existing ones.
+legacy_b = Path("legacy_boards.db")
+lb = sqlite3.connect(str(legacy_b))
+lb.executescript("""
+CREATE TABLE channels (tg_id INTEGER PRIMARY KEY, username TEXT, title TEXT, added_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE posts (id INTEGER PRIMARY KEY, channel_tg_id INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
+                    message_id INTEGER NOT NULL, date TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', raw_json TEXT,
+                    UNIQUE(channel_tg_id, message_id));
+INSERT INTO channels (tg_id, username) VALUES (7, 'legacy');
+""")
+lb.commit(); lb.close()
+s_lb = Store(legacy_b)  # opening runs SCHEMA: board tables are created alongside the legacy ones
+lcid = s_lb.add_board_subscription("ai", "Исследования ИИ тред", "ai_llm_research")
+assert lcid > 0 and s_lb.board_thread_watermarks(lcid) == {}
+s_lb.add_board_posts(lcid, [(1, 42, "2026-12-19T00:00:00+00:00", "hi", None)])
+assert [r["post_num"] for r in s_lb.board_posts_in_range(lcid, "2026-01-01", "2027-01-01")] == [42]
+s_lb.close(); legacy_b.unlink()
+
+print("PASS 2ch board storage: subscription backstops (spec+alias UNIQUE), post dedupe counts, derived watermarks,"
+      " half-open ranges across a series, LEFT-JOIN listing zeros, cascade removal, legacy-DB table creation")
+
 store.close()
 print("ALL SMOKE TESTS PASSED")

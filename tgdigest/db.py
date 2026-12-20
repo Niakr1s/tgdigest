@@ -59,6 +59,42 @@ CREATE TABLE IF NOT EXISTS users (
     fetched_at  TEXT                        -- ISO-8601 UTC when this identity was resolved
 );
 
+-- 2ch board thread-series subscriptions — the parallel provider to `channels`. One row is one
+-- subscription: a board code plus a case-insensitive subject filter matched against live thread
+-- listings; every numbered thread matching it accumulates as ONE digest scope (the series — a
+-- rollover is just another match appearing, so no current-thread bookkeeping column exists).
+-- The alias is a deterministic slug assigned at subscribe time (no LLM fill pass); its global
+-- uniqueness against Telegram channel aliases is code-enforced at assignment, keeping `-c <token>`
+-- resolution and digest filenames collision-free across providers.
+CREATE TABLE IF NOT EXISTS board_channels (
+    id              INTEGER PRIMARY KEY,          -- surrogate key; FK target for board_posts
+    board           TEXT NOT NULL,                -- 2ch board code ("s", "wrk", …) — the spec prefix before the first "/"
+    subject_filter  TEXT NOT NULL,                -- user-supplied regex (matched case-insensitively against thread subjects), stored verbatim
+    alias           TEXT NOT NULL UNIQUE,         -- short lowercase spec token; unique across providers (code-checked at assignment)
+    added_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    last_fetched_at TEXT,                         -- ISO-8601 UTC of the most recent successful board fetch
+    UNIQUE(board, subject_filter)                 -- re-subscribing the exact same pair is detected before any network work
+);
+
+-- Board posts: one row per 2ch post. `post_num` is api2ch's board-wide unique monotonic id — it
+-- doubles as the digest citation anchor (the Telegram message_id analog, so #<num> mentions and
+-- ### <id> headings work verbatim). `thread_num` records which numbered thread a post came from:
+-- series provenance across roll-overs, and the derivable set of tracked threads + per-thread catch-up
+-- watermarks (MAX(post_num) GROUP BY thread_num — no stored cursor column anywhere). File-only posts
+-- store text '' — excluded from LLM prompts but counted in headers, rule 7's board analog. No FK
+-- beyond channel_id: a vanished thread takes nothing with it; stored posts always survive.
+CREATE TABLE IF NOT EXISTS board_posts (
+    id          INTEGER PRIMARY KEY,
+    channel_id  INTEGER NOT NULL REFERENCES board_channels(id) ON DELETE CASCADE,
+    thread_num  INTEGER NOT NULL,        -- numbered thread this post belongs to (provenance)
+    post_num    INTEGER NOT NULL,        -- board-wide unique post number — citation id + watermark source
+    date        TEXT NOT NULL,           -- ISO-8601 UTC timestamp
+    text        TEXT NOT NULL DEFAULT '',-- body text ('' for file-only posts)
+    raw_json    TEXT,                    -- full api2ch payload, for future use
+    UNIQUE(channel_id, post_num)         -- overlapping catch-up windows dedupe via INSERT OR IGNORE
+);
+CREATE INDEX IF NOT EXISTS idx_board_posts_channel_date ON board_posts(channel_id, date);
+
 -- The old digest_state (watermark) table was removed when summarize() moved to
 -- time-period selection; existing databases may still contain it as a harmless orphan.
 """
@@ -402,3 +438,106 @@ class Store:
         )
         self._conn.commit()
         return self._conn.total_changes - before
+
+    # -- 2ch board subscriptions --------------------------------------------------
+
+    def add_board_subscription(self, board: str, subject_filter: str, alias: str) -> int:
+        """Insert a board subscription; returns its row id.
+
+        The UNIQUE(board, subject_filter) and unique-alias constraints are backstops only — the
+        subscribe flow looks for an existing match first (re-subscribing is idempotent), and the
+        alias's cross-provider uniqueness against Telegram channel aliases is code-checked at
+        assignment (a DB index cannot span two tables).
+        """
+        cur = self._conn.execute(
+            "INSERT INTO board_channels (board, subject_filter, alias) VALUES (?, ?, ?)",
+            (board, subject_filter, alias),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def find_board_channel(self, board: str, subject_filter: str) -> sqlite3.Row | None:
+        """Exact (board, filter) lookup — the re-subscribe idempotency check."""
+        return self._conn.execute(
+            "SELECT * FROM board_channels WHERE board = ? AND subject_filter = ?",
+            (board, subject_filter),
+        ).fetchone()
+
+    def board_channel_by_alias(self, alias: str) -> sqlite3.Row | None:
+        """Lookup by spec token — aliases are unique within the table by constraint."""
+        return self._conn.execute(
+            "SELECT * FROM board_channels WHERE alias = ?", (alias,),
+        ).fetchone()
+
+    def list_board_channels(self) -> list[sqlite3.Row]:
+        """Subscription inventory with post stats — mirrors list_channels for the listing surface."""
+        return self._conn.execute(
+            """
+            SELECT b.id, b.board, b.subject_filter, b.alias, b.added_at, b.last_fetched_at,
+                   COUNT(p.id) AS post_count, MAX(p.date) AS latest_post
+            FROM board_channels b
+            LEFT JOIN board_posts p ON p.channel_id = b.id
+            GROUP BY b.id
+            ORDER BY COALESCE(b.alias, b.board || '/' || b.subject_filter), b.id
+            """
+        ).fetchall()
+
+    def touch_board_fetched(self, channel_id: int, when_iso: str) -> None:
+        """Record the time of a successful board fetch (even if nothing new arrived)."""
+        self._conn.execute(
+            "UPDATE board_channels SET last_fetched_at = ? WHERE id = ?",
+            (when_iso, channel_id),
+        )
+        self._conn.commit()
+
+    def remove_board_channel(self, channel_id: int) -> bool:
+        """Delete a subscription; its posts go with it via FK cascade. Returns True if it existed."""
+        cur = self._conn.execute("DELETE FROM board_channels WHERE id = ?", (channel_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    # -- board posts ---------------------------------------------------------------
+
+    def add_board_posts(self, channel_id: int, items: Sequence[tuple[int, int, str, str, str | None]]) -> int:
+        """Insert (thread_num, post_num, date_iso, text, raw_json) tuples; skip duplicates.
+
+        Returns the number of rows actually inserted — INSERT OR IGNORE keeps overlapping catch-up
+        windows harmless, exactly like insert_posts for Telegram channels.
+        """
+        before = self._conn.total_changes
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO board_posts (channel_id, thread_num, post_num, date, text, raw_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(channel_id, thr, num, date_iso, text, raw) for thr, num, date_iso, text, raw in items],
+        )
+        self._conn.commit()
+        return self._conn.total_changes - before
+
+    def board_thread_watermarks(self, channel_id: int) -> dict[int, int]:
+        """{thread_num: MAX(post_num)} per stored thread — the tracked-thread set and each one's
+        catch-up cursor in a single pure-DB query. Empty when nothing is stored yet."""
+        rows = self._conn.execute(
+            "SELECT thread_num, MAX(post_num) AS m FROM board_posts WHERE channel_id = ? GROUP BY thread_num",
+            (channel_id,),
+        ).fetchall()
+        return {int(r["thread_num"]): int(r["m"]) for r in rows}
+
+    def board_posts_in_range(self, channel_id: int, start_iso: str, end_iso: str) -> list[sqlite3.Row]:
+        """Posts with start_iso <= date < end_iso (UTC ISO strings), oldest first by post_num —
+        the same half-open window contract as posts_in_range."""
+        return self._conn.execute(
+            "SELECT thread_num, post_num, date, text FROM board_posts "
+            "WHERE channel_id = ? AND date >= ? AND date < ? ORDER BY post_num",
+            (channel_id, start_iso, end_iso),
+        ).fetchall()
+
+    def board_posts(self, channel_id: int) -> list[sqlite3.Row]:
+        """Every stored post of one subscription, oldest first by post_num — the `board view` source.
+
+        Rows carry thread_num alongside post_num/date/text; renderers shape post_num into their
+        message_id slot at the call site (boards have no senders or replies to attribute).
+        """
+        return self._conn.execute(
+            "SELECT thread_num, post_num, date, text FROM board_posts WHERE channel_id = ? ORDER BY post_num",
+            (channel_id,),
+        ).fetchall()
