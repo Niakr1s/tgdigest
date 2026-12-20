@@ -78,7 +78,7 @@ If Telegram is unreachable you get a clean `error: Could not reach Telegram — 
 
 ## Workflow
 
-Every command lives under its provider namespace — `telegram` for channels and `board` for 2ch thread series (`subscribe`/`update`/`view`/`summarize`/`subscriptions`; the `channels` name stays reserved for future single-thread subscription work); cross-provider top-level commands come later, when there are providers to span.
+Every command lives under its provider namespace — `telegram` for channels and `board` for 2ch thread series (`subscribe`/`update`/`list`/`view`/`summarize`/`subscriptions`; the `channels` name stays reserved for future single-thread subscription work); cross-provider top-level commands come later, when there are providers to span.
 
 ```bash
 # one-time interactive login (prompts for phone number + code; session reused afterwards)
@@ -134,9 +134,10 @@ tgdigest telegram channels --remove some_channel     # repeatable; @username, t.
 # Anonymous read API: no login, no credentials, no proxy. Boards have their own update/view/summarize just like Telegram.
 tgdigest board subscribe -c 's/GNULinux thread'      # quote it — titles contain spaces; repeatable
 tgdigest board update                                # catch up every stored subscription (or -c SPEC for specific ones)
+tgdigest board list --board s                        # live listing of current threads: subject, posts, OP/last-hit times, URL — oldest OP first
 tgdigest board view -c s_gnulinux_thread             # stored posts grouped by thread, OP-datetime order (file-only skipped but counted)
 tgdigest board summarize --yesterday                 # syncs the series, then digests it like any channel
-tgdigest board subscriptions                         # inventory with per-thread detail; --all also shows frozen threads
+tgdigest board subscriptions                         # inventory with per-thread detail + URLs; --all also shows frozen threads
 tgdigest board subscriptions --remove s_gnulinux_thread   # deletes a subscription + its posts and thread rows (atomic)
 ```
 

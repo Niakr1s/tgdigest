@@ -90,6 +90,30 @@ def parse_board_spec(spec: object) -> tuple[str, str]:
     return board, subject
 
 
+def validate_board_code(spec: object) -> str:
+    """Bare board-code check for surfaces that take only the code (`board list --board`).
+
+    Same normalization and validation as parse_board_spec's board slot — trim, lowercase, reject
+    anything outside [a-z0-9_]+ with a clean ConfigError (exit 2) BEFORE any network work."""
+    code = str(spec or "").strip().lower()
+    if not _BOARD_RE.fullmatch(code):
+        raise ConfigError(
+            f"invalid board code {spec!r} — boards are [a-z0-9_] tokens like 's', 'wrk' or 'ai'"
+        )
+    return code
+
+
+def thread_url(board: str, thread_num: int) -> str:
+    """Browser URL of one numbered thread — derived locally via api2ch's link model, never fetched.
+
+    Display-time only and deliberately NOT stored: the URL is a pure function of board + thread num
+    over the library's mirror base, so a derived copy can never go stale and listings work for
+    threads that were never fetched (or even listed)."""
+    from api2ch.links import ThreadLink  # lazy per repo convention
+
+    return ThreadLink(board, int(thread_num)).url()
+
+
 def _reserved_aliases(store: Store) -> set[str]:
     """Tokens a new board alias must not squat on.
 

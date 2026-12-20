@@ -14,7 +14,7 @@ from . import __version__
 from .aliases import alias_suffix
 from .config import ConfigError, Settings, load_settings
 from .db import Store
-from .boards import parse_board_spec
+from .boards import parse_board_spec, thread_url, validate_board_code
 from .fetch import (
     ConnectionFailedError,
     normalize_channel_spec,
@@ -198,6 +198,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "-c", "--spec", action="append", dest="specs", metavar="SPEC",
         help="subscription spec — stored alias or BOARD/SUBJECT-FILTER pair — repeatable; "
              "default: every stored subscription. Unknown specs are a clean error before any network work",
+    )
+
+    bl = bd_sub.add_parser(
+        "list", parents=[cfg],
+        help="live listing of one board's current threads — subject, post count, OP and last-hit times "
+             "(system-local) and browser URL, oldest OP first; discovery only, never stores anything",
+    )
+    bl.add_argument(
+        "--board", required=True, dest="board_code", metavar="CODE",
+        help="board code like 's' or 'ai' ([a-z0-9_]+); validated before any network work",
     )
 
     bview = bd_sub.add_parser(
@@ -982,7 +992,9 @@ def _cmd_board_subscriptions(
     One header row per subscription (alias-sorted, carrying spec + post count + latest post + last
     fetch), followed by indented thread lines sorted by OP time — the same key view/digest sections
     use, never the thread number. Active threads only by default; `--all` adds frozen ones marked
-    `[inactive]`. Unlike Telegram channels a board subscription always carries its deterministic
+    `[inactive]`. Each thread line ends with its browser URL (derived display-time from board +
+    number via api2ch's link model — nothing is stored, so a mirror change can't stale it).
+    Unlike Telegram channels a board subscription always carries its deterministic
     alias (assigned at subscribe time, never NULL), so there is no fill-hint footer here. `--remove`
     validates ALL specs before deleting anything — one unknown spec removes nothing at all — and
     relies on the FK cascade for posts AND thread rows; written digests in out/ are user artifacts
@@ -1038,15 +1050,73 @@ def _cmd_board_subscriptions(
                 counts[int(p["thread_num"])] = counts.get(int(p["thread_num"]), 0) + 1
             threads = store.list_board_threads(int(r["id"]), include_inactive=show_all)
             for t in threads:
-                mark = "" if int(t["active"]) else "  [inactive]"
+                mark = "" if int(t["active"]) else " [inactive]"   # freeze marker rides right after the number
                 subject = str(t["subject"]).strip()   # empty subject falls back to the bare number — no duplicate token
                 tail = f" · {subject}" if subject else ""
+                url = thread_url(str(r["board"]), int(t["thread_num"]))  # display-time derivation — never stored, can't stale
                 print(
-                    f"    #{t['thread_num']}{tail} · op {_fmt_ts(t['created_ts'])} · "
-                    f"{counts.get(int(t['thread_num']), 0)} post(s){mark}"
+                    f"    #{t['thread_num']}{mark}{tail} · op {_fmt_ts(t['created_ts'])} · "
+                    f"{counts.get(int(t['thread_num']), 0)} post(s) · {url}"
                 )
             if not threads and not show_all:
                 print("    (no active threads)")
+    return 0
+
+
+def _print_board_listing(board_code: str, summaries) -> None:
+    """Table rendering for `board list` — one row per listed thread, oldest OP first.
+
+    Listings can repeat entries (documented api2ch behavior), so they dedupe by thread num exactly
+    like sync does; the sort key is the namespace-wide one — OP-post datetime ascending, never the
+    thread number (num breaks ties deterministically). Timestamps render system-local like every
+    other surface, and URLs derive display-time via boards.thread_url (nothing stored, nothing to
+    stale). Empty listing prints an honest note instead of a bare header."""
+    seen: dict[int, object] = {}
+    for s in summaries:
+        seen.setdefault(int(s.num), s)
+    ordered = sorted(seen.values(), key=lambda s: (int(s.timestamp), int(s.num)))
+    if not ordered:
+        print(f"Board {board_code}: no threads listed")
+        return
+
+    def local(epoch) -> str:  # epoch seconds → system-local wall clock, same shape as _fmt_ts output
+        return dt.datetime.fromtimestamp(int(epoch)).strftime("%Y-%m-%d %H:%M")
+
+    rows = [(s, str(s.subject or "").strip()) for s in ordered]
+    num_w = max(len(str(s.num)) for s, _ in rows) + 2
+    subj_w = max([len("SUBJECT")] + [len(subj) for _, subj in rows]) + 2
+    print(f"Board {board_code} — {len(rows)} thread(s), oldest OP first")
+    print(f"{'NUM':>{num_w}}  {'SUBJECT':<{subj_w}}  {'POSTS':>6}  {'OP':<16}  {'LAST HIT':<16}  URL")
+    for s, subj in rows:
+        print(
+            f"{s.num:>{num_w}}  {subj:<{subj_w}}  {int(s.posts_count):>6}  "
+            f"{local(s.timestamp):<16}  {local(s.lasthit):<16}  {thread_url(board_code, int(s.num))}"
+        )
+
+
+async def _board_listing_phase(board_code: str) -> list:
+    """One listing fetch for `board list` — client lifecycle mirrors every other board surface."""
+    from . import boards as bdmod
+
+    try:
+        client = bdmod.create_board_client()
+    except ImportError as exc:  # api2ch missing despite the declared dependency — clean hint, no traceback
+        raise ConfigError(
+            f"the board provider needs the api2ch package ({exc}) — reinstall with `.venv/bin/python -m pip install -e .`"
+        ) from None
+    try:
+        resp = await client.threads(board_code)
+    except Exception as exc:  # noqa: BLE001 — mirror failure surfaces clean (rule 10), never a traceback
+        raise ConfigError(f"board listing for '{board_code}' failed: {exc}") from None
+    finally:
+        await client.close()
+    return list(resp.threads)
+
+
+def _cmd_board_list(board_code: str) -> int:
+    """`board list --board CODE` — live thread discovery; pure read, no DB and nothing stored."""
+    summaries = asyncio.run(_board_listing_phase(board_code))
+    _print_board_listing(board_code, summaries)
     return 0
 
 
@@ -1268,7 +1338,7 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def _run_board(settings: Settings, args: argparse.Namespace) -> int:
-    """Dispatch for the board namespace — args.command is the leaf name (subscribe/update/view/summarize/subscriptions).
+    """Dispatch for the board namespace — args.command is the leaf name (subscribe/update/list/view/summarize/subscriptions).
 
     Boards have no login counterpart (api2ch is an anonymous read API), and [telegram].proxy never
     applies to board traffic; the api2ch client talks to public mirrors directly. Spec resolution,
@@ -1335,6 +1405,11 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         specs = getattr(args, "specs", None) or []
         with Store(settings.paths.db) as store:
             return _cmd_board_view(store, specs, markdown=getattr(args, "markdown", False))
+
+    if cmd == "list":
+        # live discovery — validated before any network work (exit 2), no DB involved at all
+        board_code = validate_board_code(getattr(args, "board_code", ""))
+        return _cmd_board_list(board_code)
 
     # summarize (default command path — every leaf is explicitly dispatched above; this is the fall-through)
     with Store(settings.paths.db) as store:

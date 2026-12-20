@@ -2691,9 +2691,13 @@ class DumplessPost(FakePost):
 EPOCH = 1_767_225_600  # fixed epoch; stored dates are pinned via _post_items' ISO shape below only
 
 
-def fake_summary(num, subject, ts=EPOCH):
-    """Listing-summary stand-in — real ThreadSummary summaries carry .subject AND .timestamp (creation epoch)."""
-    return SimpleNamespace(num=num, subject=subject, timestamp=ts)
+def fake_summary(num, subject, ts=EPOCH, posts_count=0, lasthit=None):
+    """Listing-summary stand-in — real ThreadSummary summaries carry .subject AND .timestamp (creation
+    epoch), plus the .posts_count/.lasthit fields the `board list` surface reads."""
+    return SimpleNamespace(
+        num=num, subject=subject, timestamp=ts,
+        posts_count=posts_count, lasthit=(ts if lasthit is None else lasthit),
+    )
 
 
 class SeriesClient:
@@ -3154,14 +3158,15 @@ assert rc_sub == 0 and err_sub.getvalue() == ""
 assert "upd_series" in out_sub.getvalue() and "s/GNULinux thread" in out_sub.getvalue()   # alias header row carries spec + stats columns
 assert "#702" not in out_sub.getvalue()                               # frozen threads stay hidden by default
 assert out_sub.getvalue().index("#901") < out_sub.getvalue().index("#701")   # OP time ascending (901 opened earliest)
-assert "GNULinux thread · op 2026-12-17 15:00 · 2 post(s)" in out_sub.getvalue()   # adopted thread: subject + system-local OP stamp + stored count
+assert "GNULinux thread · op 2026-12-17 15:00 · 2 post(s) · https://2ch.su/s/res/901.html" in out_sub.getvalue()   # adopted thread: subject + system-local OP stamp + stored count + derived URL
 
 # --all adds the frozen one with its marker; an empty cached subject renders as a bare number — no duplicate token
 out_suba = io.StringIO(); err_suba = io.StringIO()
 with contextlib.redirect_stdout(out_suba), contextlib.redirect_stderr(err_suba):
     rc_suba = cli_mod.main(["board", "subscriptions", "--all", "--config", "boardcfg.toml"])
-assert rc_suba == 0 and "#702 · op" in out_suba.getvalue() and "[inactive]" in out_suba.getvalue()
+assert rc_suba == 0 and "#702 [inactive] · op" in out_suba.getvalue() and "[inactive]" in out_suba.getvalue()   # freeze marker rides right after the number
 assert "#702 · #702" not in out_suba.getvalue()
+assert "https://2ch.su/s/res/702.html" in out_suba.getvalue()                     # frozen threads carry their URL too
 
 # resume pass: the frozen thread reappears — listing MEMBERSHIP is the switch; it resumes at its stored watermark.
 # Both spec forms of ONE subscription collapse into a single sync pass (alias + pair dedupe).
@@ -3483,8 +3488,8 @@ rc_call, out_call, _ = run_board("board", "subscriptions", "--all")
 assert rc_call == 0 and "[inactive]" in out_call
 # frozen threads surface with their marker, OP-time order (thread numbers deliberately inverted vs OP dates),
 # empty cached subjects render as bare numbers — no duplicate token anywhere
-assert "#7 · op 2025-01-01 03:00 · 5 post(s)" in out_call       # thread 7 carries posts 100–103 + the day-before witness 107
-assert "#8 · op 2026-12-15 17:00 · 3 post(s)" in out_call       # system-local OP stamps; file-only posts count as stored
+assert "#7 [inactive] · op 2025-01-01 03:00 · 5 post(s) · https://2ch.su/s/res/7.html" in out_call   # thread 7 carries posts 100–103 + the day-before witness 107; marker after the number, derived URL last
+assert "#8 [inactive] · op 2026-12-15 17:00 · 3 post(s) · https://2ch.su/s/res/8.html" in out_call   # system-local OP stamps; file-only posts count as stored
 assert out_call.index("#7") < out_call.index("#8")
 
 # One unknown spec among a known one: nothing is removed at all (atomicity, board analog of rule 12).
@@ -3514,6 +3519,69 @@ print("PASS board view/summarize end-to-end: thread-grouped plain/-M rendering (
 
 bstore.close()
 Path("boards_cli.db").unlink(missing_ok=True)
+
+# --- board list: live discovery listing — fake client, zero network ---------------------------------
+# Oldest OP first regardless of thread numbers (the namespace-wide ordering key); listings repeat
+# entries (deduped by num, first occurrence kept); stamps render system-local; URLs derive display-time.
+lc = SeriesClient()
+lc.listing = [
+    fake_summary(101, "younger thread", ts=EPOCH + 86400, posts_count=7),               # newer OP — sorts SECOND despite the smaller num
+    fake_summary(500, "older thread", ts=EPOCH, posts_count=3, lasthit=EPOCH + 3600),   # older OP → first row; EPOCH = 2026-01-01T00:00Z → MSK 03:00
+    fake_summary(101, "repeat entry", ts=EPOCH + 86400, posts_count=99),                # listings repeat — dedupe keeps the first-seen summary
+]
+bmod.create_board_client = lambda: lc
+try:
+    rc_l, out_l, err_l = run_board("board", "list", "--board", "s")
+finally:
+    bmod.create_board_client = real_board_factory
+assert rc_l == 0 and err_l == ""
+assert out_l.splitlines()[0] == "Board s — 2 thread(s), oldest OP first"
+line_old = next(l for l in out_l.splitlines() if "older thread" in l)
+line_new = next(l for l in out_l.splitlines() if "younger thread" in l)
+assert out_l.index("older thread") < out_l.index("younger thread"), "OP-datetime order beats thread numbers (500 before 101)"
+assert "2026-01-01 03:00" in line_old and "2026-01-01 04:00" in line_old   # OP + last hit, system-local
+assert "2026-01-02 03:00" in line_new
+assert "https://2ch.su/s/res/500.html" in line_old and "https://2ch.su/s/res/101.html" in line_new
+assert "repeat" not in out_l, "duplicate listing entries dedupe by thread num"
+assert lc.calls == [("threads", "s")] and lc.closed is True             # exactly one listing call; lifecycle closes
+
+# Empty listing → honest note instead of a bare header.
+lc_empty = SeriesClient()
+bmod.create_board_client = lambda: lc_empty
+try:
+    rc_le, out_le, err_le = run_board("board", "list", "--board", "wrk")
+finally:
+    bmod.create_board_client = real_board_factory
+assert rc_le == 0 and err_le == "" and "Board wrk: no threads listed" in out_le and lc_empty.closed is True
+
+# Bad/missing --board die clean BEFORE any network work (validate-then-fetch contract).
+_list_touches: list[int] = []
+bmod.create_board_client = lambda: _list_touches.append(1)
+try:
+    rc_lb, _, err_lb = run_board("board", "list", "--board", "S/123")   # pair syntax is not a board code
+finally:
+    bmod.create_board_client = real_board_factory
+assert rc_lb == 2 and _list_touches == [] and "invalid board code" in err_lb
+try:
+    with contextlib.redirect_stderr(io.StringIO()):                     # usage noise captured, same as the legacy-form pins above
+        cli_mod.main(["board", "list", "--config", "boardcfg.toml"])    # --board required → argparse exit 2
+    raise AssertionError("board list without --board must be rejected by argparse")
+except SystemExit as exc:
+    assert exc.code == 2
+
+# Mirror failure at listing time surfaces clean (rule 10), never a traceback — and still closes the client.
+lc_err = SeriesClient()
+lc_err.listing_error = Api2chHTTPError("mirror unreachable", code=500)
+bmod.create_board_client = lambda: lc_err
+try:
+    rc_lf, out_lf, err_lf = run_board("board", "list", "--board", "s")
+finally:
+    bmod.create_board_client = real_board_factory
+assert rc_lf == 2 and out_lf == "" and err_lf.startswith("error:") and "board listing for 's' failed" in err_lf
+assert lc_err.closed is True, "client closes even when the listing fails"
+
+print("PASS board list: live discovery table (oldest-OP-first regardless of thread numbers, system-local OP/last-hit stamps, display-time URLs),"
+      " repeat-entry dedupe, empty-listing note, validate-before-network exit-2 guards, clean mirror-failure error with client close")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")
