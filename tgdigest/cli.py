@@ -922,9 +922,10 @@ def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> i
     `--- Thread: <subject> (#<num>) ---` separators plain / H2 headings with -M. Plain mode prints
     `[#<post_num> | <local timestamp>]` entries — no author segment ever, because 2ch exposes no
     reliable authorship; markdown mode adds an H1 head and bare `### <id>` headings with italic
-    timestamps via the shared digest.posts_markdown renderer (rows shaped by digest.board_post_rows).
+    timestamps via the shared digest.posts_markdown renderer (rows shaped by digest.board_post_rows),
+    which additionally wraps 2ch `>><post id>` reply refs as `>>[#<id>](#<id>)` anchors.
     Blank lines inside one post collapse on every surface (render-time only)."""
-    from .digest import board_post_rows, board_sections, post_line, posts_markdown
+    from .digest import _board_md_links, board_post_rows, board_sections, post_line, posts_markdown
 
     targets: dict[int, object] = {}  # channel_id -> row; insertion order preserved for output order
     unknown: list[str] = []
@@ -962,7 +963,8 @@ def _cmd_board_view(store: Store, specs: list[str], markdown: bool = False) -> i
         sections = board_sections(shaped, meta)  # OP-datetime order — the structure digests prompt/tail with too
         if markdown:
             print(f"# {head}")
-            print(posts_markdown(shaped, sections=sections, section_heading=""))  # H2 thread headings over bare-`### <id>` entries; no separators
+            # H2 thread headings over bare-`### <id>` entries; board linkify hook also wraps `>>` reply refs
+            print(posts_markdown(shaped, sections=sections, section_heading="", linkify=_board_md_links))
         else:
             # post_line(row, 0): no truncation — per_post_char_limit is a prompt knob, not a reading one.
             parts = [f"--- {lab} ---\n\n" + "\n\n".join(post_line(r, 0) for r in grp) for lab, grp in sections]

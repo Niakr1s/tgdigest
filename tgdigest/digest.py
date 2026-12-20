@@ -310,6 +310,30 @@ def _md_links(text: str) -> str:
     return _MD_MENTION_RE.sub(lambda m: f"[#{m.group(1) or m.group(2)}](#{m.group(1) or m.group(2)})", text)
 
 
+# 2ch plain text writes reply references as `>><post id>`; markdown surfaces wrap them into
+# clickable anchors just like Telegram replies — `>>[#123](#123)`. One combined single pass with
+# the mention alternatives above: a second pass over already-generated links would re-linkify
+# inside their brackets and nest (`[#..`), which is exactly what the bracket-collapse rule forbids,
+# so both token forms must share one sub. Boards opt in via posts_markdown's linkify hook;
+# Telegram surfaces never carry >> refs and keep _md_links byte-identical.
+_BOARD_MD_LINK_RE = re.compile(r">>(\d+)|" + _MD_MENTION_RE.pattern)
+
+
+def _board_md_links(text: str) -> str:
+    """Board markdown-surface linkification (rule 9's board analog): `>><id>` reply refs become
+    `>>[#<id>](#<id>)` anchors pointing at that post's own `### <id>` heading; mention forms behave
+    exactly like `_md_links`. Orphan/out-of-period refs stay inert by design — resolution is
+    viewer-dependent. Render-time only: prompts, plain view and storage never see link syntax."""
+
+    def repl(m):
+        if m.group(1) is not None:
+            return f">>[#{m.group(1)}](#{m.group(1)})"
+        num = m.group(2) or m.group(3)
+        return f"[#{num}](#{num})"
+
+    return _BOARD_MD_LINK_RE.sub(repl, text)
+
+
 def post_line(row, per_post_char_limit: int, senders=None) -> str:
     """One entry line: `[#id | author | timestamp]` (+ text). The author segment is omitted for
     legacy NULL-sender rows; unresolved stamped senders show `unknown(<id>)`. `senders` maps peer
@@ -346,13 +370,14 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, send
     return header + "\n\n".join(blocks)
 
 
-def _markdown_block(r, senders) -> str:
+def _markdown_block(r, senders, linkify=None) -> str:
     """One `-M`-style post entry: bare `### <id>` heading (post structure — digests keep them as
     plain anchors readers can search/jump to by id), an italic author·timestamp line with real
     replies rendered as a linkified anchor (`→ [#<target>](#<target>)`; topic-root chains hidden
     via _display_reply); author omitted entirely for legacy NULL-sender rows — then the post text
     with interior blank lines collapsed (`_collapse_blank_lines`, same normalization the prompt and
-    plain view use) and `#<id>` mentions linkified (`_md_links`, rule 9). No truncation
+    plain view use) and its reference tokens linkified by `linkify` (default `_md_links`, rule 9;
+    board surfaces pass `_board_md_links`, which also wraps `>><id>` reply refs). No truncation
     (per_post_char_limit is a prompt knob)."""
     mid = int(r["message_id"])
     sid = _row_sender_id(r)
@@ -360,28 +385,31 @@ def _markdown_block(r, senders) -> str:
     reply = _display_reply(r)
     who = f"{lab} → [#{reply}](#{reply})" if (lab and reply is not None) else lab
     stamp = f"{who} · {_format_date(r['date'])}" if who else _format_date(r["date"])
-    body = _md_links(_collapse_blank_lines(r["text"] or "").strip())
+    body = (linkify or _md_links)(_collapse_blank_lines(r["text"] or "").strip())
     return f"### {mid}\n\n*{stamp}*\n\n{body}"
 
 
-def posts_markdown(rows, senders=None, sections=None, section_heading: str = "Topic") -> str:
+def posts_markdown(rows, senders=None, sections=None, section_heading: str = "Topic", linkify=None) -> str:
     """Markdown rendering of post rows — the single renderer shared by `view -M` and the digest's
     appended posts section, so both surfaces are structurally identical.
 
     Flat (plain channel / topic-scoped): entries oldest-first. Grouped runs pass `sections` (Telegram
     from forum_sections(), boards from board_sections()) and get an H2 heading above each group —
-    the same grouping their prompt uses. Reply targets and body mentions are linkified anchors
-    (`_md_links`, rule 9); section labels keep bare ids (`## Topic: <title> (#<tid>)` — a topic id is
-    not a message id). `section_heading` names the kind prepended to labels; Telegram's default keeps
-    forum output byte-identical, while boards pass "" because their labels already carry the word
-    ("Thread: ...")."""
+    the same grouping their prompt uses. Reply targets and body mentions are linkified anchors by
+    default (`_md_links`, rule 9); `linkify` swaps that transform per provider — boards pass
+    `_board_md_links`, which additionally wraps `>><id>` reply refs in one combined single pass so
+    generated brackets never nest (Telegram's default keeps its output byte-identical). Section
+    labels keep bare ids (`## Topic: <title> (#<tid>)` — a topic id is not a message id, and board
+    `## Thread: ...` labels stay raw for the same reason). `section_heading` names the kind prepended
+    to labels; Telegram's default keeps forum output byte-identical, while boards pass "" because
+    their labels already carry the word ("Thread: ...")."""
     if not sections:
-        return "\n\n".join(_markdown_block(r, senders) for r in rows)
+        return "\n\n".join(_markdown_block(r, senders, linkify) for r in rows)
 
     def heading(lab: str) -> str:
         return f"## {section_heading}: {lab}" if section_heading else f"## {lab}"
 
-    parts = [heading(lab) + "\n\n" + "\n\n".join(_markdown_block(r, senders) for r in grp) for lab, grp in sections]
+    parts = [heading(lab) + "\n\n" + "\n\n".join(_markdown_block(r, senders, linkify) for r in grp) for lab, grp in sections]
     return "\n\n".join(parts)
 
 
@@ -668,7 +696,9 @@ def summarize_board(
     )
     # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file
     # anchors; invented/out-of-period refs stay inert rather than bare. Deterministic — tails never
-    # depend on which ids the model cited.
+    # depend on which ids the model cited. Board-specific: 2ch's `>>` reply form is deliberately NOT
+    # wrapped here — wrapping applies to markdown surfaces only (view -M + the posts tail below), so
+    # a quoted ref in the summary body stays verbatim.
     body = _md_links(body)
 
     run_now = dt.datetime.now().astimezone()  # system-local stamp, like every other timestamp surface
@@ -683,7 +713,7 @@ def summarize_board(
         + f"- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
-    posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped, sections=sections, section_heading="")
+    posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped, sections=sections, section_heading="", linkify=_board_md_links)
     text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
 
     path = board_output_path(settings, alias, period, merged=merged)

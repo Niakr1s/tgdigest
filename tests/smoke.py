@@ -3215,12 +3215,20 @@ print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex tex
       " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
       " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + atomic removal cascade")
 
+# --- reply-reference linkification units (board markdown surfaces only) -------------------------------
+assert dg._md_links(">>101 ok") == ">>101 ok", "Telegram linkify never sees >> refs — shared fn untouched"
+assert dg._board_md_links(">>101 ok") == ">>[#101](#101) ok"                                # 2ch reply form wraps to an anchor
+assert dg._board_md_links("cf. >>104 and #103, or [#105]") == "cf. >>[#104](#104) and [#103](#103), or [#105](#105)"   # one combined pass: both token forms, zero nesting
+assert dg._board_md_links(">>999") == ">>[#999](#999)", "orphan refs stay inert anchors by design (rule 9 board analog)"
+
 # --- board view/summarize/subscriptions end-to-end through cli_mod.main -------------------------------
 # Fresh board DB seeded directly so period windows are exact: MSK-local day 2026-12-15 spans
 # 2026-12-14T21:00Z .. 2026-12-15T21:00Z. One rollover-shaped history — thread 7 carries #101-#103,
 # thread 8 adopts mid-series with #104-#106; two file-only posts (the rule-7 board analog) sit among
 # them. A post dated a year earlier proves `view` has no period gating and renders oldest-first, and
-# seeds a second subscription (zero posts) for the empty-period/empty-listing branches.
+# seeds a second subscription (zero posts) for the empty-period/empty-listing branches. Posts #103/#106
+# also carry 2ch reply refs (`>>` form + a bare mention side by side) so markdown-surface wrapping has
+# something to pin on view -M and in the digest tail — raw everywhere else.
 Path("boards_cli.db").unlink(missing_ok=True)
 bstore = Store(Path("boards_cli.db"))
 gnul_id = bstore.add_board_subscription("s", "GNULinux thread", "s_gnulinux_thread")
@@ -3229,10 +3237,10 @@ assert bstore.add_board_posts(gnul_id, [
     (7, 100, "2025-01-01T00:00:00+00:00", "ancient noise", None),               # outside every window — view-only witness
     (7, 101, "2026-12-15T09:30:00+00:00", "post one body", None),               # local 12:30 MSK
     (7, 102, "2026-12-15T09:31:00+00:00", "", '{"type": "file"}'),              # file-only — counted, never rendered/prompted
-    (7, 103, "2026-12-15T10:00:00+00:00", "post three body", None),             # local 13:00 MSK
+    (7, 103, "2026-12-15T10:00:00+00:00", "post three body\n>>101", None),       # local 13:00 MSK; carries a >> reply ref
     (8, 104, "2026-12-15T14:00:00+00:00", "rollover opener", None),             # local 17:00 MSK
     (8, 105, "2026-12-15T14:30:00+00:00", "", '{"type": "file"}'),              # file-only
-    (8, 106, "2026-12-15T15:00:00+00:00", "post seven body", None),             # local 18:00 MSK
+    (8, 106, "2026-12-15T15:00:00+00:00", "post seven body >>104 and #103", None),   # local 18:00 MSK; reply ref + mention form together
 ]) == 7
 
 board_settings = load_settings("boardcfg.toml")
@@ -3266,7 +3274,8 @@ board_stub_calls: list[tuple[str, str]] = []   # (system_prompt, user_content) o
 
 def board_chat_stub(settings_, sys_p, user_c):
     board_stub_calls.append((sys_p, user_c))
-    return "## Summary\n\n- stubbed board digest (#101)\n"   # cites #101 — linkification must survive into the file
+    # cites #101 (mention linkification must survive into the body) and quotes a >> ref that must stay RAW there
+    return "## Summary\n\n- stubbed board digest (#101) — see >>999 for details\n"
 
 
 # ---- view: plain + markdown rendering (pure DB, never fetches) ------------------------------------
@@ -3284,6 +3293,7 @@ assert out_v.index("--- #7 ---") < out_v.index("[#100 |") and out_v.index("[#103
 assert "[#100 | 2025-01-01 03:00]" in out_v and "[#101 | 2026-12-15 12:30]" in out_v
 assert "post one body\n\n[#103" in out_v, "blank line between posts; file-only #102 silently absent from the flow"
 assert "unknown(" not in out_v and " → #" not in out_v
+assert "post three body\n>>101" in out_v, "plain view keeps reply refs raw — link syntax is markdown-surface only"
 
 rc_vm, out_vm, err_vm = run_board("board", "view", "-c", "s_gnulinux_thread", "-M")
 assert rc_vm == 0 and err_vm == ""
@@ -3293,6 +3303,8 @@ assert out_vm.count("## #7") == 1 and out_vm.count("## #8") == 1   # thread sect
 assert out_vm.index("## #7") < out_vm.index("## #8")
 assert "*2026-12-15 12:30*" in out_vm and "*2026-12-15 18:00*" in out_vm   # italic stamps, system-local, date-only (no author)
 assert "### 100" in out_vm                            # the year-old witness still renders
+assert ">>[#101](#101)" in out_vm, "-M wraps 2ch reply refs as anchors"                       # post three body's >>101
+assert "post seven body >>[#104](#104) and [#103](#103)" in out_vm   # both token forms linkified in one pass — no nesting
 
 # Zero-post subscription hits its own honest note; unknown spec is a clean exit-2 before any output.
 rc_ve, out_ve, _ = run_board("board", "view", "-c", "s_other")
@@ -3334,6 +3346,7 @@ try:
     assert user_p1.startswith("Thread series: s_gnulinux_thread\nPosts (4), grouped by thread — sections below, each chronological:\n\n")
     assert "--- #7 ---" in user_p1 and user_p1.index("[#101") < user_p1.index("--- #8 ---")   # OP-ordered sections
     assert "[#101 | 2026-12-15 12:30]" in user_p1 and "[#106 | 2026-12-15 18:00]" in user_p1
+    assert "post three body\n>>101" in user_p1, "prompt keeps reply refs raw — no link syntax anywhere in it"
     assert "ancient noise" not in user_p1, "post outside the period never reaches the prompt"
     assert '"type": "file"' not in user_p1 and " | unknown(" not in user_p1
 
@@ -3344,6 +3357,8 @@ try:
     assert "- Threads in period: 2\n" in content_s1                            # both seeded threads represented inside the window
     assert f"- Period: {day_pe.description} · times shown in" in content_s1
     assert "[#101](#101)" in content_s1, "stubbed citation linkified to its own tail anchor (rule 9 board analog)"
+    assert ">>[#101](#101)" in content_s1, "digest tail wraps the seeded reply ref (post three body's block lives under ## Posts)"
+    assert "see >>999" in content_s1 and ">>[#999]" not in content_s1, "summary body keeps >> refs raw — wrapping is tails/-M only"
     assert "## Posts (4)" in content_s1 and content_s1.count("### ") == 4               # always-appended tail; headings only for text posts
     assert content_s1.index("## #7") < content_s1.index("## #8")                           # grouped tail mirrors the prompt/view section order
     assert "*2026-12-15 12:30*" in content_s1 and "*2026-12-15 18:00*" in content_s1
@@ -3492,7 +3507,7 @@ assert bstore.list_board_threads(gnul_id) == []                # lifecycle rows 
 rc_c_empty, out_c_empty, _ = run_board("board", "subscriptions")
 assert rc_c_empty == 0 and "No board subscriptions stored yet" in out_c_empty
 
-print("PASS board view/summarize end-to-end: thread-grouped plain/-M rendering (OP-datetime section order regardless of thread numbers, bare-number labels on subject-less seeds, frozen history visible, file-only skipped+counted, two-segment no-author entries, italic local stamps), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins (grouped sections, threads-in-period stat),"
+print("PASS board view/summarize end-to-end: thread-grouped plain/-M rendering (OP-datetime section order regardless of thread numbers, bare-number labels on subject-less seeds, frozen history visible, file-only skipped+counted, two-segment no-author entries, italic local stamps, `>>` reply-ref anchors on -M/tails only — raw in plain view/prompt/summary body), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins (grouped sections, threads-in-period stat),"
       " skip-gate zero-network pins, -f regeneration, unknown-spec leniency (ERROR + exit 1, never auto-subscribed), un-syncable ERROR path,"
       " empty-period honest skip, merged rolling artifact at the out/ root, subscriptions listing (--all markers, OP-time thread lines) +"
       " atomic removal with posts/thread-row cascade honesty and artifact survival")
