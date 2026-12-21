@@ -60,8 +60,8 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "-c", "--channel", action="append", metavar="SPEC",
         help="target channel (@username, t.me link, numeric id or stored alias), repeatable; "
-             "default: all channels stored in the database. summarize also accepts "
-             "CHANNEL/TOPIC_ID or CHANNEL/TOPIC_ALIAS to digest a single forum topic",
+             "default: every stored scope. CHANNEL/TOPIC_ID / CHANNEL/TOPIC_ALIAS scopes one forum "
+             "topic (a bare token may be a subscribed topic alias on its own)",
     )
 
     # Provider namespace: every command is Telegram-specific today, so they all live under
@@ -81,8 +81,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     fetch = tg_sub.add_parser(
         "fetch", parents=[common],
-        help="window import: download the newest posts of each target channel into the database "
-             "(size = --limit or [digest].fetch_limit; 0 = unlimited)",
+        help="window refresh: re-download the newest posts of each STORED channel into the database "
+             "(size = --limit or [digest].fetch_limit; 0 = unlimited). New channels are added with `subscribe`",
     )
     fetch.add_argument("--limit", type=int, metavar="N",
                        help="how many newest posts per channel for this run (overrides [digest].fetch_limit; 0 = unlimited)")
@@ -90,7 +90,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tg_sub.add_parser(
         "update", parents=[common],
         help="catch-up: download every post missing since each stored channel's last sync — uncapped. "
-             "Channels not in the database fail with a hint (use `telegram fetch -c` to import them first)",
+             "Channels not in the database fail with a hint (add one first with `telegram subscribe -c ... -a <alias>`)",
     )
 
     subsc = tg_sub.add_parser(
@@ -377,7 +377,7 @@ def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> 
             _remove_channels(store, remove_specs)
         rows = store.list_channels()
     if not rows:
-        print("No channels stored yet. Add one with e.g.:  tgdigest telegram fetch --channel some_channel")
+        print("No channels stored yet. Add one with e.g.:  tgdigest telegram subscribe -c @username -a <alias>")
         return 0
 
     def token(r) -> str:
@@ -429,7 +429,7 @@ def _print_alias_listing(store: Store, rows: list, scoped: set[int] | None = Non
     """Pure-DB alias listing: one row per channel (identity + alias + title), then every
     individually-subscribed topic with the tokens it can be targeted with."""
     if not rows:
-        print("No channels stored yet. Add one with e.g.:  tgdigest telegram fetch --channel some_channel")
+        print("No channels stored yet. Add one with e.g.:  tgdigest telegram subscribe -c @username -a <alias>")
         return
 
     def ident(r) -> str:
@@ -703,7 +703,8 @@ def _cmd_topics(settings: Settings, store: Store, specs: list[str]) -> int:
     if unknown:
         raise ConfigError(
             f"not in the database: {', '.join(sorted(set(unknown)))} — nothing listed. "
-            "Import one first with `tgdigest telegram fetch -c <spec>` (topics only lists stored channels)"
+            "Subscribe it first with `tgdigest telegram subscribe -c <spec> -a <alias>` "
+            "(topics only lists stored channels)"
         )
     return asyncio.run(_list_topics_async(settings, store, targets))
 
@@ -915,8 +916,8 @@ def _stored_targets(store: Store, specs: list[str]) -> tuple[list[int | str], li
 
     Returns (targets, unknown_raw_specs). Targets are usernames or peer ids — never alias
     strings, which Telethon cannot resolve live; deduped per channel. Garbage specs raise
-    ConfigError from normalize_channel_spec before anything is returned. Shared by `update` and
-    `topics`, both of which only ever work on stored channels.
+    ConfigError from normalize_channel_spec before anything is returned. Used by `topics`, which
+    only ever works on stored channels; the refresh leaves resolve through `_refresh_tasks` below.
     """
     by_id, by_user, by_alias = _snapshot(store)
     targets: list[int | str] = []
@@ -933,6 +934,71 @@ def _stored_targets(store: Store, specs: list[str]) -> tuple[list[int | str], li
             seen.add(tg)
             targets.append(row["username"] or tg)
     return targets, unknown
+
+
+def _refresh_tasks(store: Store, specs: list[str]) -> tuple[list[tuple[int | str, int | None]], list[str]]:
+    """Resolve download-refresh targets — the same naming `view`/`summarize` accept — into tasks.
+
+    Stored-only and BEFORE any network work: every spec must name a stored channel (or bare
+    subscribed topic alias); unknown ones come back in `unknown` for the caller's rc-2 error. A
+    `CHANNEL/TOPIC` composite becomes an anchored task for that ONE topic — numeric ids pass through
+    unvalidated, the alias form resolves via `_topic_anchor` (a broken slot is a clean ConfigError,
+    naming its owner when it exists elsewhere). With no specs at all, default-all enumerates every
+    enrolled whole channel plus one anchored task per individually-subscribed topic of each SHELL —
+    shells are never pulled whole. Returns (tasks, unknown): tasks are `(live_spec, tid | None)`
+    tuples whose live_spec is a username or peer id Telethon can resolve (never an alias string).
+    """
+    by_id, by_user, by_alias = _snapshot(store)
+
+    def live(row) -> int | str:
+        return row["username"] or int(row["tg_id"])
+
+    tasks: list[tuple[int | str, int | None]] = []
+    unknown: list[str] = []
+
+    if not specs:
+        # Default-all: enrolled channels refresh whole (their topics ride along — one catch-up per
+        # channel covers every scope); shells contribute only their individually-subscribed topics.
+        for r in by_id.values():
+            if r["whole_channel"]:
+                tasks.append((live(r), None))
+        for s in store.list_topic_subs():
+            owner = by_id.get(int(s["tg_id"]))  # FK-backed: the parent always exists
+            if owner is not None and not owner["whole_channel"]:
+                tasks.append((live(owner), int(s["topic_id"])))
+        return tasks, unknown
+
+    seen: set[tuple[int | str, int | None]] = set()
+    for raw in specs:
+        chan_part, tslot = parse_channel_topic(raw)  # garbage slots raise ConfigError (exit 2)
+        spec = normalize_channel_spec(chan_part)     # ditto for garbage channel forms
+        row = _resolve_row(spec, by_id, by_user, by_alias)
+        if row is None:
+            # A bare token that matches no channel may still be a subscribed topic alias on its own
+            # (the Telegram alias pool is globally unique — never ambiguous). Composites never fall
+            # back this way: their channel part simply doesn't exist.
+            sub = (
+                store.topic_sub_by_alias(str(spec).strip().lstrip("@").lower())
+                if tslot is None and isinstance(spec, str) else None
+            )
+            owner = by_id.get(int(sub["tg_id"])) if sub is not None else None
+            if owner is None:
+                unknown.append(str(raw).strip())
+                continue
+            task = (live(owner), int(sub["topic_id"]))
+        elif tslot is None:
+            task = (live(row), None)
+        elif isinstance(tslot, int):
+            task = (live(row), tslot)  # numeric ids pass through unvalidated, as in summarize
+        else:
+            tid, err = _topic_anchor(store, int(row["tg_id"]), tslot, by_id)
+            if tid is None:
+                raise ConfigError(err)  # validate-all-first: a broken slot aborts before any network work
+            task = (live(row), tid)
+        if task not in seen:
+            seen.add(task)
+            tasks.append(task)
+    return tasks, unknown
 
 
 def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
@@ -1628,32 +1694,38 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
             return _cmd_aliases(settings, store, getattr(args, "specs", None))
 
         if args.command == "fetch":
-            reject_topic_suffixes(getattr(args, "channel", None) or [], "fetch")  # window import is whole-channel
+            specs = getattr(args, "channel", None) or []
             settings = _with_limit(settings, getattr(args, "limit", None))
-            if not getattr(args, "channel", None) and not store.list_channels():
-                print("No channels stored yet — add one with:  tgdigest telegram fetch -c @username")
+            if not specs and not store.list_channels():
+                print("No channels stored yet — add one with:  tgdigest telegram subscribe -c @username -a <alias>")
                 return 0
-            _, failures = asyncio.run(_fetch_phase(settings, store, args.channel, mode="window"))
+            # Stored-only refresh in view/summarize naming (composites anchor ONE topic); resolved
+            # before any network work. Unknown specs are never imported here — subscribe adds.
+            tasks, unknown = _refresh_tasks(store, specs)
+            if unknown:
+                raise ConfigError(
+                    f"not in the database: {', '.join(sorted(set(unknown)))} — nothing fetched. "
+                    "Add one first with `tgdigest telegram subscribe -c <spec> -a <alias>` "
+                    "(fetch only re-imports stored channels)"
+                )
+            _, failures = asyncio.run(_fetch_phase(settings, store, tasks, mode="window"))
             print(f"Done: {failures} error(s).")
             return 1 if failures else 0
 
         if args.command == "update":
             specs = getattr(args, "channel", None) or []
-            reject_topic_suffixes(specs, "update")  # catch-up is whole-channel
             if not specs and not store.list_channels():
-                print("No channels stored yet — nothing to update. Add one with:  tgdigest telegram fetch -c @username")
+                print("No channels stored yet — nothing to update. Add one with:  tgdigest telegram subscribe -c @username -a <alias>")
                 return 0
-            if specs:
-                # Every spec must name a stored channel — checked before any network work; alias
-                # specs become their stored username/id so live resolution sees familiar forms.
-                targets, unknown = _stored_targets(store, specs)
-                if unknown:
-                    raise ConfigError(
-                        f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
-                        "Import one first with `tgdigest telegram fetch -c <spec>` (update only catches up stored channels)"
-                    )
-                specs = targets
-            _, failures = asyncio.run(_fetch_phase(settings, store, specs, mode="catchup"))
+            # Same contract as fetch: stored-only, composite-aware, resolved before any network work.
+            tasks, unknown = _refresh_tasks(store, specs)
+            if unknown:
+                raise ConfigError(
+                    f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
+                    "Add one first with `tgdigest telegram subscribe -c <spec> -a <alias>` "
+                    "(update only catches up stored channels)"
+                )
+            _, failures = asyncio.run(_fetch_phase(settings, store, tasks, mode="catchup"))
             print(f"Done: {failures} error(s).")
             return 1 if failures else 0
 

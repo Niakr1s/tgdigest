@@ -1724,20 +1724,118 @@ try:
         rc = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", "noforum"])
     assert rc == 1 and "not a forum — no topics to list" in out_nf.getvalue(), out_nf.getvalue()
 
-    # -- channel-level commands refuse /TOPIC_ID before any network work
-    rej_calls = []
+    # -- composite refresh specs: fetch/update scope ONE forum topic via its anchor ------------
+    # (composites are accepted here now; `topics`, `channels --remove` and `aliases` still refuse them)
+    fmod.resolve_channel = make_fake_entity(TG_FORUM, username="forumgroup", title="Forum Group")
+    cli_mod._fetch_phase = real_phase_f  # the summarize spy above must not swallow refresh runs
 
-    async def spy_reject(*a, **kw):
-        rej_calls.append(a)
+    store.add_topic_sub(TG_FORUM, TB, "betatopic")  # alias form for the anchored pins below
+
+    def make_anchor_client(messages):
+        """Arm a stub client factory returning ONE recording ForumClient; returns that client."""
+        client = ForumClient(messages, topics=TOPICS_FIX)
+
+        async def anchor_start(settings_):
+            return client
+
+        fmod.start_client = anchor_start
+        return client
+
+    # composite catch-up resumes at the TOPIC's own watermark (TA holds posts up to 300 by now), reply_to anchored
+    ac1 = make_anchor_client([ForumMsg(301, "alpha new", rep=100)])
+    out_a1 = io.StringIO()
+    with contextlib.redirect_stdout(out_a1):
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"forumgroup/{TA}"])
+    assert rc == 0 and ac1.calls == [{"min_id": 300, "limit": None, "reply_to": TA}], (rc, ac1.calls)
+    sa1 = out_a1.getvalue()
+    assert "Updating @forumgroup/501 ..." in sa1 and "@forumgroup/501: +1 new post(s)" in sa1, sa1
+
+    # bare topic-alias form resolves to the same anchored task (TB watermark is 200)
+    ac2 = make_anchor_client([ForumMsg(302, "beta new", rep=200)])
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "betatopic"])
+    assert rc == 0 and ac2.calls == [{"min_id": 200, "limit": None, "reply_to": TB}], (rc, ac2.calls)
+
+    # composite window fetch anchors reply_to with min_id=0 — a fresh newest-N inside that topic only
+    ac3 = make_anchor_client([])
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", f"forumgroup/{TB}"])
+    assert rc == 0 and ac3.calls == [{"min_id": 0, "limit": settings.digest.fetch_limit, "reply_to": TB}], (rc, ac3.calls)
+
+    # broken/foreign slots fail with rc-2 BEFORE any network work — a counting factory must stay untouched
+    boom = []
+
+    async def boom_start(settings_):
+        boom.append(settings_)
+        raise AssertionError("no network work may happen for an invalid refresh spec")
+
+    fmod.start_client = boom_start
+
+    err_ba = io.StringIO()
+    with contextlib.redirect_stderr(err_ba):
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "forumgroup/zzz_missing"])
+    assert rc == 2 and "no individually-subscribed topic" in err_ba.getvalue() and not boom, (rc, err_ba.getvalue())
+
+    # an alias owned by ANOTHER channel -> clean rc-2 naming the owner
+    err_bo = io.StringIO()
+    with contextlib.redirect_stderr(err_bo):
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "plainchan/betatopic"])
+    assert rc == 2 and "@forumgroup" in err_bo.getvalue() and not boom, (rc, err_bo.getvalue())
+
+    # unknown channel part of a composite -> aggregated rc-2; composites get NO bare-topic fallback
+    err_bu = io.StringIO()
+    with contextlib.redirect_stderr(err_bu):
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"nosuchgroup/{TA}"])
+    assert rc == 2 and "not in the database" in err_bu.getvalue() and not boom, (rc, err_bu.getvalue())
+
+    # default-all refreshes: enrolled whole channels + anchored tasks for SHELL-owned topics only —
+    # shells are never pulled whole, and enrolled channels' subscribed topics ride their parent's catch-up
+    TG_SHELL = 3005
+    store.add_channel(TG_SHELL, "shellchan", None, whole=False)  # topic-only shell
+    store.add_topic_sub(TG_SHELL, 911, "shelltopic")
+
+    default_tasks: list = []
+
+    async def spy_default(settings_, store_, tasks, **kw):
+        default_tasks.append((list(tasks), kw.get("mode")))
         return [], 0
 
-    cli_mod._fetch_phase = spy_reject
-    for verb_argv in (["telegram", "fetch"], ["telegram", "update"]):
-        err_r = io.StringIO()
-        with contextlib.redirect_stderr(err_r):
-            rc = cli_mod.main([*verb_argv, "--config", "config.toml", "-c", f"{TG_FORUM}/{TA}"])
-        assert rc == 2 and "/topic suffix" in err_r.getvalue(), (verb_argv, rc, err_r.getvalue())
-    assert not rej_calls, "suffix rejection must happen before the fetch phase"
+    cli_mod._fetch_phase = spy_default
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml"])
+    assert rc == 0 and default_tasks, (rc, default_tasks)
+    cap_tasks, cap_mode = default_tasks[-1]
+    assert cap_mode == "catchup"
+    assert ("forumgroup", None) in cap_tasks, f"enrolled channel must refresh whole: {cap_tasks}"
+    assert ("shellchan", 911) in cap_tasks, f"shell topics get anchored tasks: {cap_tasks}"
+    assert ("shellchan", None) not in cap_tasks and (TG_SHELL, None) not in cap_tasks, \
+        f"a shell must never be pulled whole: {cap_tasks}"
+    assert ("forumgroup", TB) not in cap_tasks, \
+        f"enrolled channels' subscribed topics ride the whole catch-up: {cap_tasks}"
+
+    # fetch default-all uses the same enumeration (window mode)
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml"])
+    assert rc == 0 and default_tasks[-1][1] == "window" and ("shellchan", 911) in default_tasks[-1][0], default_tasks[-1]
+
+    # cleanup: the shell row cascades its subscription away; betatopic goes too
+    store.remove_channel(TG_SHELL)
+    store.remove_topic_sub(TG_FORUM, TB)
+
+    # empty store -> honest notes pointing at subscribe, zero network (checked before any client work)
+    Path("emptycfg.toml").write_text("""\
+[paths]
+db = "empty_cli.db"
+session = "empty_cli.session"
+out_dir = "empty_out"
+credentials = "empty_creds.toml"    # absent — nothing is fetched here; pinned so discovery stays honest
+""")
+    for verb_argv, needle in ((["telegram", "fetch"], "subscribe"), (["telegram", "update"], "nothing to update")):
+        out_e = io.StringIO()
+        with contextlib.redirect_stdout(out_e):
+            rc = cli_mod.main([*verb_argv, "--config", "emptycfg.toml"])
+        assert rc == 0 and needle in out_e.getvalue(), (verb_argv, rc, out_e.getvalue())
+    Path("emptycfg.toml").unlink()
 
     # channels --remove: rejected spec deletes nothing
     err_rc = io.StringIO()
@@ -1755,7 +1853,9 @@ finally:
 
 print("PASS forum topics: stamping (batch + cross-run chains), non-forum/RPCError paths, topic digests"
       " in isolation, grouped whole-channel output (view+prompt section order), NULL-bucket-first rule,"
-      " view/summarize scoping, topics command, suffix rejections")
+      " view/summarize scoping, topics command, anchored composite refreshes (topic-watermark catch-up +"
+      " reply_to windows, bare-alias form), default-all shell enumeration, empty-store notes,"
+      " whole-group suffix rejections")
 
 # ------------------------------------------------------ sender attribution ----
 from telethon.tl.functions.users import GetUsersRequest  # noqa: E402

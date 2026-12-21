@@ -1,15 +1,18 @@
 """Telegram fetching via Telethon (MTProto user session).
 
 The Bot API cannot read arbitrary channels, so tgdigest logs in with a regular
-account (api_id/api_hash from https://my.telegram.org). Two download modes:
+account (api_id/api_hash from https://my.telegram.org). Both download modes work on
+SUBSCRIBED channels only — adding one is `telegram subscribe`'s job. A CHANNEL/TOPIC
+spec scopes a refresh to that ONE forum topic via Telethon's reply_to anchor:
 
-- window   (`tgdigest telegram fetch`): the newest `fetch_limit` posts of each target channel —
-  whether it is stored already or not. Upserts dedupe, so re-runs are safe.
-  `--limit 0` means an unlimited window (full history import).
-- catch-up (`tgdigest telegram update`): every post newer than the channel's stored bookmark,
-  uncapped. Message ids are monotonic, so one successful catch-up made at/after a
-  period's end guarantees that period is complete — provided the channel's initial
-  import reached back far enough (window depth decides that; see README).
+- window   (`tgdigest telegram fetch`): the newest posts of a channel, regardless of
+  what is already stored. Upserts dedupe, so re-runs are safe. `--limit 0` means an
+  unlimited window (full history).
+- catch-up (`tgdigest telegram update`): every post newer than what is already stored —
+  the whole-channel bookmark, or a CHANNEL/TOPIC spec's per-topic watermark. Message ids
+  are monotonic, so one successful catch-up made at/after a period's end guarantees that
+  period is complete — provided the initial import reached back far enough (window depth
+  decides that; see README).
 """
 
 from __future__ import annotations
@@ -71,8 +74,8 @@ def parse_channel_topic(spec: str) -> tuple[int | str, int | str | None]:
 
 
 def reject_topic_suffixes(specs: list[str], command: str) -> None:
-    """Channel-level commands refuse `CHANNEL/TOPIC_ID`: downloads and removal always work on
-    whole channels — topic membership is stamped automatically while fetching."""
+    """Whole-group commands (topic listing, alias listing, channel removal) refuse a `CHANNEL/TOPIC`
+    suffix. The download refreshes DO accept composites — they scope one topic via its anchor."""
     for raw in specs:
         s = str(raw).strip()
         if "/" in s and not s.lower().startswith(_URL_PREFIXES):
@@ -460,9 +463,9 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     return new, topics_cached, stamped, senders_cached
 
 
-async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
+async def fetch_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None) -> FetchResult:
     """Window import: the newest `fetch_limit` posts of one channel (0 = unlimited),
-    regardless of what is already stored."""
+    regardless of what is already stored. A `thread_id` anchors the window to ONE forum topic."""
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
     username = getattr(entity, "username", None)
@@ -470,20 +473,36 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
     store.add_channel(tg_id, username, title)
 
     limit = settings.digest.fetch_limit  # 0 means unlimited window
-    new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
+    new, topics_cached, stamped, senders_cached = await _download_newer(
+        client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None, reply_to=thread_id)
     return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
 
 
-async def update_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
-    """Catch-up: every post newer than the channel's stored bookmark, uncapped.
+async def update_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None) -> FetchResult:
+    """Catch-up: every post newer than what is already stored, uncapped.
 
-    The channel must already be in the database; an unknown (or empty) channel is a
-    clean ConfigError pointing at `telegram fetch`, never an implicit full-history pull.
+    Whole-channel runs resume at the channel's bookmark; a `thread_id`-scoped run resumes at that
+    topic's OWN watermark (MAX message id under its thread stamp — derived from posts, never a
+    cursor column). A topic with nothing stored yet is a clean ConfigError naming the window fetch
+    to run first. The channel must already be in the database either way; an unknown/empty one is
+    a clean error pointing at `telegram fetch`, never an implicit full-history pull.
     """
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
     username = getattr(entity, "username", None)
     title = getattr(entity, "title", None)
+
+    if thread_id is not None:
+        watermark = store.topic_watermark(tg_id, thread_id)
+        if watermark <= 0:
+            label = f"@{username}" if username else f"id {tg_id}{alias_suffix(store.channel_alias(tg_id))}"
+            raise ConfigError(
+                f"topic #{thread_id} of channel {label} has no stored posts — import its window "
+                f"first with `tgdigest telegram fetch -c <spec>` (update only catches up stored data)"
+            )
+        new, topics_cached, stamped, senders_cached = await _download_newer(
+            client, entity, store, tg_id, min_id=watermark, limit=None, reply_to=thread_id)
+        return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
 
     existing_max = store.max_message_id(tg_id)
     if existing_max <= 0:
@@ -608,41 +627,51 @@ async def subscribe_topic(client, store: Store, settings: Settings, chan_spec: i
                            new_posts=new, forum_topics=topics_cached, thread_stamped=stamped)
 
 
-async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):
-    """Run one per-channel download function over the targets. Per-channel errors are
-    printed and skipped so one bad channel cannot abort the run."""
-    if specs:
-        targets: list[int | str] = [normalize_channel_spec(s) for s in specs]
+async def _run_targets(client, store: Store, settings: Settings, tasks, worker, verb: str):
+    """Run one per-target download function over the targets. Per-target errors are printed and
+    skipped so one bad target cannot abort the run.
+
+    Targets are plain specs or `(spec, tid)` tuples — a tuple's topic id anchors that ONE refresh to
+    a single forum topic (its progress label carries the `/tid` suffix). Plain-spec callers keep the
+    exact legacy shape; `None` means every stored channel (whole-channel scope only)."""
+    if tasks:
+        targets = tasks
     else:
         rows = store.list_channels()
         targets = [(r["username"] or r["tg_id"]) for r in rows]
 
     results: list[FetchResult] = []
     failures = 0
-    seen: set[int | str] = set()
+    seen: set[tuple] = set()
     # stored aliases for opener labels on numeric targets (result lines re-read after the worker,
     # so a brand-new channel's just-assigned alias shows there while its opener stays honestly bare)
     aliases_by_id = {int(r["tg_id"]): r["alias"] for r in store.list_channels() if r["alias"]}
-    for target in targets:
-        if target in seen:
+    for task in targets:
+        spec, tid = task if isinstance(task, tuple) else (task, None)
+        spec = normalize_channel_spec(spec)  # garbage specs still surface cleanly (exit 2 style)
+        key = (spec, tid)
+        if key in seen:
             continue
-        seen.add(target)
-        label = f"@{target}" if isinstance(target, str) else f"id {target}{alias_suffix(aliases_by_id.get(int(target)))}"
+        seen.add(key)
+        base = f"@{spec}" if isinstance(spec, str) else f"id {spec}{alias_suffix(aliases_by_id.get(int(spec)))}"
+        label = f"{base}/{tid}" if tid is not None else base
         print(f"{verb} {label} ...", flush=True)
         try:
-            result = await worker(client, store, settings, target)
-        except Exception as exc:  # noqa: BLE001 — report and continue with other channels
+            result = await worker(client, store, settings, spec, thread_id=tid)
+        except Exception as exc:  # noqa: BLE001 — report and continue with other targets
             failures += 1
             print(f"ERROR {label}: {exc}", file=sys.stderr, flush=True)
             continue
         results.append(result)
         # username'd channels keep their bare @username form bit-for-bit (the alias IS the
         # username); id-form ones get the stored alias appended — re-read after the run so a
-        # freshly assigned name shows up here too.
+        # freshly assigned name shows up here too. Topic-scoped runs suffix `/tid`.
         if result.username:
             name = f"@{result.username}"
         else:
             name = f"id {result.tg_id}{alias_suffix(store.channel_alias(result.tg_id))}"
+        if tid is not None:
+            name += f"/{tid}"
         line = f"  {name}: +{result.new_posts} new post(s)"
         if result.forum_topics or result.thread_stamped:
             line += f" · forum: {result.forum_topics} topic(s), {result.thread_stamped} post(s) stamped"
@@ -652,11 +681,13 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
     return results, failures
 
 
-async def fetch_all(client, store: Store, settings: Settings, specs: list[str] | None) -> tuple[list[FetchResult], int]:
-    """Window-import every targeted channel (newest `fetch_limit` posts each)."""
-    return await _run_targets(client, store, settings, specs, fetch_channel, "Fetching")
+async def fetch_all(client, store: Store, settings: Settings, tasks) -> tuple[list[FetchResult], int]:
+    """Window-import every targeted channel (newest `fetch_limit` posts each). Targets are plain
+    specs or `(spec, topic_id)` tuples for anchored single-topic windows."""
+    return await _run_targets(client, store, settings, tasks, fetch_channel, "Fetching")
 
 
-async def update_all(client, store: Store, settings: Settings, specs: list[str] | None) -> tuple[list[FetchResult], int]:
-    """Catch every stored channel up to now (uncapped). Unknown channels error per-target."""
-    return await _run_targets(client, store, settings, specs, update_channel, "Updating")
+async def update_all(client, store: Store, settings: Settings, tasks) -> tuple[list[FetchResult], int]:
+    """Catch every stored channel up to now (uncapped). Unknown channels error per-target. A tuple's
+    topic id resumes at that topic's own watermark instead of the whole-channel bookmark."""
+    return await _run_targets(client, store, settings, tasks, update_channel, "Updating")
