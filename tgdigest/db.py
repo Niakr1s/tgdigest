@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS channels (
     tg_id           INTEGER PRIMARY KEY,          -- Telegram channel/chat id
     username        TEXT,                         -- bare username, NULL for private chats
     title           TEXT,
-    alias           TEXT,                         -- short lowercase spec name; = username when one exists, else LLM-generated
+    alias           TEXT,                         -- user-chosen spec token (`-a` at subscribe time); NULL until assigned — never auto-generated anymore
+    whole_channel   INTEGER NOT NULL DEFAULT 1,   -- 1 = enrolled as a whole-channel scope (default-all update/summarize pulls it); 0 = topic-only shell created by `subscribe -t`, polls only its subscribed topics
     added_at        TEXT NOT NULL DEFAULT (datetime('now')),
     last_fetched_at TEXT                          -- ISO-8601 UTC of the most recent successful fetch
 );
@@ -38,12 +39,16 @@ CREATE TABLE IF NOT EXISTS topics (
     tg_id       INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
     topic_id    INTEGER NOT NULL,           -- the anchor iter_messages(reply_to=...) accepts
     title       TEXT,
-    alias       TEXT,                       -- short lowercase spec name, unique within its channel; LLM-generated
+    alias       TEXT,                       -- LEGACY column: spec aliases moved to topic_subs (created by _migrate); kept harmless on legacy DBs, never written or read anymore
     top_message INTEGER,
     closed      INTEGER NOT NULL DEFAULT 0,
     fetched_at  TEXT,                       -- ISO-8601 UTC of the last live enumeration
     PRIMARY KEY (tg_id, topic_id)
 );
+
+-- Note: `topic_subs` (individually-subscribed forum topics, with user-chosen aliases) is
+-- deliberately NOT part of SCHEMA — its creation lives in _migrate's one-shot block, which also
+-- wipes the auto-generated aliases it replaces. See that block for the full rationale.
 
 -- Sender identities resolved from message metadata via GetUsers. Global cache: senders are
 -- Telegram entities shared across chats, so one row per peer id serves every channel. Rows are
@@ -130,6 +135,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE channels ADD COLUMN last_fetched_at TEXT")
     if "alias" not in cols:
         conn.execute("ALTER TABLE channels ADD COLUMN alias TEXT")
+    if "whole_channel" not in cols:
+        # Existing rows were all whole-channel subscriptions under the old regime — DEFAULT 1 enrolls them.
+        conn.execute("ALTER TABLE channels ADD COLUMN whole_channel INTEGER NOT NULL DEFAULT 1")
     post_cols = {row["name"] for row in conn.execute("PRAGMA table_info(posts)")}
     if "reply_to_msg_id" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN reply_to_msg_id INTEGER")
@@ -154,10 +162,40 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(channel_tg_id, thread_id)")
     # Alias uniqueness lives here for the same reason (columns may not exist yet on legacy DBs).
     # Partial unique indexes: NULL aliases never collide (SQLite treats them as distinct), and a
-    # channel alias is globally unique so `-c <alias>` resolves to exactly one channel, while a
-    # topic alias only needs uniqueness within its own group.
+    # channel alias is globally unique so `-c <alias>` resolves to exactly one channel. The topics
+    # index is a harmless orphan of the old LLM regime — topic aliases live in topic_subs now, with
+    # their own UNIQUE constraint; nothing writes or reads topics.alias anymore.
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_alias ON channels(alias) WHERE alias IS NOT NULL")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_alias ON topics(tg_id, alias) WHERE alias IS NOT NULL")
+    # One-shot migration into the manual-alias regime, guarded by topic_subs' absence: on a legacy
+    # DB's first open under this version every auto-generated alias is wiped — channel aliases that
+    # are not their own lowercased username go NULL (username-derived ones survive), and topics.alias
+    # goes NULL wholesale (inert since resolution moved to topic_subs) — then the new table is
+    # created. Wipe and creation share this guard, so it can never run twice: user-chosen `-a`
+    # aliases assigned after migration always survive re-opens. Fresh databases hit the same block
+    # with empty tables (no-op wipes) and get topic_subs too — one code path for both cases.
+    if "topic_subs" not in {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+        conn.execute(
+            """
+            UPDATE channels SET alias = NULL
+            WHERE alias IS NOT NULL AND (username IS NULL OR alias != LOWER(username))
+            """
+        )
+        conn.execute("UPDATE topics SET alias = NULL WHERE alias IS NOT NULL")
+        conn.execute(
+            """
+            CREATE TABLE topic_subs (
+                tg_id     INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
+                topic_id  INTEGER NOT NULL,           -- forum-topic anchor — the same id posts carry as thread_id
+                alias     TEXT NOT NULL UNIQUE,       -- user-chosen; globally unique within the Telegram namespace.
+                                                      -- This constraint backstops uniqueness among topics only;
+                                                      -- against channels.alias it is code-enforced at subscribe time
+                                                      -- (no index can span two tables — same pattern as board aliases)
+                added_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (tg_id, topic_id)         -- one subscription per topic of a channel
+            )
+            """
+        )
     # Seed board_threads for databases created before the lifecycle table existed: one row per thread
     # already stored under a subscription — subject '' until the next listing pass refreshes it from
     # ThreadSummary.subject, OP time derived as MIN(post date), optimistic active=1 that the first sync
@@ -211,17 +249,32 @@ class Store:
 
     # -- channels ---------------------------------------------------------------
 
-    def add_channel(self, tg_id: int, username: str | None, title: str | None) -> None:
+    def add_channel(self, tg_id: int, username: str | None, title: str | None, *, whole: bool = True) -> None:
+        """Upsert a channel's metadata row. `whole=False` creates/stores a topic-only SHELL (enrolled
+        only through its individual topic subscriptions); the DO UPDATE branch never touches
+        whole_channel or alias, so re-running an upsert can't flip enrollment or rename anything."""
         self._conn.execute(
             """
-            INSERT INTO channels (tg_id, username, title) VALUES (?, ?, ?)
+            INSERT INTO channels (tg_id, username, title, whole_channel) VALUES (?, ?, ?, ?)
             ON CONFLICT(tg_id) DO UPDATE SET
                 username = excluded.username,
                 title    = COALESCE(excluded.title, channels.title)
             """,
-            (tg_id, username or None, title or None),
+            (tg_id, username or None, title or None, 1 if whole else 0),
         )
         self._conn.commit()
+
+    def set_channel_whole(self, tg_id: int, whole: bool) -> None:
+        """Enroll/unenroll a channel as a whole-channel scope (subscribe -c on an existing shell flips it)."""
+        self._conn.execute(
+            "UPDATE channels SET whole_channel = ? WHERE tg_id = ?", (1 if whole else 0, tg_id)
+        )
+        self._conn.commit()
+
+    def channel_whole(self, tg_id: int) -> bool | None:
+        """The whole-channel enrollment flag — None when the channel isn't stored at all."""
+        row = self._conn.execute("SELECT whole_channel FROM channels WHERE tg_id = ?", (tg_id,)).fetchone()
+        return None if row is None else bool(row["whole_channel"])
 
     def touch_fetched(self, tg_id: int, when_iso: str) -> None:
         """Record the time of a successful fetch (even if nothing new arrived)."""
@@ -238,6 +291,7 @@ class Store:
                    c.username,
                    c.title,
                    c.alias,
+                   c.whole_channel,
                    COUNT(p.id)  AS post_count,
                    MAX(p.date)  AS latest_post,
                    c.last_fetched_at
@@ -370,7 +424,8 @@ class Store:
         return int(row["topic_id"]) if row else None
 
     def set_topic_alias(self, tg_id: int, topic_id: int, alias: str | None) -> None:
-        """Assign/clear a cached topic's spec alias (unique within the channel via partial index)."""
+        """LEGACY (LLM regime): assign/clear a cached topic's spec alias. Dead code path — kept only
+        so nothing that still imports it breaks mid-migration; new aliases live in topic_subs below."""
         self._conn.execute(
             "UPDATE topics SET alias = ? WHERE tg_id = ? AND topic_id = ?", (alias, tg_id, topic_id),
         )
@@ -383,6 +438,63 @@ class Store:
             (tg_id,),
         ).fetchall()
         return {int(r["thread_id"]): int(r["n"]) for r in rows}
+
+    # -- topic subscriptions -------------------------------------------------------------
+
+    def add_topic_sub(self, tg_id: int, topic_id: int, alias: str) -> None:
+        """Register one individually-subscribed forum topic with its user-chosen alias.
+
+        Plain INSERT: the PRIMARY KEY (tg_id, topic_id) and UNIQUE(alias) constraints are backstops —
+        callers validate collisions against channels.alias ∪ topic_subs.alias in code first and turn
+        them into clean rc-2 errors before any network work; an IntegrityError here means a bug upstream.
+        """
+        self._conn.execute(
+            "INSERT INTO topic_subs (tg_id, topic_id, alias) VALUES (?, ?, ?)", (tg_id, topic_id, alias),
+        )
+        self._conn.commit()
+
+    def remove_topic_sub(self, tg_id: int, topic_id: int) -> bool:
+        """Drop one subscription row; returns True if it existed. Channel removal cascades here via FK."""
+        cur = self._conn.execute("DELETE FROM topic_subs WHERE tg_id = ? AND topic_id = ?", (tg_id, topic_id))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def topic_sub(self, tg_id: int, topic_id: int) -> sqlite3.Row | None:
+        """Pair-form lookup — the re-subscribe idempotency check."""
+        return self._conn.execute(
+            "SELECT * FROM topic_subs WHERE tg_id = ? AND topic_id = ?", (tg_id, topic_id),
+        ).fetchone()
+
+    def topic_sub_by_alias(self, alias: str) -> sqlite3.Row | None:
+        """Global bare-alias lookup — unambiguous because the telegram namespace pool is unique."""
+        return self._conn.execute("SELECT * FROM topic_subs WHERE alias = ?", (alias,)).fetchone()
+
+    def list_topic_subs(self) -> list[sqlite3.Row]:
+        """Inventory for listings/enumeration: each subscription with its parent channel's identity and
+        the cached topic title (NULL when the topic no longer appears in live enumeration — the stored
+        history stays digestible regardless)."""
+        return self._conn.execute(
+            """
+            SELECT t.tg_id, t.topic_id, t.alias, t.added_at,
+                   c.username, c.title AS channel_title,
+                   tp.title AS topic_title,
+                   (SELECT COUNT(*) FROM posts p WHERE p.channel_tg_id = t.tg_id AND p.thread_id = t.topic_id) AS post_count
+            FROM topic_subs t
+            JOIN channels c ON c.tg_id = t.tg_id
+            LEFT JOIN topics tp ON tp.tg_id = t.tg_id AND tp.topic_id = t.topic_id
+            ORDER BY COALESCE(c.title, c.username), t.tg_id, t.topic_id
+            """
+        ).fetchall()
+
+    def topic_watermark(self, tg_id: int, thread_id: int) -> int:
+        """Per-topic catch-up watermark derived from stored posts (MAX message id under that thread
+        stamp, 0 when nothing is stored yet) — the telegram analog of board_thread_watermarks; no
+        cursor column is ever written."""
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(message_id), 0) AS m FROM posts WHERE channel_tg_id = ? AND thread_id = ?",
+            (tg_id, thread_id),
+        ).fetchone()
+        return int(row["m"])
 
     def post_links(self, tg_id: int, message_ids) -> dict[int, tuple[int | None, int | None]]:
         """(reply_to_msg_id, thread_id) for given stored message ids — the cross-run fallback
