@@ -4247,7 +4247,7 @@ credentials = "global_creds.toml"    # absent — telegram runs behind the fetch
 """)
 
 # Global `update` takes NO specifiers: any target-ish or time flag dies in argparse (exit 2), before any work.
-for _argv in (["update", "-c", "x"], ["update", "--today"]):
+for _argv in (["update", "-c", "x"], ["update", "--today"], ["subscriptions", "--remove", "dup"], ["subscriptions", "-c", "x"]):
     try:
         with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
             cli_mod.main(_argv)
@@ -4386,6 +4386,41 @@ credentials = "empty_creds.toml"
     assert rcG2 == 0 and len(fetch_calls) == n_f_g and len(sync_calls) == n_s_g, \
         f"rolling artifacts must gate like daily files: {stdout_g2}"
     assert stdout_g2.count("exists — skipping") == 4, stdout_g2
+
+    # H) top-level subscriptions: aggregated read-only listing — telegram section FIRST, board second,
+    #    under the same phase banners; --all passes through to the BOARD side only. Freeze one extra
+    #    thread of the dup sub HERE — after every earlier pin ran, so nothing above can be disturbed.
+    gst.adopt_board_thread(gd_cid, 3167, "Frozen thread", p_yest_g.start_utc.isoformat())
+    gst.set_board_thread_active(gd_cid, 3167, False)
+    outH = io.StringIO()
+    with contextlib.redirect_stdout(outH):
+        rcH = cli_mod.main(["subscriptions", "--config", "globalcfg.toml"])
+    stdout_h = outH.getvalue()
+    assert rcH == 0, (rcH, stdout_h)
+    tg_part, sep, board_part = stdout_h.partition("Board subscriptions:")
+    assert sep and "Telegram:" in tg_part, f"expected both phase banners: {stdout_h}"
+    for token in ("gchan", "dup"):            # telegram section lists its own scopes...
+        assert token in tg_part, f"telegram listing missing {token}: {tg_part}"
+    for token in ("gsub", "dup"):             # ...and the board section its own — same token twice proves independence
+        assert token in board_part, f"board listing missing {token}: {board_part}"
+    assert bmod.thread_url("s", 2165) in board_part and bmod.thread_url("w", 3165) in board_part, \
+        f"thread lines must carry derived URLs: {board_part}"
+    assert "#3167" not in stdout_h and "[inactive]" not in stdout_h, \
+        f"default run must hide frozen threads: {stdout_h}"
+    outH2 = io.StringIO()
+    with contextlib.redirect_stdout(outH2):
+        rcH2 = cli_mod.main(["subscriptions", "--all", "--config", "globalcfg.toml"])
+    stdout_h2 = outH2.getvalue()
+    assert rcH2 == 0 and "#3167" in stdout_h2 and "[inactive]" in stdout_h2, \
+        f"--all must surface the frozen board thread: {stdout_h2}"
+
+    # I) empty database -> each provider's own honest note under its banner; still pure DB (rc 0).
+    outH3 = io.StringIO()
+    with contextlib.redirect_stdout(outH3):
+        rcH3 = cli_mod.main(["subscriptions", "--config", "emptycfg.toml"])
+    stdout_h3 = outH3.getvalue()
+    assert rcH3 == 0 and "No subscriptions stored yet" in stdout_h3 \
+        and "No board subscriptions stored yet" in stdout_h3, (rcH3, stdout_h3)
 finally:
     cli_mod._fetch_phase = real_phase_g
     cli_mod._board_sync_phase = real_sync_g
@@ -4395,7 +4430,9 @@ gst.close()
 print("PASS global commands: top-level update/summarize span both providers (no specifiers on update; full"
       " time-selector surface + -f/--merged parity on summarize), phase-isolated failures with honest"
       " aggregated Done lines, provider-prefixed digest names keep identical cross-provider tokens apart,"
-      " skip-gate zero-network reruns and rolling merged artifacts at the out/ root")
+      " skip-gate zero-network reruns and rolling merged artifacts at the out/ root; top-level subscriptions"
+      " lists both providers read-only — telegram first, board second under shared banners, with --all"
+      " passing through to the frozen-board side only")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")

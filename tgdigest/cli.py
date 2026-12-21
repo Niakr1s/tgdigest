@@ -73,9 +73,10 @@ def _build_parser() -> argparse.ArgumentParser:
     # top level keeps --version plus the two global leaves inserted above.
     # Global (cross-provider) commands: top-level leaves with NO target specifiers by design —
     # `update` catches up everything stored, `summarize` digests everything stored over one period
-    # selection. They carry no provider stamp; the namespaces below do, and that difference is
-    # exactly how _run() routes them. Provider-specific targeted forms keep living in their
-    # namespaces — these two just span them.
+    # selection, `subscriptions` lists everything stored read-only. Removal stays in the provider
+    # namespaces, where bare tokens are unambiguous (the two alias pools are disjoint). They carry no
+    # provider stamp; the namespaces below do, and that difference is exactly how _run() routes them.
+    # Provider-specific targeted forms keep living in their namespaces — these three just span them.
     sub.add_parser(
         "update", parents=[cfg],
         help="catch up EVERY stored subscription (telegram channels/topics + board series/watches) — "
@@ -99,6 +100,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "-f", "--force", action="store_true",
         help="regenerate digests even when the output file already exists "
              "(default: scopes whose digest file is present are skipped)",
+    )
+
+    gsub = sub.add_parser(
+        "subscriptions", parents=[cfg],
+        help="list EVERY stored subscription of both providers in one pass — telegram first, board "
+             "second; read-only (removal stays in the provider namespaces)",
+    )
+    gsub.add_argument(
+        "--all", action="store_true", dest="show_all",
+        help="include inactive (frozen) board threads in the listing — default shows active ones only "
+              "(the telegram side has no frozen concept and is unaffected)",
     )
 
     tg = sub.add_parser(
@@ -1666,11 +1678,13 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 # --- global (cross-provider) commands --------------------------------------------------
 
 def _run_global(settings: Settings, args: argparse.Namespace) -> int:
-    """Dispatch for the two top-level leaves — no provider stamp by construction."""
+    """Dispatch for the three top-level leaves — no provider stamp by construction."""
     if args.command == "update":
         return _global_update(settings)
     if args.command == "summarize":
         return _global_summarize(settings, args)
+    if args.command == "subscriptions":
+        return _global_subscriptions(settings, show_all=getattr(args, "show_all", False))
     raise ConfigError(f"unknown global command {args.command!r}")  # argparse guards this; defensive only
 
 
@@ -1746,6 +1760,23 @@ def _global_summarize(settings: Settings, args: argparse.Namespace) -> int:
     return 1 if (rc_tg or rc_bd) else 0
 
 
+def _global_subscriptions(settings: Settings, *, show_all: bool = False) -> int:
+    """Aggregate inventory: BOTH providers' subscription listings in one pass — telegram first, board second.
+
+    Read-only by design: no `--remove` at the top level, because the alias pools are disjoint namespaces
+    (rule 15) — a bare token can legitimately name subscriptions on both providers, so cross-provider
+    removal would be ambiguous; kind-specific removal stays in the provider leaves where specs are
+    unambiguous. Each section prints bit-for-bit what that provider's own `subscriptions` command
+    prints (pure DB, zero network), under the same phase banners as `_global_update`; empty stores yield
+    each provider's honest "not yet stored" note. `--all` passes through to the BOARD side only — frozen
+    threads marked `[inactive]`; telegram has no frozen concept and is unaffected."""
+    print("Telegram:", flush=True)
+    tg_rc = _cmd_subscriptions(settings)
+    print("Board subscriptions:", flush=True)
+    bd_rc = _cmd_board_subscriptions(settings, show_all=show_all)
+    return max(tg_rc, bd_rc)  # pure listings — a nonzero rc from either side still surfaces
+
+
 def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
     # Provider dispatch: each namespace stamps its own `provider` via set_defaults while the leaf
@@ -1756,7 +1787,7 @@ def _run(args: argparse.Namespace) -> int:
         return _run_telegram(settings, args)
     if provider == "board":
         return _run_board(settings, args)
-    return _run_global(settings, args)  # top-level update/summarize — no provider stamp by construction
+    return _run_global(settings, args)  # top-level update/summarize/subscriptions — no provider stamp by construction
 
 
 def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
