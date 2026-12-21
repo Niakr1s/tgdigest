@@ -805,15 +805,15 @@ try:
     assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"-f run must catch up first: {fetch_calls}"
     assert "CLI digest body (again)." in f3.read_text(), "digest regenerated on -f re-run"
 
-    # F) channels listing: alias-token columns (no TITLE), freshness retained. No fill has run
-    # yet here, so every row falls back to its @username/tg<id> ident token.
+    # F) subscriptions listing (the merged channels/aliases surface): header table with counts +
+    # freshness. No fill has run yet here, so every row falls back to its @username/tg<id> token.
     out_buf = io.StringIO()
     with contextlib.redirect_stdout(out_buf):
-        rc = cli_mod.main(["telegram", "channels", "--config", "config.toml"])
+        rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
     listing = out_buf.getvalue()
     assert rc == 0 and "LAST FETCH" in listing and "freshchan" in listing and "never" in listing
     header = listing.splitlines()[0]
-    assert "ALIAS" in header and "TITLE" not in header, header
+    assert "ALIAS" in header and "TITLE" in header and "POSTS" in header, header
 
     # G) default re-run skips a scope whose digest file already exists - no fetch phase call at all,
     # no LLM call, file untouched; the skip is reported on stdout and counted in Done
@@ -941,7 +941,7 @@ finally:
 print("PASS CLI: always-on catch-up + progress lines, unrefreshable skip, dead-fetch-phase skip,"
       " unknown channel untouched, overwrite re-run, skip-existing-files default + -f overwrite,"
       " mixed run fetches only digested targets, multi-day split (one catch-up/window + network-free"
-      " backfill re-run) + --merged rolling <chan>_merged.md artifact (fixed name, skip-if-exists," " -f refresh), channels list (alias-token header)")
+      " backfill re-run) + --merged rolling <chan>_merged.md artifact (fixed name, skip-if-exists," " -f refresh), subscriptions list (header table with counts + freshness)")
 
 # ------------------------------------------------- local-time display ---------
 expected_local = dt.datetime.fromisoformat("2026-12-18T21:41:50+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
@@ -954,7 +954,7 @@ assert cli_mod._fmt_ts("2026-12-18T21:41:50") == naive_expected, "legacy naive s
 assert cli_mod._fmt_ts("garbage") == "garbage", "unparseable values shown verbatim, never guessed at"
 print("PASS _fmt_ts renders stored timestamps system-local (UTC lives in the DB only)")
 
-# ------------------------------------------------------ channel removal -----
+# ------------------------------------------------- subscription removal -----
 TG6 = 1006
 store.add_channel(TG6, "removable", "Removable Channel")
 store.insert_posts(TG6, [(5, p_yest_real.start_utc.isoformat(), "doomed post", None)])
@@ -962,7 +962,7 @@ store.insert_posts(TG6, [(5, p_yest_real.start_utc.isoformat(), "doomed post", N
 # atomicity: unknown spec mixed with a valid one -> exit 2, NOTHING removed
 err_buf3 = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf3):
-    rc = cli_mod.main(["telegram", "channels", "--config", "config.toml", "--remove", "removable", "--remove", "nosuchchan"])
+    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "removable", "--remove", "nosuchchan"])
 assert rc == 2, f"expected exit 2 for unknown removal spec, got {rc}"
 assert "nothing removed" in err_buf3.getvalue(), err_buf3.getvalue()
 assert any(r["tg_id"] == TG6 for r in store.list_channels()), "valid channel must survive when another spec fails"
@@ -970,7 +970,7 @@ assert any(r["tg_id"] == TG6 for r in store.list_channels()), "valid channel mus
 # dedupe across spec forms (@name + numeric id of same channel) -> one removal; posts cascade-delete
 out_buf3 = io.StringIO()
 with contextlib.redirect_stdout(out_buf3):
-    rc = cli_mod.main(["telegram", "channels", "--config", "config.toml", "--remove", "@removable", "--remove", str(TG6)])
+    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "@removable", "--remove", str(TG6)])
 assert rc == 0, f"expected exit 0, got {rc}"
 assert not any(r["tg_id"] == TG6 for r in store.list_channels()), "channel row must be gone"
 n_posts = store.conn.execute("SELECT COUNT(*) FROM posts WHERE channel_tg_id = ?", (TG6,)).fetchone()[0]
@@ -986,11 +986,11 @@ f5 = dg.summarize_channel(settings, store, TG5, "freshchan2", "Fresh Channel 2",
 dg._chat = dg_prev_chat
 assert f5 is not None and f5.is_file(), "fixture digest must exist before removal"
 with contextlib.redirect_stdout(io.StringIO()):
-    rc = cli_mod.main(["telegram", "channels", "--config", "config.toml", "--remove", str(TG5)])
+    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", str(TG5)])
 assert rc == 0 and not any(r["tg_id"] == TG5 for r in store.list_channels()), "numeric-id removal failed"
 assert f5.is_file(), "removal must keep existing digests in out/"
 
-print("PASS channel removal: atomic validation, FK cascade, spec dedupe, out/ preserved")
+print("PASS subscription removal: atomic validation, FK cascade, spec dedupe, out/ preserved")
 
 # ------------------------------------------- fetch window / update catch-up ----
 import tgdigest.fetch as fmod  # noqa: E402
@@ -1115,6 +1115,17 @@ for legacy in ("login", "fetch", "update", "topics", "view", "summarize", "alias
     except SystemExit as exc:
         assert exc.code == 2, (legacy, exc.code)
 print("PASS provider namespaces: all commands nested under `telegram`; bare legacy forms exit 2")
+
+# Removed listing commands are a clean cut too: telegram topics/aliases/channels and board aliases
+# no longer exist — argparse rejects each leaf with usage + exit 2 (no deprecation shims).
+for removed in (("telegram", "topics"), ("telegram", "aliases"), ("telegram", "channels"), ("board", "aliases")):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            cli_mod.main([*removed, "--config", "config.toml"])
+        raise AssertionError(f"`{' '.join(removed)}` must be gone after the cleanup")
+    except SystemExit as exc:
+        assert exc.code == 2, (removed, exc.code)
+print("PASS removed commands: telegram topics/aliases/channels + board aliases exit 2 at argparse")
 
 # ---------------------------------------------------------- spec resolution ----
 # Numeric specs are ambiguous in Telethon (a bare int is only ever PeerUser), so resolve probes
@@ -1678,56 +1689,7 @@ try:
         f"explicit topic composite must anchor its catch-up to that ONE topic: {fetch_calls}"
     assert "--- Topic:" not in caps[-1], "topic-scoped CLI run stays flat, no sections"
 
-    # -- topics command: live listing + cache, dedupe across spec forms, stored-only validation
-    fmod.resolve_channel = make_fake_entity(TG_FORUM, username="forumgroup", title="Forum Group")
-    topic_client = ForumClient(topics=TOPICS_FIX)
-    start_calls = []
-
-    async def fake_start(settings_):
-        start_calls.append(settings_)
-        return topic_client
-
-    fmod.start_client = fake_start
-    out_top = io.StringIO()
-    with contextlib.redirect_stdout(out_top):
-        rc = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", "forumgroup", "-c", str(TG_FORUM)])
-    st = out_top.getvalue()
-    assert rc == 0, f"topics listing failed: {st}"
-    assert st.count("Forum Group (3001) — 2 topic(s):") == 1, f"@name + numeric id must list once: {st}"
-    assert "Alpha topic — 4 stored post(s)" in st and "Beta topic [closed] — 1 stored post(s)" in st, st
-    # example line prefers alias forms (rule 15): channel alias "forumgroup" + numeric topic fallback
-    assert "-c forumgroup/501" in st, f"listing must point at the per-topic spec form: {st}"
-
-    # unknown spec -> clean error before any network work (delta check: the listing above already ran)
-    n_starts_before = len(start_calls)
-    err_tu = io.StringIO()
-    with contextlib.redirect_stderr(err_tu):
-        rc = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", "nosuchgroup"])
-    assert rc == 2 and "not in the database" in err_tu.getvalue() and len(start_calls) == n_starts_before, \
-        f"unknown topics spec must fail before network: {err_tu.getvalue()}"
-
-    # suffix on `topics` itself -> rejected (it lists whole groups)
-    err_ts = io.StringIO()
-    with contextlib.redirect_stderr(err_ts):
-        rc = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", f"{TG_FORUM}/{TA}"])
-    assert rc == 2 and "/topic suffix" in err_ts.getvalue(), (rc, err_ts.getvalue())
-
-    # non-forum chat -> clean note, exit 1, no traceback
-    store.add_channel(3004, "noforum", None)
-    nf_ent = SimpleNamespace(id=3004, username="noforum", title=None, forum=False)
-
-    async def nf_resolve(client, spec):
-        return nf_ent
-
-    fmod.resolve_channel = nf_resolve
-    topic_client.rpc_error = True  # GetForumTopics RPCError => "not a forum"
-    out_nf = io.StringIO()
-    with contextlib.redirect_stdout(out_nf):
-        rc = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", "noforum"])
-    assert rc == 1 and "not a forum — no topics to list" in out_nf.getvalue(), out_nf.getvalue()
-
     # -- composite refresh specs: fetch/update scope ONE forum topic via its anchor ------------
-    # (composites are accepted here now; `topics`, `channels --remove` and `aliases` still refuse them)
     fmod.resolve_channel = make_fake_entity(TG_FORUM, username="forumgroup", title="Forum Group")
     cli_mod._fetch_phase = real_phase_f  # the summarize spy above must not swallow refresh runs
 
@@ -1868,31 +1830,78 @@ try:
     assert "@shellchan / #911] no posts in period" in pf_out, \
         f"the surviving topic scope still reaches the digest phase: {pf_out}"
 
-    # -- listings: `channels` marks topic-only shells; UNSCOPED `aliases` hides them entirely (their
-    # topics stay listed with parent targets); a scoped lookup shows the requested row, marked -------
-    out_chs = io.StringIO()
-    with contextlib.redirect_stdout(out_chs):
-        rc_chs = cli_mod.main(["telegram", "channels", "--config", "config.toml"])
-    chs_txt = out_chs.getvalue()
-    assert rc_chs == 0 and "@shellchan (topic-only)" in chs_txt, chs_txt
+    # -- listings/removal on `subscriptions`: individually-subscribed topics are promoted to their own
+    # rows, the topic-only shell stays hidden as a scope, and an enrolled forum's unsubscribed cached
+    # topics nest under it (closed/vanished stamps included via the post-stamp union) ---------------
+    out_sub = io.StringIO()
+    with contextlib.redirect_stdout(out_sub):
+        rc_sub = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
+    sub_txt = out_sub.getvalue()
+    assert rc_sub == 0, (rc_sub, sub_txt)
+    lines = sub_txt.splitlines()
+    assert not any(ln.startswith("@shellchan") for ln in lines), \
+        f"a topic-only shell must never appear as a scope row: {sub_txt}"
+    assert "(topic-only)" not in sub_txt, "the retired marker is gone with the old commands"
+    assert "shelltopic" in sub_txt and "#911 — @shellchan/911" in sub_txt, \
+        f"promoted topic rows carry their alias + composite target: {sub_txt}"
+    assert "#912 — @shellchan/912" in sub_txt, f"both shell topics promote independently: {sub_txt}"
+    # enrolled forum: subscribed Beta promotes; unsubscribed Alpha nests with its target form
+    assert "betatopic" in sub_txt and "Beta topic — @forumgroup/502" in sub_txt, \
+        f"individually-subscribed topic promotes under the enrolled parent: {sub_txt}"
+    assert "#501 · Alpha topic" in sub_txt and "target -c @forumgroup/501" in sub_txt, \
+        f"unsubscribed cached topics nest with their target form: {sub_txt}"
+    assert "#502 ·" not in sub_txt, "a subscribed topic must NOT also nest under its parent"
 
-    out_als2 = io.StringIO()
-    with contextlib.redirect_stdout(out_als2):
-        rc_al2 = cli_mod.main(["telegram", "aliases", "--config", "config.toml"])
-    als2_txt = out_als2.getvalue()
-    assert "@shellchan" not in als2_txt and "(topic-only)" not in als2_txt, \
-        f"unscoped aliases must hide topic-only shells: {als2_txt}"
-    assert "shelltopic" in als2_txt and "shellchan/911" in als2_txt, \
-        f"subscribed topics stay listed with their parent targets: {als2_txt}"
+    # atomicity across kinds: an unknown spec (here a bare token that is neither channel nor sub)
+    # removes nothing at all — the enrolled channel and every subscription survive the failed run
+    err_mx = io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_mx):
+        rc_mx = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml",
+                              "--remove", "@forumgroup", "--remove", "ghosttoken"])
+    assert rc_mx == 2 and "nothing removed" in err_mx.getvalue(), (rc_mx, err_mx.getvalue())
+    assert any(r["tg_id"] == TG_FORUM for r in store.list_channels()), "channel must survive a failed mixed removal"
+    assert store.topic_sub(TG_FORUM, TB) is not None, "subscription must survive a failed mixed removal"
 
-    out_alsc = io.StringIO()
-    with contextlib.redirect_stdout(out_alsc):
-        rc_alc = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "@shellchan"])
-    alsc_txt = out_alsc.getvalue()
-    assert rc_alc == 0 and "(topic-only)" in alsc_txt and "shelltopic" in alsc_txt, (rc_alc, alsc_txt)
+    # topic-only removal under an ENROLLED parent: just the topic_subs row goes — its posts stay
+    out_rt = io.StringIO()
+    with contextlib.redirect_stdout(out_rt):
+        rc_rt = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "betatopic"])
+    rt_txt = out_rt.getvalue()
+    assert rc_rt == 0 and "Removed subscription betatopic (@forumgroup/502)" in rt_txt, (rc_rt, rt_txt)
+    assert "stay stored under @forumgroup" in rt_txt, rt_txt
+    assert store.topic_sub(TG_FORUM, TB) is None, "the topic_subs row must be gone"
+    n_beta = store.conn.execute(
+        "SELECT COUNT(*) FROM posts WHERE channel_tg_id = ? AND thread_id = ?", (TG_FORUM, TB)).fetchone()[0]
+    assert n_beta > 0, f"posts of an individually-subscribed topic stay under the enrolled parent: {n_beta}"
 
-    # cleanup: the shell row cascades its subscriptions away; betatopic goes too
-    store.remove_channel(TG_SHELL)
+    # shell cascade: removing one shell subscription while another remains keeps the shell; the LAST
+    # removal sweeps it away (its stored history cascades) and says so explicitly
+    out_sh1 = io.StringIO()
+    with contextlib.redirect_stdout(out_sh1):
+        rc_s1 = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "shelltopic"])
+    assert rc_s1 == 0 and "stay stored under @shellchan" in out_sh1.getvalue(), (rc_s1, out_sh1.getvalue())
+    assert any(r["tg_id"] == TG_SHELL for r in store.list_channels()), "a shell with subscriptions left must survive"
+    out_sh2 = io.StringIO()
+    with contextlib.redirect_stdout(out_sh2):
+        rc_s2 = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "shelltopic2"])
+    sh2_txt = out_sh2.getvalue()
+    assert rc_s2 == 0 and "Removed subscription shelltopic2 (@shellchan/912)" in sh2_txt, (rc_s2, sh2_txt)
+    assert "had no subscriptions left — removed too" in sh2_txt, sh2_txt
+    assert not any(r["tg_id"] == TG_SHELL for r in store.list_channels()), \
+        "a topic-only shell with no subscriptions must be swept away"
+
+    # fully-subscribed forum -> the nesting section says so instead of silently showing nothing
+    store.add_topic_sub(TG_FORUM, TA, "alphatopic")
+    store.add_topic_sub(TG_FORUM, TB, "betatopic2")   # Beta's sub went away with the CLI removal pin above
+    out_fs = io.StringIO()
+    with contextlib.redirect_stdout(out_fs):
+        rc_fs = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
+    assert rc_fs == 0 and "(all cached topics are individually subscribed" in out_fs.getvalue(), \
+        f"fully-subscribed forum must report it: {out_fs.getvalue()}"
+
+    # restore the fixture state for whatever runs next — direct cleanup, since every removal path
+    # (topic-post survival, shell sweep) was already pinned through the CLI above
+    store.remove_topic_sub(TG_FORUM, TA)
     store.remove_topic_sub(TG_FORUM, TB)
 
     # empty store -> honest notes pointing at subscribe, zero network (checked before any client work)
@@ -1910,11 +1919,12 @@ credentials = "empty_creds.toml"    # absent — nothing is fetched here; pinned
         assert rc == 0 and needle in out_e.getvalue(), (verb_argv, rc, out_e.getvalue())
     Path("emptycfg.toml").unlink()
 
-    # channels --remove: rejected spec deletes nothing
+    # subscriptions --remove with a composite naming a topic that is NOT individually subscribed ->
+    # clean rc-2 pointing at subscribe (or a plain whole-channel spec); nothing is removed
     err_rc = io.StringIO()
-    with contextlib.redirect_stderr(err_rc):
-        rc = cli_mod.main(["telegram", "channels", "--config", "config.toml", "--remove", f"{TG_FORUM}/{TA}"])
-    assert rc == 2 and "/topic suffix" in err_rc.getvalue(), (rc, err_rc.getvalue())
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_rc):
+        rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", f"{TG_FORUM}/{TA}"])
+    assert rc == 2 and "not an individually-subscribed topic" in err_rc.getvalue(), (rc, err_rc.getvalue())
     assert any(r["tg_id"] == TG_FORUM for r in store.list_channels()), "rejected removal must delete nothing"
 
 finally:
@@ -1926,9 +1936,10 @@ finally:
 
 print("PASS forum topics: stamping (batch + cross-run chains), non-forum/RPCError paths, topic digests"
       " in isolation, grouped whole-channel output (view+prompt section order), NULL-bucket-first rule,"
-      " view/summarize scoping, topics command, anchored composite refreshes (topic-watermark catch-up +"
-      " reply_to windows, bare-alias form), default-all shell enumeration, empty-store notes,"
-      " whole-group suffix rejections")
+      " view/summarize scoping, anchored composite refreshes (topic-watermark catch-up +"
+      " reply_to windows, bare-alias form), default-all shell enumeration, subscriptions listing + removal"
+      " (promoted topics, hidden shells, nested unsubscribed topics, topic-post survival under an enrolled"
+      " parent, shell cascade sweep, atomic cross-kind validation), empty-store notes")
 
 # ------------------------------------------------------ sender attribution ----
 from telethon.tl.functions.users import GetUsersRequest  # noqa: E402
@@ -2435,56 +2446,30 @@ cli_mod._fetch_phase = prev_phase_av
 print("PASS digest filenames: subscribed topics write <topic_alias>_<period>.md (own name, no infix);"
       " unsubscribed keep _t<id>; CLI composite/bare-alias summarize + skip gate + lenient errors (exit 1)")
 
-# -- `aliases` command: pure-DB listing of channels + subscriptions ----------------------
-out_al = io.StringIO()
-with contextlib.redirect_stdout(out_al):
-    rc_al = cli_mod.main(["telegram", "aliases", "--config", "config.toml"])
-al_txt = out_al.getvalue()
-assert rc_al == 0 and "ALIAS" in al_txt and "aliasview" in al_txt, (rc_al, al_txt[:300])
-assert "subs_feed" in al_txt and "TARGET" in al_txt and "aliasview/710" in al_txt, al_txt
-assert "beta_chat" in al_txt and "aliasview/711" in al_txt, al_txt
-assert any("without an alias yet" in ln and "subscribe" in ln for ln in al_txt.splitlines()), \
-    f"un-aliased channels need a subscribe-flavored hint: {al_txt}"
-# scoped listing validates all specs first (unknown -> exit 2) and shows only that channel's world
-out_as = io.StringIO()
-with contextlib.redirect_stdout(out_as):
-    rc_as = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "aliasview"])
-as_txt = out_as.getvalue()
-assert rc_as == 0 and "subs_feed" in as_txt and "tg5120" not in as_txt, (rc_as, as_txt)
-err_au = io.StringIO()
-with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_au):
-    rc_au = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "aliasview", "-c", "nosuchchan"])
-assert rc_au == 2 and "no such stored channel" in err_au.getvalue(), (rc_au, err_au.getvalue())
-# channel-level command: /TOPIC suffixes are rejected before any work
-err_ps = io.StringIO()
-with contextlib.redirect_stderr(err_ps):
-    rc_ps = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "aliasview/subs_feed"])
-assert rc_ps == 2 and ("whole channels" in err_ps.getvalue() or "/topic" in err_ps.getvalue()), (rc_ps, err_ps.getvalue())
-# --fill is gone outright: argparse rejects it with exit 2
-try:
-    cli_mod.main(["telegram", "aliases", "--config", "config.toml", "--fill"])
-    raise AssertionError("--fill must no longer exist")
-except SystemExit as exc:
-    assert exc.code == 2, exc.code
-print("PASS aliases listing: channels + subscription rows with targets, subscribe-flavored missing hint,"
-      " scoped validate-all-first, suffix rejection, --fill removed (argparse exit 2)")
-
-# -- channels listing keys on spec tokens: alias > @username fallback > tg<id> fallback ----
-out_ch = io.StringIO()
-with contextlib.redirect_stdout(out_ch):
-    rc_ch = cli_mod.main(["telegram", "channels", "--config", "config.toml"])
-ch_txt = out_ch.getvalue()
-ch_lines = ch_txt.splitlines()
-assert rc_ch == 0, rc_ch
-assert "ALIAS" in ch_lines[0] and "TITLE" not in ch_txt, (ch_lines[0], ch_txt[:200])
-firsts = {ln.split()[0] for ln in ch_lines[1:] if ln.strip()}
+# -- `subscriptions` listing in the manual-alias regime: token fallbacks + promoted topic rows ----
+out_sub2 = io.StringIO()
+with contextlib.redirect_stdout(out_sub2):
+    rc_sub2 = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
+sub2_txt = out_sub2.getvalue()
+sub2_lines = sub2_txt.splitlines()
+assert rc_sub2 == 0, (rc_sub2, sub2_txt[:300])
+assert "ALIAS" in sub2_lines[0] and "TITLE" in sub2_lines[0] and "LAST FETCH" in sub2_lines[0], sub2_lines[0]
+firsts = {ln.split()[0] for ln in sub2_lines[1:] if ln.strip() and not ln.startswith("    ")}
 assert "aliasview" in firsts, "aliased channel leads with its token"
 assert "@unfilledchan" in firsts, "username'd channel without a stored alias falls back to @username"
 assert "tg5120" in firsts, "never-named channel falls back to tg<id>"
-assert not any("without an alias" in ln for ln in ch_lines), "the fill-hint footer is gone"
-print("PASS channels listing: alias-keyed tokens (alias > @username > tg<id> fallbacks), no TITLE column, no hint footer")
+# individually-subscribed topics promote to their own rows with composite targets (rule 15 tokens)
+assert "subs_feed" in sub2_txt and "beta_chat" in sub2_txt, sub2_txt
+assert "aliasview/710" in sub2_txt and "aliasview/711" in sub2_txt, sub2_txt
+# orphan thread stamps (topics the live cache no longer knows) still nest under their channel
+assert any(ln.strip().startswith("#999") and "target -c aliasview/999" in ln for ln in sub2_lines), \
+    f"post-stamped topics without a cached enumeration row must stay visible: {sub2_txt}"
+# the old fill-hint footer is gone with the command — nothing nudges toward generated aliases anymore
+assert not any("without an alias" in ln for ln in sub2_lines), "no hint footer on the merged surface"
+print("PASS subscriptions listing (manual-alias regime): token fallbacks, promoted topic rows with composite targets,"
+      " orphan-stamp nesting under the parent, no fill-hint footer")
 
-# -- alias next to numeric id on every stdout surface (fetch/update lines, view/topics/remove) ---
+# -- alias next to numeric id on every stdout surface (fetch/update lines, view/subscriptions/remove) ---
 disp_resolve = fmod.resolve_channel
 disp_start = getattr(fmod, "start_client", None)
 dg._chat = man_boom  # re-arm the boom stub: any LLM call from a download must blow up loudly
@@ -2527,49 +2512,30 @@ with contextlib.redirect_stdout(out_dv):
     rc_dv = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", str(TG_ID)])
 assert rc_dv == 0 and f"tg{TG_ID} (nameless_group) (Nameless Group)" in out_dv.getvalue(), out_dv.getvalue()
 
-# topics headers: username-less forum gets its alias after the id paren; subscribed topics show it,
-# unsubscribed ones fall back to numeric-id targets in the example line
-TG_TF, TG_NF = 5160, 5161
+# subscriptions on a nameless forum with an individually-subscribed topic: the promoted row leads
+# with its own token and carries the composite target through the parent's stored alias (rule 15)
+TG_TF = 5160
 store.add_channel(TG_TF, None, "Nameless Forum")
 store.set_channel_alias(TG_TF, "nameless_forum")
 store.add_topic_sub(TG_TF, 901, "chat_one")
-store.add_channel(TG_NF, None, "Plain Group")
-store.set_channel_alias(TG_NF, "plain_group")
-topic_holder = {"client": ForumClient(topics=[
-    SimpleNamespace(id=901, title="Chat One", top_message=1, closed=False),
-    SimpleNamespace(id=902, title="Chat Two", top_message=2, closed=True),
-])}
-async def disp_start_client(settings_):
-    return topic_holder["client"]
-fmod.start_client = disp_start_client
-fmod.resolve_channel = make_fake_entity(TG_TF, title="Nameless Forum")  # forum-shaped (default)
 out_dt = io.StringIO()
 with contextlib.redirect_stdout(out_dt):
-    rc_dt = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", str(TG_TF)])
+    rc_dt = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
 t_txt = out_dt.getvalue()
-assert rc_dt == 0 and f"Nameless Forum ({TG_TF}) (nameless_forum) — 2 topic(s):" in t_txt, t_txt
-assert "-c nameless_forum/chat_one" in t_txt, f"example target must use the subscription alias: {t_txt}"
-
-topic_holder["client"] = ForumClient(rpc_error=True)  # any RPCError => not a forum
-fmod.resolve_channel = make_fake_entity(TG_NF, title="Plain Group", forum=False)
-err_dnf = io.StringIO()
-out_dn2 = io.StringIO()
-with contextlib.redirect_stdout(out_dn2), contextlib.redirect_stderr(err_dnf):
-    rc_dnf = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", str(TG_NF)])
-assert rc_dnf == 1 and f"Plain Group ({TG_NF}) (plain_group): not a forum" in out_dn2.getvalue(), \
-    (rc_dnf, out_dn2.getvalue(), err_dnf.getvalue())
+assert rc_dt == 0 and "chat_one" in t_txt and "#901 — nameless_forum/901" in t_txt, t_txt
+store.remove_channel(TG_TF)   # cascade the fixture sub away; later listings see no trace of it
 
 # remove confirmation carries the alias too — last, since it deletes TG_ID from the shared store
 out_dr = io.StringIO()
 with contextlib.redirect_stdout(out_dr):
-    rc_dr = cli_mod.main(["telegram", "channels", "--config", "config.toml", "--remove", str(TG_ID)])
+    rc_dr = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", str(TG_ID)])
 assert rc_dr == 0 and f"Removed tg{TG_ID} (nameless_group)" in out_dr.getvalue(), out_dr.getvalue()
 
 fmod.resolve_channel = disp_resolve
 dg._chat = real_chat_man
 if disp_start is not None:
     fmod.start_client = disp_start
-print("PASS alias-next-to-id stdout: stored aliases decorate fetch/update/view/topics/remove lines;"
+print("PASS alias-next-to-id stdout: stored aliases decorate fetch/update/view/subscriptions/remove lines;"
       " downloads assign nothing (zero LLM calls, no `aliases filled` segment); @username surfaces unchanged")
 
 # ------------------------------------------------ telegram subscribe (manual aliases) ----
@@ -2797,10 +2763,10 @@ finally:
     if real_sub_start is not None:
         fmod.start_client = real_sub_start
 
-# -- aliases listing shows the new channel + subscription rows -------------------------------
+# -- subscriptions listing shows the new channel + promoted topic rows -------------------------
 out_al = io.StringIO()
 with contextlib.redirect_stdout(out_al):
-    rc = cli_mod.main(["telegram", "aliases", "--config", "config.toml"])
+    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
 assert rc == 0 and "subnews" in out_al.getvalue(), (rc, out_al.getvalue())
 assert "subtopicone" in out_al.getvalue() and "#71" in out_al.getvalue(), out_al.getvalue()
 
@@ -3457,12 +3423,13 @@ credentials = "boards_creds.toml"    # absent — the board provider has no cred
 """)
 
 # argparse guards: bare namespace invocations still exit 2 (COMMAND required). `channels` is in the list
-# because the leaf was REPLACED by `subscriptions` — argparse rejects it as an invalid choice, exit 2.
-# view's old `-c` requirement is GONE with the kind-addressed restructure: -m/-s are two optional flags
-# argparse can't jointly require, so bare `board view` now parses and dies in the RUNTIME guard below
-# (ConfigError → rc 2) instead of in the parser. summarize still isn't pinned here (zero-selector
-# rejection + real runs are pinned end-to-end further down).
-for _argv in (["board"], ["board", "channels"]):
+# because that leaf was REPLACED by `subscriptions` — argparse rejects it as an invalid choice, exit 2.
+# `aliases` was REMOVED outright — its info lives in `board subscriptions`. view's old `-c` requirement
+# is GONE with the kind-addressed restructure: -m/-s are two optional flags argparse can't jointly
+# require, so bare `board view` now parses and dies in the RUNTIME guard below (ConfigError → rc 2)
+# instead of in the parser. summarize still isn't pinned here (zero-selector rejection + real runs are
+# pinned end-to-end further down).
+for _argv in (["board"], ["board", "channels"], ["board", "aliases"]):
     try:
         with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
             cli_mod.main(_argv)
@@ -3515,10 +3482,10 @@ finally:
     bmod.create_board_client = _orig_factory_u0
 assert rc_u0 == 0 and _update_touches == [] and err_u0.getvalue() == ""
 assert "No board subscriptions stored yet — nothing to update" in out_u0.getvalue()
-# `board aliases` on an empty database: honest note naming the add command WITH its token flag
+# `board subscriptions` on an empty database: honest note naming the add command WITH its token flag
 out_ae = io.StringIO()
 with contextlib.redirect_stdout(out_ae):
-    rc_ae = cli_mod.main(["board", "aliases", "--config", "boardcfg.toml"])
+    rc_ae = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
 assert rc_ae == 0 and "No board subscriptions stored yet" in out_ae.getvalue() and "-a <alias>" in out_ae.getvalue(), out_ae.getvalue()
 Path("boards_cli.db").unlink(missing_ok=True)
 
@@ -3544,12 +3511,11 @@ _rc_rows = rc_reader.list_board_channels()
 assert len(_rc_rows) == 1 and _rc_rows[0]["alias"] == "gnulinux" and _rc_rows[0]["post_count"] == 2
 rc_reader.close()
 
-# `board aliases` is the pure-DB token directory: alias + kind + pair target + post count, nothing generated
+# `board subscriptions` carries the same directory info on its header rows: alias + pair spec (+ post stats)
 out_al = io.StringIO()
 with contextlib.redirect_stdout(out_al):
-    rc_al = cli_mod.main(["board", "aliases", "--config", "boardcfg.toml"])
-assert rc_al == 0 and "gnulinux" in out_al.getvalue() and "series" in out_al.getvalue() \
-    and "s/GNULinux thread" in out_al.getvalue(), out_al.getvalue()
+    rc_al = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
+assert rc_al == 0 and "gnulinux" in out_al.getvalue() and "s/GNULinux thread" in out_al.getvalue(), out_al.getvalue()
 
 # re-subscribing an existing pair is a ZERO-NETWORK report: `-a` may be omitted or must match its stored token
 _report_touches: list[int] = []
@@ -3586,11 +3552,11 @@ _report_touches.clear()
 with contextlib.redirect_stdout(out_rw), contextlib.redirect_stderr(err_rw):
     rc_rw = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-s", "https://2ch.su/s/res/42.html"])
 assert rc_rw == 0 and _report_touches == [] and "already watched as watched_two" in out_rw.getvalue()   # URL form reaches the same watch
-# the directory now shows both kinds — watch targets carry their derived browser URL
+# both kinds now show on `board subscriptions` — the watch's thread lines carry their derived browser URL
 out_al2 = io.StringIO()
 with contextlib.redirect_stdout(out_al2):
-    rc_al2 = cli_mod.main(["board", "aliases", "--config", "boardcfg.toml"])
-assert rc_al2 == 0 and "watched_two" in out_al2.getvalue() and "watch" in out_al2.getvalue() \
+    rc_al2 = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
+assert rc_al2 == 0 and "watched_two" in out_al2.getvalue() \
     and bmod.thread_url("s", 42) in out_al2.getvalue(), out_al2.getvalue()
 
 # failure path: exit 1 + ERROR line; the engine rolled storage back exactly — nothing stored, other rows untouched
@@ -3806,7 +3772,7 @@ print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex tex
       " freeze-on-vanish / resume-and-refresh-on-reappear churn (+ grouped view over the churn state), dead-thread warn-and-skip vs strict propagation,"
       " subscribe engine rollback/zero-match store + CLI contract end-to-end (one entity per invocation, `-a` shape/holder/mismatch rc-2s zero-network,"
       " report paths for both kinds, cross-kind pair collisions rejected in both directions, client close lifecycle);"
-      " `board aliases` token directory (empty note; series pair targets + watch derived URLs);"
+      " `board subscriptions` doubling as the pure-DB directory (empty-store note; series pair spec on header rows, watch thread line carrying its derived URL);"
       " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
       " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + atomic removal cascade")
 

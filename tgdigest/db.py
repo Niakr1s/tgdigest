@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS idx_posts_channel_date ON posts(channel_tg_id, date);
 
 -- Forum-topic metadata for group chats ("channels with subchats"). Titles are cached here so
--- digests/view stay pure-DB; populated by fetch (thread stamping) and `tgdigest telegram topics`.
+-- digests/view stay pure-DB; populated by fetch-time enumeration/thread stamping and listed by
+-- `tgdigest telegram subscriptions` (every forum download refreshes the cache via _stamp_threads).
 CREATE TABLE IF NOT EXISTS topics (
     tg_id       INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
     topic_id    INTEGER NOT NULL,           -- the anchor iter_messages(reply_to=...) accepts
@@ -441,15 +442,17 @@ class Store:
         return self._conn.execute("SELECT * FROM topic_subs WHERE alias = ?", (alias,)).fetchone()
 
     def list_topic_subs(self) -> list[sqlite3.Row]:
-        """Inventory for listings/enumeration: each subscription with its parent channel's identity and
+        """Inventory for listings/enumeration: each subscription with its parent channel's identity,
         the cached topic title (NULL when the topic no longer appears in live enumeration — the stored
-        history stays digestible regardless)."""
+        history stays digestible regardless), its post count and latest post date. Extra columns feed
+        the `telegram subscriptions` listing; name-keyed access keeps every other caller untouched."""
         return self._conn.execute(
             """
             SELECT t.tg_id, t.topic_id, t.alias, t.added_at,
-                   c.username, c.title AS channel_title,
+                   c.username, c.title AS channel_title, c.whole_channel,
                    tp.title AS topic_title,
-                   (SELECT COUNT(*) FROM posts p WHERE p.channel_tg_id = t.tg_id AND p.thread_id = t.topic_id) AS post_count
+                   (SELECT COUNT(*) FROM posts p WHERE p.channel_tg_id = t.tg_id AND p.thread_id = t.topic_id) AS post_count,
+                   (SELECT MAX(p.date) FROM posts p WHERE p.channel_tg_id = t.tg_id AND p.thread_id = t.topic_id) AS latest_post
             FROM topic_subs t
             JOIN channels c ON c.tg_id = t.tg_id
             LEFT JOIN topics tp ON tp.tg_id = t.tg_id AND tp.topic_id = t.topic_id

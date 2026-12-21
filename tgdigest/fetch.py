@@ -68,23 +68,11 @@ def parse_channel_topic(spec: str) -> tuple[int | str, int | str | None]:
             raise ConfigError(
                 f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID or "
                 f"CHANNEL/TOPIC_ALIAS, where the topic part is a numeric id or an alias of "
-                f"[a-z0-9_] (2–40 chars); list a group's topics with `tgdigest telegram topics -c CHANNEL`"
+                f"[a-z0-9_] (2–40 chars); `tgdigest telegram subscriptions` lists a stored group's "
+                f"cached topics with their ids"
             )
         return chan_part, int(topic_part) if topic_part.isdigit() else tp
     return s, None
-
-
-def reject_topic_suffixes(specs: list[str], command: str) -> None:
-    """Whole-group commands (topic listing, alias listing, channel removal) refuse a `CHANNEL/TOPIC`
-    suffix. The download refreshes DO accept composites — they scope one topic via its anchor."""
-    for raw in specs:
-        s = str(raw).strip()
-        if "/" in s and not s.lower().startswith(_URL_PREFIXES):
-            raise ConfigError(
-                f"{command} works on whole channels — {raw!r} carries a /topic suffix. "
-                f"Topics are stored automatically with their channel; per-topic digests use "
-                f"`telegram summarize -c CHANNEL/TOPIC_ID`"
-            )
 
 
 def normalize_channel_spec(spec: int | str) -> int | str:
