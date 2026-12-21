@@ -160,13 +160,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # Thread index lives here (not in SCHEMA): on legacy databases the column is added by the
     # ALTERs above, so an index created earlier would reference a missing column. Idempotent.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts(channel_tg_id, thread_id)")
-    # Alias uniqueness lives here for the same reason (columns may not exist yet on legacy DBs).
-    # Partial unique indexes: NULL aliases never collide (SQLite treats them as distinct), and a
-    # channel alias is globally unique so `-c <alias>` resolves to exactly one channel. The topics
-    # index is a harmless orphan of the old LLM regime — topic aliases live in topic_subs now, with
-    # their own UNIQUE constraint; nothing writes or reads topics.alias anymore.
+    # Channel-alias uniqueness lives here for the same reason (the column may not exist yet on
+    # legacy DBs). Partial unique index: NULL aliases never collide (SQLite treats them as
+    # distinct), and a channel alias is globally unique so `-c <alias>` resolves to exactly one
+    # channel. The old topics.alias index of the LLM regime is NOT recreated — topic aliases live
+    # in topic_subs now, with their own UNIQUE constraint; legacy databases keep whatever orphan
+    # index they have (harmless, never dropped — see the Conventions' no-data-destruction rule).
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_alias ON channels(alias) WHERE alias IS NOT NULL")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_alias ON topics(tg_id, alias) WHERE alias IS NOT NULL")
     # One-shot migration into the manual-alias regime, guarded by topic_subs' absence: on a legacy
     # DB's first open under this version every auto-generated alias is wiped — channel aliases that
     # are not their own lowercased username go NULL (username-derived ones survive), and topics.alias
@@ -378,29 +378,21 @@ class Store:
         historical stamp, which simply matches no live topic anymore. thread_id has no FK to
         this table by design (topics come and go; stored posts must not be orphaned by that).
 
-        Topic aliases are carried over across the replace: they were generated once (LLM or
-        --fill) and enumeration must never erase them — a vanished topic takes its alias with it,
-        which is exactly right since the alias only ever resolves inside this channel.
+        The legacy `topics.alias` column stays NULL forever: topic spec aliases live in the durable
+        topic_subs store, so enumeration neither writes nor can erase them — a vanished topic keeps
+        its subscription (and stored history) intact.
         """
-        old_aliases = {
-            int(r["topic_id"]): r["alias"]
-            for r in self._conn.execute("SELECT topic_id, alias FROM topics WHERE tg_id = ?", (tg_id,))
-            if r["alias"] is not None
-        }
         self._conn.execute("DELETE FROM topics WHERE tg_id = ?", (tg_id,))
         self._conn.executemany(
-            "INSERT INTO topics (tg_id, topic_id, title, alias, top_message, closed, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                (tg_id, tid, title, old_aliases.get(tid), top, 1 if closed else 0, fetched_at)
-                for tid, title, top, closed, fetched_at in topics
-            ],
+            "INSERT INTO topics (tg_id, topic_id, title, top_message, closed, fetched_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [(tg_id, tid, title, top, 1 if closed else 0, fetched_at) for tid, title, top, closed, fetched_at in topics],
         )
         self._conn.commit()
 
     def list_topics(self, tg_id: int) -> list[sqlite3.Row]:
-        """Cached topic rows (topic_id, title, alias, top_message, closed, fetched_at), by id."""
+        """Cached topic rows (topic_id, title, top_message, closed, fetched_at), by id."""
         return self._conn.execute(
-            "SELECT topic_id, title, alias, top_message, closed, fetched_at FROM topics WHERE tg_id = ? ORDER BY topic_id",
+            "SELECT topic_id, title, top_message, closed, fetched_at FROM topics WHERE tg_id = ? ORDER BY topic_id",
             (tg_id,),
         ).fetchall()
 
@@ -409,27 +401,6 @@ class Store:
             "SELECT title FROM topics WHERE tg_id = ? AND topic_id = ?", (tg_id, topic_id),
         ).fetchone()
         return row["title"] if row else None
-
-    def topic_alias(self, tg_id: int, topic_id: int) -> str | None:
-        row = self._conn.execute(
-            "SELECT alias FROM topics WHERE tg_id = ? AND topic_id = ?", (tg_id, topic_id),
-        ).fetchone()
-        return row["alias"] if row else None
-
-    def topic_id_for_alias(self, tg_id: int, alias: str) -> int | None:
-        """Reverse lookup for `CHANNEL/TOPIC_ALIAS` specs — the numeric anchor inside one channel."""
-        row = self._conn.execute(
-            "SELECT topic_id FROM topics WHERE tg_id = ? AND alias = ?", (tg_id, alias),
-        ).fetchone()
-        return int(row["topic_id"]) if row else None
-
-    def set_topic_alias(self, tg_id: int, topic_id: int, alias: str | None) -> None:
-        """LEGACY (LLM regime): assign/clear a cached topic's spec alias. Dead code path — kept only
-        so nothing that still imports it breaks mid-migration; new aliases live in topic_subs below."""
-        self._conn.execute(
-            "UPDATE topics SET alias = ? WHERE tg_id = ? AND topic_id = ?", (alias, tg_id, topic_id),
-        )
-        self._conn.commit()
 
     def topic_post_counts(self, tg_id: int) -> dict[int, int]:
         """Stored-post count per thread stamp for one channel ({topic_id: n})."""

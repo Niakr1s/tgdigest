@@ -417,9 +417,13 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
                 thread_id: int | None, period: Period, *, merged: bool = False) -> Path:
     """Resolve one scope's digest file path — the alias contract (rules 9/15).
 
-    Shared by the writer below and the CLI's skip-if-exists gate so both always agree on names:
-    channel part is the stored alias when present (bare username / tg<id> fallback), topic infix
-    prefers the topic alias (`_t<topicid>` otherwise). All parts resolve from DB state at call time.
+    Shared by the writer below and the CLI's skip-if-exists gate so both always agree on names.
+    All parts resolve from DB state at call time:
+
+    - channel part: the stored alias when present, else bare username / `tg<id>` fallback;
+    - topic part: an individually-subscribed forum topic (a row in topic_subs) writes under its
+      OWN name — `<topic_alias>_<period>.md`, the board-watch contract, no infix at all. Any other
+      topic scope keeps the `_t<topic_id>` infix so two topics of one channel never collide.
 
     Daily digests live in a per-period subdirectory of out/ — `out/<period.label>/<name>.md`;
     split-mode labels are plain dates, so that reads as one folder per day. Filenames keep the
@@ -430,11 +434,15 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
     covers is stated in the header (rule 6).
     """
     base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
-    topic_infix = ""
+    suffix = "merged" if merged else period.label
     if thread_id is not None:
-        talias = store.topic_alias(tg_id, thread_id)
-        topic_infix = f"_t{talias}" if talias else f"_t{thread_id}"
-    name = f"{base}{topic_infix}_{'merged' if merged else period.label}.md"
+        sub = store.topic_sub(tg_id, thread_id)
+        if sub is not None:  # subscribed topic: its own alias IS the filename (board-watch contract)
+            name = f"{sub['alias']}_{suffix}.md"
+        else:
+            name = f"{base}_t{thread_id}_{suffix}.md"
+    else:
+        name = f"{base}_{suffix}.md"
     directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
     return directory / name
 
@@ -454,13 +462,15 @@ def summarize_channel(
     """Write a Markdown digest of one channel's posts within `period`.
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
-    "general" posts stay out), and the file gains a `_t<topic>` infix so two topics of the
-    same channel never collide. Message ids are unique group-wide, so bare citation refs
-    (`(#123)`) locate entries inside topic digests too.
+    "general" posts stay out). If the topic is individually subscribed (a topic_subs row), its
+    file carries the topic alias as its OWN name — `<topic_alias>_<period>.md`; otherwise the
+    channel-anchored `_t<topic_id>` infix keeps two topics of one channel from colliding. Message
+    ids are unique group-wide, so bare citation refs (`(#123)`) locate entries inside topic
+    digests too.
 
-    The file name follows the alias contract: `<channel_alias>[_t<topic_alias>]_<period>.md`,
-    where each part falls back to what it always used — bare username/tg<id> for channels without
-    an alias, numeric topic id for topics without one (both resolved from DB state at write time).
+    The file name follows the alias contract: `<channel_alias>_<period>.md` (or the subscribed
+    topic's own `<topic_alias>_<period>.md`), where the channel part falls back to bare
+    username/tg<id> when it has no stored alias — resolved from DB state at write time.
 
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
     grouped by topic — NULL bucket first, then topics ordered by earliest post — and tell the
@@ -472,9 +482,9 @@ def summarize_channel(
     deterministic: contents depend only on period + DB state, never on which ids the model cited.
 
     `merged=True` (the `--merged` CLI mode) writes under the fixed rolling name
-    `<channel_alias>[_t<topic>]_merged.md` instead of a period label: one artifact per scope with no
-    date in its name, governed by the same skip-if-exists/`-f` contract as daily files. Which window
-    it covers is stated in its `- Period:` header line. Returns the written path (None on an empty
+    `<scope>_merged.md` instead of a period label: one artifact per scope with no date in its
+    name, governed by the same skip-if-exists/`-f` contract as daily files. Which window it
+    covers is stated in its `- Period:` header line. Returns the written path (None on an empty
     period) either way.
     """
     label = f"@{username}" if username else f"tg{tg_id}"

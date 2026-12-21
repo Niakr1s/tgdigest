@@ -128,7 +128,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_time_selectors(summarize)
     summarize.add_argument(
         "--merged", action="store_true",
-        help="write ONE rolling digest per scope as <channel_alias>[_t<topic>]_merged.md instead of "
+        help="write ONE rolling digest per scope as <scope>_merged.md instead of "
              "one file per day (selection must be contiguous; fixed name with no date — the header "
              "shows which window it covers, and -f refreshes an existing one)",
     )
@@ -140,15 +140,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     al = tg_sub.add_parser(
         "aliases", parents=[cfg],
-        help="list stored channels/topics with their spec aliases; --fill generates the missing ones "
-             "with the local LLM (username'd channels always get their username as alias)",
-    )
-    al.add_argument(
-        "--fill", action="store_true",
-        help="generate missing aliases via one batched LLM call, then list. Deterministic parts "
-             "(channel = its username) need no LLM; generated names are validated in code and must "
-             "not duplicate stored usernames/titles/aliases. Unreachable LLM is a clean error — "
-             "what was already filled stays filled",
+        help="list stored channels and individually-subscribed topics with their spec aliases "
+             "(pure DB — aliases are user-chosen at subscribe time, never generated)",
     )
     al.add_argument(
         "-c", "--channel", action="append", metavar="SPEC", dest="specs",
@@ -369,24 +362,17 @@ def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> 
         latest = _fmt_ts(r["latest_post"])
         fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
         print(f"{token(r):<{name_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
-    missing = sum(1 for r in rows if not r["alias"])
-    if missing:
-        print(f"\n{missing} channel(s) without an alias — generate with `tgdigest telegram aliases --fill`.")
     return 0
 
 
-def _cmd_aliases(settings: Settings, store: Store, specs: list[str] | None = None, *, fill: bool = False) -> int:
-    """`aliases`: pure-DB listing of stored channels/topics and their spec aliases.
+def _cmd_aliases(settings: Settings, store: Store, specs: list[str] | None = None) -> int:
+    """`aliases`: pure-DB listing of stored channels and individually-subscribed topics.
 
-    `--fill` generates the missing ones first — deterministic username aliases (no LLM needed)
-    plus one batched LLM call for title-derived names. Every spec is validated before anything
-    happens (unknown → exit 2, nothing filled), like `channels --remove`. An unreachable LLM is
-    a clean error with exit 2; whatever was already filled stays filled and the listing still
-    shows the current state.
+    Aliases are user-chosen (`--alias` at subscribe time); nothing is generated anymore, so this
+    command never touches the network or the LLM. Specs are still validated before anything happens
+    (unknown → exit 2), like `channels --remove`.
     """
-    from .aliases import fill_missing
-
-    scoped: list[int] | None = None
+    scoped: set[int] | None = None
     if specs:
         reject_topic_suffixes(specs, "aliases")  # channel-level command; topics are listed, not targeted
         by_id, by_user, by_alias = _snapshot(store)
@@ -398,43 +384,21 @@ def _cmd_aliases(settings: Settings, store: Store, specs: list[str] | None = Non
                 unknown.append(str(raw).strip())
             else:
                 ids.append(int(row["tg_id"]))
-        if unknown:  # validate all first — a partial scope fills nothing at all
+        if unknown:  # validate all first — a partial scope lists nothing at all
             raise ConfigError(
                 f"no such stored channel(s): {', '.join(sorted(set(unknown)))} — "
                 "(see `tgdigest telegram channels` for what is stored)"
             )
-        scoped = ids
+        scoped = set(ids)
 
-    llm_error: str | None = None
-    if fill:
-        report = fill_missing(store, settings, scoped)
-        parts = []
-        if report.channels_filled:
-            parts.append(f"{report.channels_filled} channel alias(es)")
-        if report.topics_filled:
-            parts.append(f"{report.topics_filled} topic alias(es)")
-        if report.evicted:
-            parts.append(f"{report.evicted} evicted for their username owner")
-        if report.invalid:
-            parts.append(f"{report.invalid} invalid (warnings above — re-run to retry)")
-        if parts:
-            print("Filled: " + ", ".join(parts))
-        elif not report.llm_error:
-            print("Nothing to fill — every stored entity already has an alias.")
-        llm_error = report.llm_error
-
-    # read AFTER any fill so the listing shows the new state (pass 1 may have repaired aliases too)
     rows = store.list_channels()
-    _print_alias_listing(store, rows if scoped is None else [r for r in rows if int(r["tg_id"]) in set(scoped)])
-    if llm_error:
-        print(f"error: LLM unavailable for the generated part of this fill — {llm_error}", file=sys.stderr)
-        return 2
+    _print_alias_listing(store, rows if scoped is None else [r for r in rows if int(r["tg_id"]) in scoped], scoped)
     return 0
 
 
-def _print_alias_listing(store: Store, rows: list) -> None:
-    """Pure-DB alias listing: one row per channel (identity + alias + title), then each forum
-    group's topics with the `CHANNEL/TOPIC_ALIAS` suffix they can be targeted with."""
+def _print_alias_listing(store: Store, rows: list, scoped: set[int] | None = None) -> None:
+    """Pure-DB alias listing: one row per channel (identity + alias + title), then every
+    individually-subscribed topic with the tokens it can be targeted with."""
     if not rows:
         print("No channels stored yet. Add one with e.g.:  tgdigest telegram fetch --channel some_channel")
         return
@@ -452,21 +416,19 @@ def _print_alias_listing(store: Store, rows: list) -> None:
             missing += 1
         print(f"{ident(r):<{name_w}} {alias:<{alias_w}} {(r['title'] or '')[:48]}")
 
-    for r in rows:
-        tg = int(r["tg_id"])
-        trows = store.list_topics(tg)
-        if not trows:
-            continue
-        print(f"\n{ident(r)} — topics (target one with -c CHANNEL/TOPIC_ALIAS):")
-        tw = max(max(len(str(t["alias"] or "—")) for t in trows), 5) + 2
-        for t in trows:
-            alias = str(t["alias"]) if t["alias"] else "—"
-            if not t["alias"]:
-                missing += 1
-            print(f"  {alias:<{tw}}{(t['title'] or '')[:60]}  #{t['topic_id']}")
+    subs = [s for s in store.list_topic_subs() if scoped is None or int(s["tg_id"]) in scoped]
+    if subs:
+        by_tg = {int(r["tg_id"]): r for r in rows}
+        aw = max(max(len(str(s["alias"])) for s in subs), 5) + 2
+        print(f"\n{'TOPIC ALIAS':<{aw}} TARGET")
+        for s in subs:
+            parent = by_tg[int(s["tg_id"])]
+            title = (s["topic_title"] or f"#{int(s['topic_id'])}")[:48]
+            target = f"{parent['alias'] or parent['username'] or int(s['tg_id'])}/{int(s['topic_id'])}"
+            print(f"  {str(s['alias']):<{aw}}{target} — {title} ({int(s['post_count'])} post(s))")
 
     if missing:
-        print(f"\n{missing} entit(y/ies) without an alias — generate with `tgdigest telegram aliases --fill`.")
+        print(f"\n{missing} channel(s) without an alias yet — assign one with `tgdigest telegram subscribe -c <spec> -a <alias>`.")
 
 
 def _with_limit(settings: Settings, limit: int | None) -> Settings:
@@ -511,10 +473,14 @@ async def _list_topics_async(settings: Settings, store: Store, specs: list[int |
                 continue
 
             counts = store.topic_post_counts(int(entity.id))
-            # cached topic aliases (if any) make the listing actionable without a separate lookup
-            talias = {int(t["topic_id"]): t["alias"] for t in store.list_topics(int(entity.id))}
+            # individually-subscribed topics carry their spec alias — shown so the listing is
+            # actionable without a separate lookup (cached-but-unsubscribed topics have none)
+            talias = {
+                int(s["topic_id"]): str(s["alias"])
+                for s in store.list_topic_subs() if int(s["tg_id"]) == int(entity.id)
+            }
             width = max((len(str(t.id)) for t in topics), default=1) + 2
-            alias_w = max(max(len(str(a or "—")) for a in talias.values()), 5) + 2
+            alias_w = max(max((len(str(a)) for a in talias.values()), default=5), 5) + 2
             print(f"{name} ({entity.id}){asuffix} — {len(topics)} topic(s):")
             for t in sorted(topics, key=lambda t: int(t.id)):
                 closed = " [closed]" if getattr(t, "closed", False) else ""
@@ -523,11 +489,11 @@ async def _list_topics_async(settings: Settings, store: Store, specs: list[int |
                 print(f"  {str(t.id):<{width}}{a:<{alias_w}}{(t.title or '')[:60]}{closed} — {n} stored post(s)")
             if topics:
                 # example points at a real target: busiest topic first (ties -> lowest id), not enumeration order.
-                # Prefer the alias forms (rule 15); fall back to ids for entities without one yet.
+                # Prefer the subscription alias form; fall back to numeric ids for unsubscribed topics.
                 chan_tok = store.channel_alias(int(entity.id)) or getattr(entity, "username", None) or str(entity.id)
                 example = min(topics, key=lambda t: (-counts.get(int(t.id), 0), int(t.id)))
                 topic_tok = talias.get(int(example.id)) or str(example.id)
-                print(f"  digest one with: telegram summarize/view -c CHANNEL/TOPIC_ALIAS, e.g. -c {chan_tok}/{topic_tok}")
+                print(f"  digest one with: telegram summarize/view -c CHANNEL/TOPIC, e.g. -c {chan_tok}/{topic_tok}")
     finally:
         await client.disconnect()
     return 1 if failures else 0
@@ -573,9 +539,11 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
 
     by_id, by_user, by_alias = _snapshot(store)
     # keyed by (tg_id, topic id) so `-c chan/5 -c chan/109` shows two scopes of one group;
-    # values are channel rows, insertion order preserved for output order. Topic slots may arrive
-    # as numeric ids or aliases — aliases resolve to their numeric anchor here (unknown alias is
-    # a clean error like an unknown channel, raised before any output).
+    # values are channel rows, insertion order preserved for output order. Topic slots arrive as
+    # numeric ids or subscription aliases — the latter resolve through topic_subs here (unknown or
+    # misattributed alias is a clean error like an unknown channel, raised before any output). A
+    # bare token that matches no channel may be a subscribed topic alias on its own: the Telegram
+    # alias pool is globally unique, so it can never be ambiguous.
     targets: dict[tuple[int, int | None], object] = {}
     unknown: list[str] = []
     bad_topics: list[str] = []
@@ -584,6 +552,12 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         spec = normalize_channel_spec(chan_part)
         row = _resolve_row(spec, by_id, by_user, by_alias)
         if row is None:
+            if tslot is None and isinstance(spec, str):
+                sub = store.topic_sub_by_alias(spec.strip().lstrip("@").lower())
+                if sub is not None:  # bare topic-alias spec — its channel row comes from the id map
+                    owner = by_id.get(int(sub["tg_id"]))
+                    targets.setdefault((int(sub["tg_id"]), int(sub["topic_id"])), owner)
+                    continue
             unknown.append(str(raw).strip())
             continue
         tg = int(row["tg_id"])
@@ -592,9 +566,9 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             if isinstance(tslot, int):
                 tid = tslot  # numeric topic ids need no existence check (empty scope just prints a note)
             else:
-                tid = store.topic_id_for_alias(tg, tslot)
+                tid, err = _topic_anchor(store, tg, tslot, by_id)
                 if tid is None:
-                    bad_topics.append(f"{raw.strip()} — no topic with alias {tslot!r} in that channel")
+                    bad_topics.append(f"{raw.strip()} — {err}")
                     continue
         targets.setdefault((tg, tid), row)
     if unknown or bad_topics:
@@ -604,7 +578,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         problems.extend(bad_topics)
         raise ConfigError(
             f"{'; '.join(problems)} — nothing shown. "
-            "Import one first with `tgdigest telegram fetch -c <spec>`; topic aliases come from `tgdigest telegram topics -c CHANNEL`"
+            "Add one first with `tgdigest telegram subscribe -c <spec> -a <alias>`; topic aliases come from `tgdigest telegram topics -c CHANNEL`"
         )
 
     for (tg_id, tid), row in targets.items():
@@ -719,6 +693,27 @@ def _resolve_row(spec, by_id: dict, by_user: dict, by_alias: dict):
     return by_alias.get(s)
 
 
+def _topic_anchor(store: Store, tg_id: int, alias: str, by_id: dict) -> tuple[int | None, str | None]:
+    """Resolve a composite spec's `<channel>/<topic_alias>` slot against the topic_subs store.
+
+    Topic aliases are globally unique within the Telegram namespace (channels ∪ subscribed topics),
+    so a mismatched channel part is an honest error naming the owner rather than a silent not-found.
+    Returns (numeric anchor | None, human-readable error | None).
+    """
+    sub = store.topic_sub_by_alias(alias)
+    if sub is None:
+        return None, (
+            f"no individually-subscribed topic with alias {alias!r} — subscribe one with "
+            f"`tgdigest telegram subscribe -t <CHANNEL>/<topic_id> -a <alias>`"
+        )
+    owner = int(sub["tg_id"])
+    if owner != tg_id:
+        row = by_id.get(owner)
+        label = f"@{row['username']}" if row is not None and row["username"] else f"id {owner}"
+        return None, f"topic alias {alias!r} belongs to {label}, not this channel"
+    return int(sub["topic_id"]), None
+
+
 def _stored_targets(store: Store, specs: list[str]) -> tuple[list[int | str], list[str]]:
     """Resolve channel specs against stored rows for network use.
 
@@ -749,23 +744,27 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     Every time selector contributes days to one union; by default each selected day gets its own
     digest (chronological), and `--merged` collapses a contiguous selection into ONE rolling digest
-    per scope under the fixed name `<channel_alias>[_t<topic>]_merged.md` — one artifact with no date
-    in its name, governed by exactly the same skip-if-exists/`-f` contract as daily files. Which
-    window it covers is stated in its header.
+    per scope under the fixed name `<scope>_merged.md` — one artifact with no date in its name,
+    governed by exactly the same skip-if-exists/`-f` contract as daily files. Which window it covers
+    is stated in its header.
     A scope whose output file already exists is skipped outright for that period — no fetch, no LLM
     call — unless `-f`/`--force` asks for regeneration: an existing digest is a user artifact (rule
-    9). A channel enters the catch-up queue only while *some* period still has a missing file for
-    it; one successful uncapped catch-up then guarantees complete stored data for every selected
-    day (message ids are monotonic). A channel whose refresh fails (or that was never reachable) is
-    skipped — summarizing partial data would be misleading.
+    9). A channel enters the catch-up queue only while *some* of its scopes still has a missing file
+    for *some* selected period; one successful uncapped catch-up then guarantees complete stored data
+    for every selected day (message ids are monotonic). A channel whose refresh fails (or that was
+    never reachable) is skipped — summarizing partial data would be misleading.
 
     Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS` suffix to digest a single forum topic
-    (thread-filtered); targets dedupe on (channel, resolved topic id), so the same group can be
-    digested whole and per-topic in one run. Channel specs accept stored aliases too (rule 15) —
-    resolved after username/numeric forms. Refreshing is always channel-level — one catch-up
-    covers every spec of that group. Whole-channel digests of forum-shaped data get a
+    (thread-filtered); the alias form resolves through the durable topic_subs store, and a bare
+    token that matches no channel may be a subscribed topic alias on its own (the Telegram alias
+    pool is globally unique — never ambiguous). Targets dedupe on (channel, resolved topic id), so
+    the same group can be digested whole and per-topic in one run. Channel specs accept stored
+    aliases too (rule 15) — resolved after username/numeric forms. Refreshing is always channel-level
+    — one catch-up covers every spec of that group. Whole-channel digests of forum-shaped data get a
     topic-grouped prompt (see summarize_channel); there is deliberately no `chan/general`
-    pseudo-spec: NULL-thread posts only appear here, as the leading "No topic" section.
+    pseudo-spec: NULL-thread posts only appear here, as the leading "No topic" section. With no
+    specs at all, EVERY stored scope is digested: enrolled whole channels plus each individually
+    subscribed topic — topic-only shells contribute their topics but are never pulled whole.
     """
     from .digest import output_path, summarize_channel
 
@@ -781,50 +780,67 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     by_id, by_user, by_alias = _snapshot(store)
 
     # Scopes whose digest file already exists are skipped outright for that period — no fetch, no LLM
-    # call — unless -f. A channel stays in the queue while ANY selected period still lacks its file
-    # (multi-day backfill digests only the missing days). Topic slots that cannot resolve yet (an
-    # alias this very run's catch-up may assign) stay in the work set; the post-refresh loop re-checks
-    # existence before writing anyway. Under `--merged` the same gate checks the scope's fixed
-    # `_merged.md` rolling file instead of a period-dated one.
+    # call — unless -f. A channel stays in the catch-up queue while ANY of its scopes still lacks a
+    # file for ANY selected period (multi-day backfill digests only the missing days). Topic alias
+    # slots resolve against topic_subs here and again after refresh; both agree because subscriptions
+    # are durable rows that nothing in a fetch run can create or change. Under `--merged` the same
+    # gate checks each scope's fixed `_merged.md` rolling file instead of period-dated ones.
     to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
     refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
+
+    def queue_channel(row, tid: int | None) -> None:
+        """Skip-gate one scope; enqueue its channel for catch-up while anything is missing."""
+        tg_id = int(row["tg_id"])
+        if not force and all(
+            output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
+            for pe in periods
+        ):
+            return              # every selected day already digested — this scope needs no work
+        if tg_id in refresh_targets:
+            return              # one catch-up per channel covers all of its scopes
+        refresh_targets.add(tg_id)
+        # Hand the fetch phase something Telethon can resolve live (username/peer id), never an
+        # alias string — aliases are a database-side spec surface only. Topic scopes ride their
+        # parent's whole-channel catch-up: stored thread stamps scope them at digest time.
+        to_fetch.append(row["username"] or tg_id)
+
     if explicit_specs:
-        queued: set[int] = set()  # one catch-up per channel covers all of its topic specs
         for (_chan, tslot), spec in zip(parsed, explicit_specs):
             row = _resolve_row(spec, by_id, by_user, by_alias)
-            tg_id = int(row["tg_id"]) if row is not None else None
-            # Unknown channels are never auto-imported — the digest loop reports them with a hint.
-            if row is None:
-                continue
             tid: int | None = None
-            definite = True       # can the output file be resolved from current DB state?
-            if tslot is not None:
+            broken = False
+            if row is None:
+                # Unknown channels are never auto-imported (the digest loop reports them with a
+                # hint), but a bare token may still be a subscribed topic alias — queue the parent
+                # channel for catch-up exactly like the composite form does below.
+                sub = (
+                    store.topic_sub_by_alias(str(spec).strip().lstrip("@").lower())
+                    if tslot is None and isinstance(spec, str) else None
+                )
+                owner = by_id.get(int(sub["tg_id"])) if sub is not None else None
+                if owner is None:
+                    continue
+                row = owner
+                tid = int(sub["topic_id"])
+            elif tslot is not None:
                 if isinstance(tslot, int):
                     tid = tslot  # numeric ids pass through unvalidated (as in the digest loop)
                 else:
-                    tid = store.topic_id_for_alias(tg_id, tslot)
-                    definite = tid is not None  # unresolved alias -> defer to post-refresh resolution
-            if definite and not force:
-                if all(output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
-                       for pe in periods):
-                    continue      # every selected day already digested — exclude the scope from all work
-            if tg_id in queued:
-                continue
-            queued.add(tg_id)
-            # Hand the fetch phase something Telethon can resolve live (username/peer id),
-            # never an alias string — aliases are a database-side spec surface only.
-            to_fetch.append(row["username"] or tg_id)  # uncapped catch-up for every scope that will digest
-            refresh_targets.add(tg_id)
+                    tid, _err = _topic_anchor(store, int(row["tg_id"]), tslot, by_id)
+                    broken = tid is None  # the digest loop re-resolves and reports it with exit-1 leniency
+            if not broken:
+                queue_channel(row, tid)
     else:
+        # Default: every stored scope — enrolled whole channels plus each individually-subscribed
+        # topic. Topic-only shells (whole_channel=0) contribute only their topics, never a
+        # whole-channel pull; one catch-up per parent channel covers all of its scopes.
         for r in by_id.values():
-            tg_id = int(r["tg_id"])
-            if not force and all(
-                output_path(settings, store, tg_id, r["username"], None, pe, merged=merged).exists()
-                for pe in periods
-            ):
-                continue          # every selected day already digested — nothing to fetch or regenerate
-            to_fetch.append(r["username"] or r["tg_id"])
-            refresh_targets.add(int(r["tg_id"]))
+            if r["whole_channel"]:
+                queue_channel(r, None)
+        for s in store.list_topic_subs():
+            owner = by_id.get(int(s["tg_id"]))  # FK-backed: the parent always exists
+            if owner is not None:
+                queue_channel(owner, int(s["topic_id"]))
 
     refreshed_ids: set[int] = set()
     if to_fetch:
@@ -840,9 +856,9 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 file=sys.stderr,
             )
 
-    # Re-read the DB after any refresh and resolve final targets: (tg_id, resolved topic id) -> row.
-    # Topic aliases are resolved here (not at parse time) so topics enumerated — and aliased — by
-    # this very run's catch-up are reachable in the same invocation.
+    # Re-read the DB after any refresh (channel metadata can change during a fetch) and resolve the
+    # final targets: (tg_id, resolved topic id) -> row. Topic alias slots re-resolve through the same
+    # durable topic_subs store the queue side used — subscriptions never appear or vanish mid-run.
     by_id2, by_user2, by_alias2 = _snapshot(store)
     targets: list[tuple[int, int | None, object]] = []  # order preserved; deduped by scope
     seen_scopes: set[tuple[int, int | None]] = set()
@@ -859,11 +875,20 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         for (chan_spec, tslot), spec in zip(parsed, explicit_specs):
             row = _resolve_row(spec, by_id2, by_user2, by_alias2)
             if row is None:
+                # A bare token that matches no channel may still be a subscribed topic alias.
+                sub = (
+                    store.topic_sub_by_alias(str(spec).strip().lstrip("@").lower())
+                    if tslot is None and isinstance(spec, str) else None
+                )
+                owner = by_id2.get(int(sub["tg_id"])) if sub is not None else None
+                if owner is not None:
+                    add_target((int(sub["tg_id"]), int(sub["topic_id"])), owner)
+                    continue
                 failures += 1  # unknown target counts as a failure → exit 1 like any other skip
                 spec_label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
                 print(
                     f"ERROR {spec_label}: not in the database — skipping. "
-                    f"Import it first with `tgdigest telegram fetch -c {chan_spec}`",
+                    f"Subscribe it first with `tgdigest telegram subscribe -c {chan_spec} -a <alias>`",
                     file=sys.stderr,
                 )
                 continue
@@ -873,25 +898,29 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 if isinstance(tslot, int):
                     tid = tslot  # numeric ids pass through unvalidated (as before) — empty scope prints a note
                 else:
-                    tid = store.topic_id_for_alias(tg, tslot)
+                    tid, err = _topic_anchor(store, tg, tslot, by_id2)
                     if tid is None:
                         failures += 1
-                        print(
-                            f"ERROR {chan_spec}: no topic with alias {tslot!r} in that channel — skipping "
-                            f"(list topics and their aliases with `tgdigest telegram topics -c {chan_spec}`)",
-                            file=sys.stderr,
-                        )
+                        print(f"ERROR {chan_spec}: {err} — skipping", file=sys.stderr)
                         continue
             add_target((tg, tid), row)
     else:
+        # Default enumeration mirrors the queue side: enrolled whole channels first (stored order),
+        # then every individually-subscribed topic scope. Shells contribute only their topics.
         for row in by_id2.values():
-            add_target((int(row["tg_id"]), None), row)
+            if row["whole_channel"]:
+                add_target((int(row["tg_id"]), None), row)
+        for s in store.list_topic_subs():
+            owner = by_id2.get(int(s["tg_id"]))  # FK-backed: the parent always exists
+            if owner is not None:
+                add_target((int(s["tg_id"]), int(s["topic_id"])), owner)
 
     for period in periods:  # chronological; split mode yields one period per selected day
         for tg_id, tid, row in targets:
-            # Existence gate again at write time: covers scopes deferred at queueing (topic alias assigned
-            # by this very run's catch-up), so a default run never overwrites anything without -f —
-            # the rolling `_merged.md` name gates exactly like a period-dated one.
+            # Existence gate again at write time, per period: a channel enters catch-up when ANY of
+            # its scopes misses ANY period, so each scope's own file still gets its individual check —
+            # a default run never overwrites anything without -f, and the rolling `_merged.md` name
+            # gates exactly like a period-dated one.
             if not force:
                 existing = output_path(settings, store, tg_id, row["username"], tid, period, merged=merged)
                 if existing.exists():
@@ -1400,9 +1429,7 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
             return _cmd_topics(settings, store, specs)
 
         if args.command == "aliases":
-            return _cmd_aliases(
-                settings, store, getattr(args, "specs", None), fill=getattr(args, "fill", False)
-            )
+            return _cmd_aliases(settings, store, getattr(args, "specs", None))
 
         if args.command == "fetch":
             reject_topic_suffixes(getattr(args, "channel", None) or [], "fetch")  # window import is whole-channel

@@ -2067,204 +2067,85 @@ assert amod.username_alias(None) is None and amod.username_alias("") is None
 assert amod.username_alias("bad-name") is None, "unexpected shapes are refused, never mangled"
 print("PASS alias charset: [a-z0-9_] 2–40 enforced; username->alias sanitization refuses garbage")
 
-# -- legacy DB migration: alias columns + partial unique indexes ----------------------
+# -- manual-alias regime: legacy migration wipe + topic_subs store -------------------------
 legacy_a = Path("legacy_aliases.db")
 la = sqlite3.connect(str(legacy_a))
 la.executescript("""
-CREATE TABLE channels (tg_id INTEGER PRIMARY KEY, username TEXT, title TEXT, added_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE channels (tg_id INTEGER PRIMARY KEY, username TEXT, title TEXT, last_fetched_at TEXT, alias TEXT,
+                       added_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE posts (id INTEGER PRIMARY KEY, channel_tg_id INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
                     message_id INTEGER NOT NULL, date TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', raw_json TEXT,
                     UNIQUE(channel_tg_id, message_id));
-CREATE TABLE topics (tg_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, title TEXT, top_message INTEGER,
+CREATE TABLE topics (tg_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, title TEXT, alias TEXT, top_message INTEGER,
                      closed INTEGER NOT NULL DEFAULT 0, fetched_at TEXT, PRIMARY KEY (tg_id, topic_id));
-INSERT INTO channels (tg_id, username) VALUES (11, 'legacyalias'), (12, NULL);
+INSERT INTO channels (tg_id, username, alias) VALUES
+    (11, 'legacyalias', 'legacyalias'),   -- username-derived -> survives the wipe
+    (12, NULL, 'generated_old');          -- LLM-generated -> wiped to NULL
+INSERT INTO topics (tg_id, topic_id, title, alias) VALUES (11, 501, 'Old topic', 'subs_feed');
 """)
 la.commit(); la.close()
-s_al = Store(legacy_a)  # opening runs SCHEMA + _migrate: ALTERs add alias where it is missing
-assert "alias" in s_al.list_channels()[0].keys(), "_migrate must add channels.alias to legacy DBs"
-s_al.replace_topics(11, [(501, "Old topic", None, False, "2026-12-15T00:00:00+00:00")])
-assert s_al.list_topics(11)[0]["alias"] is None, "_migrate must add topics.alias to legacy DBs"
-# channel aliases are globally unique; NULLs never collide (partial index)
-s_al.set_channel_alias(12, "dup_alias")
+s_al = Store(legacy_a)  # opening: ALTER adds whole_channel; the one-shot wipe runs (topic_subs absent) and creates it
+rows_al = {int(r["tg_id"]): r for r in s_al.list_channels()}
+assert rows_al[11]["alias"] == "legacyalias", "username-derived alias survives the migration wipe"
+assert rows_al[12]["alias"] is None, "generated (non-username) alias is wiped to NULL"
+assert all(bool(r["whole_channel"]) for r in s_al.list_channels()), "legacy rows backfill as whole-channel enrollments"
+assert s_al.list_topic_subs() == [], "migration creates topic_subs empty"
+# The wipe is one-shot: aliases assigned after it always survive re-opens (guard = table existence)
+s_al.set_channel_alias(12, "manual_pick")
+s_al.add_topic_sub(11, 501, "subs_feed")
 try:
-    s_al.set_channel_alias(11, "dup_alias")
-    raise AssertionError("channel alias uniqueness must be enforced by the partial index")
+    s_al.set_channel_alias(12, "legacyalias")
+    raise AssertionError("channel alias uniqueness must still be enforced by the partial index")
 except sqlite3.IntegrityError:
     pass
-# topic aliases are unique WITHIN a channel only — the same name may live in two different groups...
-s_al.replace_topics(12, [(601, "A", None, False, "2026-12-15T00:00:00+00:00")])
-s_al.replace_topics(11, [(501, "Old topic v2", None, False, "2026-12-15T00:00:00+00:00"),
-                         (502, "Another", None, False, "2026-12-15T00:00:00+00:00")])
-s_al.set_topic_alias(12, 601, "same_name")
-s_al.set_topic_alias(11, 502, "same_name")  # cross-group reuse must succeed (index is (tg_id, alias))
-try:
-    s_al.replace_topics(12, [(601, "A", None, False, "2026-12-15T00:00:00+00:00"),
-                             (602, "B", None, False, "2026-12-15T00:00:00+00:00")])
-    s_al.set_topic_alias(12, 602, "same_name")
-    raise AssertionError("topic alias uniqueness within one channel must be enforced")
-except sqlite3.IntegrityError:
-    pass
+s_al.close()
+s_al = Store(legacy_a)  # reopen: wipe must NOT run again — user-chosen aliases persist
+assert s_al.channel_alias(12) == "manual_pick" and s_al.channel_alias(11) == "legacyalias"
+assert int(s_al.topic_sub_by_alias("subs_feed")["tg_id"]) == 11, "post-migration topic subs survive re-opens"
+# The legacy topics.alias column is inert: enumeration neither writes nor reads it anymore
+s_al.replace_topics(11, [(501, "Old topic v2", None, False, "2026-12-15T00:00:00+00:00")])
+assert "alias" not in s_al.list_topics(11)[0].keys(), "list_topics must not surface the legacy alias column"
+# topic_subs storage backstops: one subscription per (channel, topic), aliases globally UNIQUE
+s_al.add_channel(13, None, "Another Group")
+for dup in ((11, 501, "other"), (13, 601, "subs_feed")):
+    try:
+        s_al.add_topic_sub(*dup)
+        raise AssertionError(f"topic_subs constraints must reject {dup!r}")
+    except sqlite3.IntegrityError:
+        pass
+# The topic watermark derives from stored posts alone (no cursor column), like board watermarks
+s_al.insert_posts(11, [(42, "2026-12-15T10:00:00+00:00", "topic post", None),
+                       (43, "2026-12-15T11:00:00+00:00", "later topic post", None)])
+s_al.conn.execute("UPDATE posts SET thread_id=501 WHERE channel_tg_id=11")
+s_al.conn.commit()
+assert s_al.topic_watermark(11, 501) == 43 and s_al.topic_watermark(11, 999) == 0
+# Channel removal cascades the subscriptions with it (written digests are never touched — pure DB here)
+s_al.remove_channel(11)
+assert s_al.list_topic_subs() == [], "topic subs must cascade away with their channel"
 s_al.close(); legacy_a.unlink()
-print("PASS alias migration on legacy database (ALTER adds both alias columns; partial unique indexes enforce both scopes)")
-
-# -- fill_missing semantics (isolated fresh DB so counts are exact) --------------------
-fill_p = Path("aliases_fill.db")
-fs = Store(fill_p)
-FU1, FU2, FU3, FU4, FU5 = 6101, 6102, 6103, 6104, 6105
-fs.add_channel(FU1, "bosschan", "Boss Channel")     # username -> deterministic alias; squatted on by FU3 below
-fs.add_channel(FU2, None, "Приватная Группа")        # username-less: LLM names it from the title
-fs.add_channel(FU3, None, None)                      # nothing to name after — must stay NULL until a title exists
-fs.add_channel(FU4, "topicgroup", "Topic Group")     # forum; its topics get generated aliases too
-ft_iso = dt.datetime(2026, 12, 15, tzinfo=dt.timezone.utc).isoformat()
-fs.replace_topics(FU4, [(701, "Подписки", None, False, ft_iso), (702, "Общий чат", None, False, ft_iso)])
-fs.set_channel_alias(FU3, "bosschan")                # generated squatter holding FU1's username string
-
-chat_calls: list[str] = []
-def alias_stub(s, sys_p, user_c):
-    chat_calls.append(user_c)
-    return ("ch-6102=private_group\n"        # valid candidate -> filled
-            "tp-6104-701=subscriptions\n"    # valid -> filled
-            "tp-6104-702=subscriptions\n")   # duplicates the freshly accepted topic alias -> rejected
-
-real_chat_a = dg._chat
-dg._chat = alias_stub
-err_a = io.StringIO()
-with contextlib.redirect_stderr(err_a):
-    rep = amod.fill_missing(fs, settings)
-# pass 1: FU1 evicts the squatter and takes its username string (+1), FU4 gets "topicgroup" (+1);
-# pass 2 (one batched call): FU2's generated name lands (+1), topic 701 fills, topic 702's duplicate is rejected.
-assert rep.channels_filled == 3 and rep.topics_filled == 1 and rep.invalid == 1 and rep.evicted == 1, rep
-assert len(chat_calls) == 1, f"generation must be ONE batched call, got {len(chat_calls)}"
-assert "ch-6102\tПриватная Группа" in chat_calls[0], "prompt lines carry <key>\\t<title>"
-# the prompt carries taken-name context so proposals avoid collisions up front:
-assert "bosschan" in chat_calls[0] and "topicgroup" in chat_calls[0], "taken usernames/aliases must be listed as context"
-assert "Topic Group: (none)" in chat_calls[0], "channels with pending topics get their per-channel topic-alias list"
-assert fs.channel_alias(FU1) == "bosschan" and fs.channel_alias(FU3) is None, "username owner wins over the squatter"
-assert fs.channel_alias(FU4) == "topicgroup" and fs.channel_alias(FU2) == "private_group"
-assert fs.topic_id_for_alias(FU4, "subscriptions") == 701 and fs.topic_alias(FU4, 702) is None
-assert "already taken" in err_a.getvalue() and "topic #701" in err_a.getvalue(), f"collision rejection must name the holder: {err_a.getvalue()}"
-
-# LLM failure never raises out of a fill run — deterministic parts still land, llm_error reports the rest
-fs.add_channel(FU5, None, "Ещё одна группа")  # fresh pending entity for the generation pass
-def boom_stub(s, sys_p, user_c):
-    chat_calls.append(user_c)
-    raise RuntimeError("llama.cpp is down")
-dg._chat = boom_stub
-rep2 = amod.fill_missing(fs, settings)
-assert rep2.llm_error and "llama.cpp is down" in rep2.llm_error and fs.channel_alias(FU5) is None
-# deterministic-only mode (settings=None) never touches the LLM even with pending entities queued
-calls_before_deterministic = len(chat_calls)
-rep3 = amod.fill_missing(fs, None)
-assert rep3.llm_error is None and len(chat_calls) == calls_before_deterministic
-
-# scoped generation + whole-DB deterministic repair: username aliases land even when the scope is elsewhere
-scope_p = Path("aliases_scope.db")
-ss = Store(scope_p)
-ss.add_channel(6201, "repairme", None)     # out of scope — pass 1 must still repair it (global invariant)
-ss.add_channel(6202, None, "Other Group")  # in scope — generation queued for it only
-def scoped_stub(s, sys_p, user_c):
-    chat_calls.append(user_c)
-    return "ch-6202=other_group\n"
-dg._chat = scoped_stub
-rep4 = amod.fill_missing(ss, settings, [6202])
-assert ss.channel_alias(6201) == "repairme", "deterministic pass 1 is whole-DB even when generation is scoped"
-assert ss.channel_alias(6202) == "other_group" and rep4.channels_filled == 2
-
-# replace_topics carries aliases across delete+insert; vanished topics take theirs with them
-ft_iso2 = dt.datetime(2026, 12, 16, tzinfo=dt.timezone.utc).isoformat()
-fs.replace_topics(FU4, [(701, "Подписки v2", None, False, ft_iso2), (703, "Новый топик", None, False, ft_iso2)])
-assert fs.topic_alias(FU4, 701) == "subscriptions", "enumeration must never erase generated topic aliases"
-assert fs.topic_title(FU4, 701) == "Подписки v2" and fs.list_topics(FU4)[1]["topic_id"] == 703
-assert all(t["alias"] is None for t in fs.list_topics(FU4) if int(t["topic_id"]) == 703), "fresh topics start NULL"
-dg._chat = real_chat_a
-fs.close(); fill_p.unlink(); ss.close(); scope_p.unlink()
-print("PASS aliases.fill_missing: batched generation, username==alias eviction priority, collision rejections naming their source,"
-      " scoped fills with whole-DB repair, llm_error contract, alias survival across replace_topics")
-
-# -- own-title candidates land; collisions name their source ----------------------------------
-# Regression pin: the old reserved set included every topic title's lowercase form, so an entity
-# whose obvious alias equals its own title ("v2rayNG" -> v2rayng) could never be named — retrying
-# `--fill` collided with itself forever. Titles reserve nothing now; usernames/aliases still do.
-self_p = Path("aliases_self.db")
-st_self = Store(self_p)
-ST_FORUM, ST_HANDLE, ST_PEND = 6301, 6302, 6303
-st_self.add_channel(ST_FORUM, "toolsforum", "Tools Forum")    # forum; its topics get LLM names
-ft_iso3 = dt.datetime(2026, 12, 17, tzinfo=dt.timezone.utc).isoformat()
-st_self.replace_topics(ST_FORUM, [(801, "v2rayNG", None, False, ft_iso3),
-                                  (802, "OpenConnect", None, False, ft_iso3)])
-st_self.add_channel(ST_HANDLE, "karing", "Karing Guide")      # stored username string stays reserved
-st_self.add_channel(ST_PEND, None, "Another VPN Thing")       # pending username-less channel
-def self_stub(s, sys_p, user_c):
-    return ("tp-6301-801=v2rayng\n"             # equals its own title's lowercase form -> must land now
-            "tp-6301-802=openconnect_client\n"  # distinct valid name -> lands too
-            "ch-6303=karing\n")                 # squats the stored username @karing -> rejected, source named
-dg._chat = self_stub
-err_st = io.StringIO()
-with contextlib.redirect_stderr(err_st):
-    rep_self = amod.fill_missing(st_self, settings)
-# pass 1: both username'd channels take their username aliases; pass 2: both topics land, the
-# username-squatting channel candidate is rejected with its holder named.
-assert st_self.topic_alias(ST_FORUM, 801) == "v2rayng", "own-title alias must no longer self-collide"
-assert st_self.topic_alias(ST_FORUM, 802) == "openconnect_client"
-assert st_self.channel_alias(ST_PEND) is None and rep_self.invalid == 1, rep_self
-txt_st = err_st.getvalue()
-assert "already taken" in txt_st and "username @karing" in txt_st, f"rejection must name the holder: {txt_st}"
-assert "v2rayng" not in txt_st, "an accepted own-title alias must not warn at all"
-dg._chat = real_chat_a
-st_self.close(); self_p.unlink()
-print("PASS alias reservations: titles no longer block (own-title candidates land);"
-      " username/alias collisions rejected naming their source")
-
-# -- topic aliases are exclusive WITHIN one channel only — the same name may live in two groups --
-x_p = Path("aliases_cross.db")
-st_x = Store(x_p)
-XF_A, XF_B = 6311, 6312
-ft_iso4 = dt.datetime(2026, 12, 18, tzinfo=dt.timezone.utc).isoformat()
-st_x.add_channel(XF_A, "forum_a", None)   # username'd channels need no title; topics to be named do
-st_x.replace_topics(XF_A, [(901, "News", None, False, ft_iso4), (902, "News", None, False, ft_iso4)])
-st_x.add_channel(XF_B, "forum_b", None)
-st_x.replace_topics(XF_B, [(903, "News", None, False, ft_iso4)])
-def cross_stub(s, sys_p, user_c):
-    return ("tp-6311-901=news\n"   # first of the same-name pair in channel A -> lands
-            "tp-6311-902=news\n"   # same channel again -> rejected (exclusive within one channel)
-            "tp-6312-903=news\n")  # different channel, same name -> lands (per-channel scope only)
-dg._chat = cross_stub
-err_x = io.StringIO()
-with contextlib.redirect_stderr(err_x):
-    rep_x = amod.fill_missing(st_x, settings)
-# list_channels orders by COALESCE(title, username) and topics by topic_id, so the offer order is
-# deterministic: 901 lands first in A, 902 collides with it, B's 903 reuses the name across groups.
-assert st_x.topic_alias(XF_A, 901) == "news" and st_x.topic_alias(XF_B, 903) == "news", \
-    "the same topic alias must be accepted in two different channels"
-assert st_x.topic_alias(XF_A, 902) is None and rep_x.invalid == 1, (rep_x, err_x.getvalue())
-txt_x = err_x.getvalue()
-assert "already taken" in txt_x and "topic #901" in txt_x, f"intra-channel dupe must name its holder: {txt_x}"
-dg._chat = real_chat_a
-st_x.close(); x_p.unlink()
-print("PASS topic alias scope: exclusive within one channel only — same name lands in two channels, rejected within one")
+print("PASS manual-alias migration: generated aliases wiped, username-derived kept, whole_channel backfilled;"
+      " one-shot wipe never repeats; topic_subs constraints + post-derived watermarks + removal cascade")
 
 # -- resolver precedence + spec surface (shared store) ----------------------------------
 TG_DUP_U, TG_DUP_A = 5101, 5102
 store.add_channel(TG_DUP_U, "dupname", "Dup Owner")
 store.add_channel(TG_DUP_A, None, "Squatter Group")
-store.set_channel_alias(TG_DUP_A, "dupname")  # manual squat — next fill evicts it; until then username must win
+store.set_channel_alias(TG_DUP_A, "dupname")  # legacy squat state — resolution must still prefer the username side
 by_id, by_user, by_alias = cli_mod._snapshot(store)
 assert int(cli_mod._resolve_row("dupname", by_id, by_user, by_alias)["tg_id"]) == TG_DUP_U, "username specs beat alias fallback"
 assert int(cli_mod._resolve_row(str(TG_DUP_A), by_id, by_user, by_alias)["tg_id"]) == TG_DUP_A, "numeric specs keep working bit-for-bit"
 assert cli_mod._resolve_row("nosuchthing", by_id, by_user, by_alias) is None
-# a deterministic-only global fill evicts the squatter and hands the string to its username owner
-amod.fill_missing(store, None)  # settings=None -> no LLM call possible; safe offline on the shared store
-assert store.channel_alias(TG_DUP_A) is None and store.channel_alias(TG_DUP_U) == "dupname"
 
-# -- auto-populate hook: fake-Telethon fetch of a forum with stubbed alias generation ----
+# -- fetch never assigns aliases and never touches the LLM (the fill hook is gone) -------
+real_chat_man = dg._chat
 TG_AV = 5110
-real_resolve_av = fmod.resolve_channel
+real_resolve_man = fmod.resolve_channel
 fmod.resolve_channel = make_fake_entity(TG_AV, username="aliasview", title="Alias View Forum")
-av_stub_calls: list[str] = []
-def av_alias_stub(s, sys_p, user_c):
-    av_stub_calls.append(user_c)
-    return "tp-5110-710=subs_feed\ntp-5110-711=beta_chat\n"
-dg._chat = av_alias_stub
+man_calls: list[str] = []
+def man_boom(s, sys_p, user_c):
+    man_calls.append(user_c)
+    raise RuntimeError("server down — nothing may call the LLM anymore")
+dg._chat = man_boom
 av_client = ForumClient([
     ForumMsg(10, "subs one", rep=710),     # topic-root reply: anchor chain -> thread 710
     ForumMsg(11, "beta one", rep=711),     # second topic in the same group
@@ -2272,14 +2153,19 @@ av_client = ForumClient([
 ], topics=[SimpleNamespace(id=710, title="Subscriptions", top_message=None, closed=False),
            SimpleNamespace(id=711, title="Beta Chat", top_message=None, closed=True)])
 res_av = asyncio.run(fmod.fetch_channel(av_client, store, settings, "aliasview"))
-assert res_av.new_posts == 3 and len(av_stub_calls) == 1, (res_av, av_stub_calls)
+assert res_av.new_posts == 3 and len(man_calls) == 0, (res_av, man_calls)
 threads_av = {r["message_id"]: r["thread_id"] for r in store.conn.execute(
     "SELECT message_id, thread_id FROM posts WHERE channel_tg_id=?", (TG_AV,))}
 assert threads_av == {10: 710, 11: 711, 12: None}, threads_av
-assert res_av.aliases_filled == 3, f"channel username alias + 2 generated topic aliases, got {res_av.aliases_filled}"
-assert store.channel_alias(TG_AV) == "aliasview" and store.topic_id_for_alias(TG_AV, "subs_feed") == 710
+assert store.channel_alias(TG_AV) is None and not hasattr(res_av, "aliases_filled"), \
+    "fetch imports data only — aliases come from subscribe -a, never from a download"
 
-# -- view through aliases: bare channel alias, composite topic alias, strict validation ---
+# The manual regime seeds what resolution needs (exactly what `telegram subscribe` will do in CLI form):
+store.set_channel_alias(TG_AV, "aliasview")
+store.add_topic_sub(TG_AV, 710, "subs_feed")
+store.add_topic_sub(TG_AV, 711, "beta_chat")
+
+# -- view through aliases: bare channel, composite topic alias, bare topic alias ---------
 out_va = io.StringIO(); err_va = io.StringIO()
 with contextlib.redirect_stdout(out_va), contextlib.redirect_stderr(err_va):
     rc_va = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview/subs_feed"])
@@ -2291,19 +2177,30 @@ with contextlib.redirect_stdout(out_vb):
     rc_vb = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview"])
 assert rc_vb == 0 and all(t in out_vb.getvalue() for t in ("subs one", "beta one", "general post")), "bare alias views the whole channel"
 out_vc = io.StringIO(); err_vc = io.StringIO()
-with contextlib.redirect_stdout(out_vc), contextlib.redirect_stderr(err_vc):
-    rc_vc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview/subs_feed", "-c", "aliasview/nope"])
-assert rc_vc == 2 and out_vc.getvalue() == "" and "no topic with alias" in err_vc.getvalue(), (rc_vc, err_vc.getvalue())
-print("PASS view via aliases: bare + composite CHANNEL/TOPIC_ALIAS scoping; unknown alias is a clean exit-2 before any output")
+with contextlib.redirect_stdout(out_vc):
+    rc_vc2 = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "subs_feed"])  # bare topic alias
+vc2_txt = out_vc.getvalue()
+assert rc_vc2 == 0 and "subs one" in vc2_txt and "beta one" not in vc2_txt, (rc_vc2, vc2_txt)
+out_vd = io.StringIO(); err_vd = io.StringIO()
+with contextlib.redirect_stdout(out_vd), contextlib.redirect_stderr(err_vd):
+    rc_vd = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview/subs_feed", "-c", "aliasview/nope"])
+assert rc_vd == 2 and out_vd.getvalue() == "" and "no individually-subscribed topic with alias" in err_vd.getvalue(), (rc_vd, err_vd.getvalue())
+# a composite naming another channel's subscription is honest about the owner instead of "not found"
+out_ve = io.StringIO(); err_ve = io.StringIO()
+with contextlib.redirect_stdout(out_ve), contextlib.redirect_stderr(err_ve):
+    rc_ve = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "dupname/subs_feed"])
+assert rc_ve == 2 and "belongs to @aliasview" in err_ve.getvalue(), (rc_ve, err_ve.getvalue())
+print("PASS view via aliases: bare channel + composite + bare topic alias scoping;"
+      " unknown alias and cross-channel misattribution are clean exit-2 before any output")
 
-# -- digest filename contract (direct summarize_channel calls against the shared store) ---
+# -- digest filename contract: subscribed topics own their name; others keep _t<id> ------
 dg._chat = lambda s, sys_p, user_c: "Body (#10)."
 p_av_t = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period,
                               thread_id=710, topic_title="Subscriptions")
-assert p_av_t == settings.paths.out_dir / period.label / f"aliasview_tsubs_feed_{period.label}.md" and p_av_t.is_file(), p_av_t
+assert p_av_t == settings.paths.out_dir / period.label / f"subs_feed_{period.label}.md" and p_av_t.is_file(), p_av_t
 p_av_w = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period)
 assert p_av_w == settings.paths.out_dir / period.label / f"aliasview_{period.label}.md" and p_av_w.is_file(), p_av_w
-# topics without an alias fall back to the numeric id infix (bit-for-bit with the old contract)
+# topics without a subscription fall back to the numeric-id infix (unchanged old contract)
 store.insert_posts(TG_AV, [(13, "2026-12-15T13:00:00+00:00", "orphan thread post", None)])
 store.conn.execute("UPDATE posts SET thread_id=999 WHERE channel_tg_id=? AND message_id=13", (TG_AV,))
 store.conn.commit()
@@ -2315,78 +2212,86 @@ store.add_channel(TG_TGFB, None, None)
 store.insert_posts(TG_TGFB, [(1, "2026-12-15T10:00:00+00:00", "nameless post", None)])
 p_fb = dg.summarize_channel(settings, store, TG_TGFB, None, None, period)
 assert p_fb == settings.paths.out_dir / period.label / f"tg{TG_TGFB}_{period.label}.md" and p_fb.is_file(), p_fb
-# ...and username'd channels whose alias was never filled keep the bare-username form unchanged
+# ...and channels without a stored alias keep the bare-username form unchanged
 TG_UNF = 5121
 store.add_channel(TG_UNF, "unfilledchan", "Unfilled")
 store.insert_posts(TG_UNF, [(1, "2026-12-15T11:00:00+00:00", "pre-fill post", None)])
 p_un = dg.summarize_channel(settings, store, TG_UNF, "unfilledchan", "Unfilled", period)
 assert p_un == settings.paths.out_dir / period.label / f"unfilledchan_{period.label}.md" and p_un.is_file(), p_un
 
-# -- CLI summarize: composite alias spec end-to-end + lenient unknown-topic-alias error ---
+# -- CLI summarize: composite + bare topic alias end-to-end, lenient unknown errors ------
 day_label = resolve_periods(flags(day="2026-12-15"))[0].label
 prev_phase_av = cli_mod._fetch_phase
 cli_mod._fetch_phase = spy_success  # summarize always catches up first - keep these runs offline
 out_cs = io.StringIO(); err_cs = io.StringIO()
 with contextlib.redirect_stdout(out_cs), contextlib.redirect_stderr(err_cs):
-    # -f: p_av_t above already wrote this scope's file; without it the run skips and writes nothing
     rc_cs = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/subs_feed", "-f"])
-cli_digest = settings.paths.out_dir / day_label / f"aliasview_tsubs_feed_{day_label}.md"
+cli_digest = settings.paths.out_dir / day_label / f"subs_feed_{day_label}.md"
 assert rc_cs == 0 and cli_digest.is_file() and "1 digest(s) written" in out_cs.getvalue(), (rc_cs, out_cs.getvalue())
+# the same scope without -f skips on its own-name file exactly like any other artifact
+out_csk = io.StringIO(); err_csk = io.StringIO()
+with contextlib.redirect_stdout(out_csk), contextlib.redirect_stderr(err_csk):
+    rc_csk = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/subs_feed"])
+assert rc_csk == 0 and "exists — skipping" in out_csk.getvalue(), out_csk.getvalue()
+# a bare topic-alias spec digests the SAME scope to the SAME own-name file
+out_cb = io.StringIO(); err_cb = io.StringIO()
+with contextlib.redirect_stdout(out_cb), contextlib.redirect_stderr(err_cb):
+    rc_cb = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "beta_chat"])
+cli_beta = settings.paths.out_dir / day_label / f"beta_chat_{day_label}.md"
+assert rc_cb == 0 and cli_beta.is_file(), (rc_cb, out_cb.getvalue(), err_cb.getvalue())
+# unknown/misattributed alias slots stay lenient skips: ERROR + exit 1, never auto-subscribed
 out_ce = io.StringIO(); err_ce = io.StringIO()
 with contextlib.redirect_stdout(out_ce), contextlib.redirect_stderr(err_ce):
     rc_ce = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/zzz_missing"])
+assert rc_ce == 1 and "no individually-subscribed topic with alias" in err_ce.getvalue(), (rc_ce, err_ce.getvalue())
+out_cm = io.StringIO(); err_cm = io.StringIO()
+with contextlib.redirect_stdout(out_cm), contextlib.redirect_stderr(err_cm):
+    rc_cm = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "dupname/subs_feed"])
+assert rc_cm == 1 and "belongs to @aliasview" in err_cm.getvalue(), (rc_cm, err_cm.getvalue())
+# an unknown channel hint now points at subscribe, not fetch
+out_cu = io.StringIO(); err_cu = io.StringIO()
+with contextlib.redirect_stdout(out_cu), contextlib.redirect_stderr(err_cu):
+    rc_cu = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "nosuchchan"])
+assert rc_cu == 1 and "subscribe" in err_cu.getvalue(), (rc_cu, err_cu.getvalue())
 cli_mod._fetch_phase = prev_phase_av
-assert rc_ce == 1 and "no topic with alias" in err_ce.getvalue(), (rc_ce, err_ce.getvalue())
-print("PASS digest filenames: <channel_alias>[_t<topic_alias>]_<period>.md with tg<id>/username/_t<topicid> fallbacks;"
-      " CLI composite summarize works; unknown topic alias skips cleanly (exit 1)")
+print("PASS digest filenames: subscribed topics write <topic_alias>_<period>.md (own name, no infix);"
+      " unsubscribed keep _t<id>; CLI composite/bare-alias summarize + skip gate + lenient errors (exit 1)")
 
-# -- `aliases` command: listing, scoped --fill validation, llm_error exit path -----------
-# Stabilize pass 1 first (deterministic-only, no LLM): every username'd channel then already
-# carries its alias, so the scoped --fill reports below count exactly what generation added.
-amod.fill_missing(store, None)
+# -- `aliases` command: pure-DB listing of channels + subscriptions ----------------------
 out_al = io.StringIO()
 with contextlib.redirect_stdout(out_al):
     rc_al = cli_mod.main(["telegram", "aliases", "--config", "config.toml"])
 al_txt = out_al.getvalue()
-assert rc_al == 0 and "ALIAS" in al_txt and "subs_feed" in al_txt and "aliasview" in al_txt, (rc_al, al_txt[:300])
-# scoped --fill on a fresh pending channel: one batched LLM call, exact report count
-TG_PF = 5130
-store.add_channel(TG_PF, None, "Pending Group")
-pf_calls: list[str] = []
-def pf_stub(s, sys_p, user_c):
-    pf_calls.append(user_c)
-    return f"ch-{TG_PF}=pending_group\n"
-dg._chat = pf_stub
-out_pf = io.StringIO()
-with contextlib.redirect_stdout(out_pf):
-    rc_pf = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "--fill", "-c", str(TG_PF)])
-assert rc_pf == 0 and "1 channel alias(es)" in out_pf.getvalue() and store.channel_alias(TG_PF) == "pending_group" and len(pf_calls) == 1, (rc_pf, out_pf.getvalue())
-# validate-all-first: an unknown spec in the same invocation fills nothing at all, zero LLM calls
-TG_PF2 = 5131
-store.add_channel(TG_PF2, None, "Sibling Group")
-err_pu = io.StringIO()
-with contextlib.redirect_stderr(err_pu):
-    rc_pu = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "--fill", "-c", str(TG_PF2), "-c", "nosuchchan"])
-assert rc_pu == 2 and len(pf_calls) == 1 and store.channel_alias(TG_PF2) is None, (rc_pu, err_pu.getvalue())
+assert rc_al == 0 and "ALIAS" in al_txt and "aliasview" in al_txt, (rc_al, al_txt[:300])
+assert "subs_feed" in al_txt and "TARGET" in al_txt and "aliasview/710" in al_txt, al_txt
+assert "beta_chat" in al_txt and "aliasview/711" in al_txt, al_txt
+assert any("without an alias yet" in ln and "subscribe" in ln for ln in al_txt.splitlines()), \
+    f"un-aliased channels need a subscribe-flavored hint: {al_txt}"
+# scoped listing validates all specs first (unknown -> exit 2) and shows only that channel's world
+out_as = io.StringIO()
+with contextlib.redirect_stdout(out_as):
+    rc_as = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "aliasview"])
+as_txt = out_as.getvalue()
+assert rc_as == 0 and "subs_feed" in as_txt and "tg5120" not in as_txt, (rc_as, as_txt)
+err_au = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_au):
+    rc_au = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "aliasview", "-c", "nosuchchan"])
+assert rc_au == 2 and "no such stored channel" in err_au.getvalue(), (rc_au, err_au.getvalue())
 # channel-level command: /TOPIC suffixes are rejected before any work
 err_ps = io.StringIO()
 with contextlib.redirect_stderr(err_ps):
     rc_ps = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "aliasview/subs_feed"])
 assert rc_ps == 2 and ("whole channels" in err_ps.getvalue() or "/topic" in err_ps.getvalue()), (rc_ps, err_ps.getvalue())
-# unreachable LLM: clean exit-2 error, listing still printed, already-filled aliases untouched
-TG_PF3 = 5132
-store.add_channel(TG_PF3, None, "Broken Fill Group")
-def pf_boom(s, sys_p, user_c):
-    raise RuntimeError("server down")
-dg._chat = pf_boom
-err_lb = io.StringIO(); out_lb = io.StringIO()
-with contextlib.redirect_stderr(err_lb), contextlib.redirect_stdout(out_lb):
-    rc_lb = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "--fill", "-c", str(TG_PF3)])
-assert rc_lb == 2 and "LLM unavailable" in err_lb.getvalue() and "ALIAS" in out_lb.getvalue(), (rc_lb, err_lb.getvalue())
-assert store.channel_alias(TG_PF3) is None and store.channel_alias(TG_PF) == "pending_group"
+# --fill is gone outright: argparse rejects it with exit 2
+try:
+    cli_mod.main(["telegram", "aliases", "--config", "config.toml", "--fill"])
+    raise AssertionError("--fill must no longer exist")
+except SystemExit as exc:
+    assert exc.code == 2, exc.code
+print("PASS aliases listing: channels + subscription rows with targets, subscribe-flavored missing hint,"
+      " scoped validate-all-first, suffix rejection, --fill removed (argparse exit 2)")
 
-# -- channels listing keys on spec tokens: alias > @username fallback > tg<id> fallback ---------
-store.add_channel(5133, "fallbackuser", None)  # username'd but never filled -> shows @fallbackuser
+# -- channels listing keys on spec tokens: alias > @username fallback > tg<id> fallback ----
 out_ch = io.StringIO()
 with contextlib.redirect_stdout(out_ch):
     rc_ch = cli_mod.main(["telegram", "channels", "--config", "config.toml"])
@@ -2395,84 +2300,39 @@ ch_lines = ch_txt.splitlines()
 assert rc_ch == 0, rc_ch
 assert "ALIAS" in ch_lines[0] and "TITLE" not in ch_txt, (ch_lines[0], ch_txt[:200])
 firsts = {ln.split()[0] for ln in ch_lines[1:] if ln.strip()}
-assert "pending_group" in firsts, "username-less channel leads with its generated alias token"
-assert "unfilledchan" in firsts, "username'd channel leads with its alias (== lowercased username)"
-assert "@fallbackuser" in firsts, "unfilled username'd channel falls back to @username"
-assert "tg5120" in firsts, "never-nameable channel falls back to tg<id>"
-assert any("without an alias" in ln for ln in ch_lines), "unfilled channels get a one-line fill hint footer"
-print("PASS channels listing: alias-keyed tokens (alias > @username > tg<id> fallbacks),"
-      " no TITLE column, unfilled-alias footer")
-# Stabilize pass 1 again (deterministic-only): fallbackuser's alias lands now, so the hook
-# contract below still sees an exact report — a pending username'd channel would otherwise be
-# repaired inside that scoped fill and inflate its channels_filled count.
-amod.fill_missing(store, None)
-assert store.channel_alias(5133) == "fallbackuser"
+assert "aliasview" in firsts, "aliased channel leads with its token"
+assert "@unfilledchan" in firsts, "username'd channel without a stored alias falls back to @username"
+assert "tg5120" in firsts, "never-named channel falls back to tg<id>"
+assert not any("without an alias" in ln for ln in ch_lines), "the fill-hint footer is gone"
+print("PASS channels listing: alias-keyed tokens (alias > @username > tg<id> fallbacks), no TITLE column, no hint footer")
 
-# -- hook contract: a broken LLM never sinks a download; steady state costs zero calls ----
-TG_HK = 5140
-fmod.resolve_channel = make_fake_entity(TG_HK, username="hookchan", title="Hook Forum")
-hk_calls: list[str] = []
-def hk_boom(s, sys_p, user_c):
-    hk_calls.append(user_c)
-    raise RuntimeError("server down")
-dg._chat = hk_boom
-hk_topics = [SimpleNamespace(id=730, title="T One", top_message=None, closed=False),
-             SimpleNamespace(id=731, title="T Two", top_message=None, closed=False)]
-err_hk1 = io.StringIO()
-with contextlib.redirect_stderr(err_hk1):
-    res_hk1 = asyncio.run(fmod.fetch_channel(ForumClient([ForumMsg(1, "hook post"), ForumMsg(2, "second")], topics=hk_topics), store, settings, "hookchan"))
-# the username alias is deterministic and lands regardless; topic generation hit the broken LLM and gave up cleanly
-assert res_hk1.new_posts == 2 and res_hk1.aliases_filled == 1, (res_hk1, err_hk1.getvalue())
-assert store.channel_alias(TG_HK) == "hookchan" and store.topic_alias(TG_HK, 730) is None
-assert len(hk_calls) == 1 and "could not be generated" in err_hk1.getvalue(), f"LLM failure must warn, never sink: {err_hk1.getvalue()}"
-# repair the topic aliases (as a later successful fill would), then re-fetch: everything aliased -> zero LLM calls, zero noise
-store.set_topic_alias(TG_HK, 730, "t_one")
-store.set_topic_alias(TG_HK, 731, "t_two")
-err_hk2 = io.StringIO()
-with contextlib.redirect_stderr(err_hk2):
-    res_hk2 = asyncio.run(fmod.fetch_channel(ForumClient([ForumMsg(3, "third")], topics=hk_topics), store, settings, "hookchan"))
-assert res_hk2.new_posts == 1 and res_hk2.aliases_filled == 0 and len(hk_calls) == 1 and err_hk2.getvalue() == "", (res_hk2, hk_calls, err_hk2.getvalue())
-fmod.resolve_channel = real_resolve_av
-dg._chat = real_chat_a
-print("PASS aliases CLI + auto-hook: listing/scoped --fill/validate-all-first/llm_error exit-2;"
-      " fetch hook fills usernames+topics best-effort (broken LLM warns, download intact, steady state silent)")
-
-# -- alias next to numeric id on every stdout surface (fetch/update lines, view/remove/topics) ---
+# -- alias next to numeric id on every stdout surface (fetch/update lines, view/topics/remove) ---
 disp_resolve = fmod.resolve_channel
-disp_chat = dg._chat
 disp_start = getattr(fmod, "start_client", None)
+dg._chat = man_boom  # re-arm the boom stub: any LLM call from a download must blow up loudly
+man_calls.clear()
 
-# the user's exact case: brand-new username-less channel fetched by raw id — opener honestly bare
-# (nothing stored yet), result line re-reads after fill so it shows id + just-assigned alias and
-# replaces the old `· aliases: N` counter with the actual name (topics skipped by design)
+# stored username-less channel with a manually-assigned alias: BOTH fetch and update lines carry it;
+# nothing is ever assigned or announced by the download itself (no `· aliases filled:` segment exists anymore)
 TG_ID = 5150
+store.add_channel(TG_ID, None, "Nameless Group")
+store.set_channel_alias(TG_ID, "nameless_group")
 fmod.resolve_channel = make_fake_entity(TG_ID, title="Nameless Group", forum=False)
-id_stub_calls: list[str] = []
-def id_name_stub(s, sys_p, user_c):
-    id_stub_calls.append(user_c)
-    return f"ch-{TG_ID}=nameless_group\n"
-dg._chat = id_name_stub
-
 out_df = io.StringIO()
 with contextlib.redirect_stdout(out_df):
     res_disp, fails_disp = asyncio.run(fmod.fetch_all(ForumClient([ForumMsg(1, "hello")]), store, settings, [str(TG_ID)]))
 d_txt = out_df.getvalue()
-assert fails_disp == 0 and len(id_stub_calls) == 1, (fails_disp, id_stub_calls, d_txt)
-assert res_disp[0].alias_name == "nameless_group" and res_disp[0].aliases_filled == 1, (res_disp,)
-assert f"Fetching id {TG_ID} ..." in d_txt and f"id {TG_ID} (" not in d_txt.splitlines()[0], \
-    f"opener of a never-stored channel must stay bare: {d_txt!r}"
-assert f"id {TG_ID} (nameless_group): +1 new post(s) · aliases filled: nameless_group" in d_txt, d_txt
-
-# stored username-less catch-up: BOTH lines carry the alias; steady state assigns nothing -> no segment, zero LLM calls
+assert fails_disp == 0 and len(man_calls) == 0, (fails_disp, man_calls, d_txt)
+assert f"Fetching id {TG_ID} (nameless_group) ..." in d_txt and f"id {TG_ID} (nameless_group): +1 new post(s)" in d_txt, d_txt
 out_du = io.StringIO()
 with contextlib.redirect_stdout(out_du):
     res_dup, fails_dup = asyncio.run(fmod.update_all(ForumClient([ForumMsg(2, "again")]), store, settings, [str(TG_ID)]))
 u_txt = out_du.getvalue()
-assert f"Updating id {TG_ID} (nameless_group) ..." in u_txt, u_txt
-assert f"id {TG_ID} (nameless_group): +1 new post(s)" in u_txt and "aliases filled" not in u_txt, u_txt
-assert res_dup[0].alias_name is None and len(id_stub_calls) == 1, (res_dup, id_stub_calls)
+assert f"Updating id {TG_ID} (nameless_group) ..." in u_txt and f"id {TG_ID} (nameless_group): +1 new post(s)" in u_txt, u_txt
+assert "aliases filled" not in u_txt + d_txt
 
-# @username surfaces stay bit-for-bit: no parens, no names segment even when this run assigned the alias
+# @username surfaces stay bit-for-bit: no parens even when the channel has no stored alias —
+# downloads never assign one now; only `subscribe -a` does
 TG_UN = 5151
 fmod.resolve_channel = make_fake_entity(TG_UN, username="dispuser", title="Disp User Group", forum=False)
 out_dn = io.StringIO()
@@ -2480,8 +2340,8 @@ with contextlib.redirect_stdout(out_dn):
     res_dn, fails_dn = asyncio.run(fmod.fetch_all(ForumClient([ForumMsg(1, "hi")]), store, settings, ["dispuser"]))
 n_txt = out_dn.getvalue()
 assert f"Fetching @dispuser ..." in n_txt and f"  @dispuser: +1 new post(s)" in n_txt, n_txt
-assert "(disp" not in n_txt and "aliases filled" not in n_txt and len(id_stub_calls) == 1, \
-    f"@username lines must stay unchanged and silent: {n_txt!r}"
+assert "(disp" not in n_txt and store.channel_alias(TG_UN) is None and len(man_calls) == 0, \
+    f"@username lines must stay unchanged and alias-free after a download: {n_txt!r}"
 
 # view header keeps BOTH parens for username-less channels (alias paren + title paren)
 out_dv = io.StringIO()
@@ -2489,10 +2349,12 @@ with contextlib.redirect_stdout(out_dv):
     rc_dv = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", str(TG_ID)])
 assert rc_dv == 0 and f"tg{TG_ID} (nameless_group) (Nameless Group)" in out_dv.getvalue(), out_dv.getvalue()
 
-# topics headers: username-less forum gets its alias after the id paren; a non-forum note likewise
+# topics headers: username-less forum gets its alias after the id paren; subscribed topics show it,
+# unsubscribed ones fall back to numeric-id targets in the example line
 TG_TF, TG_NF = 5160, 5161
 store.add_channel(TG_TF, None, "Nameless Forum")
 store.set_channel_alias(TG_TF, "nameless_forum")
+store.add_topic_sub(TG_TF, 901, "chat_one")
 store.add_channel(TG_NF, None, "Plain Group")
 store.set_channel_alias(TG_NF, "plain_group")
 topic_holder = {"client": ForumClient(topics=[
@@ -2508,7 +2370,7 @@ with contextlib.redirect_stdout(out_dt):
     rc_dt = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", str(TG_TF)])
 t_txt = out_dt.getvalue()
 assert rc_dt == 0 and f"Nameless Forum ({TG_TF}) (nameless_forum) — 2 topic(s):" in t_txt, t_txt
-assert f"-c nameless_forum/901" in t_txt, f"example target must use the channel alias: {t_txt}"
+assert "-c nameless_forum/chat_one" in t_txt, f"example target must use the subscription alias: {t_txt}"
 
 topic_holder["client"] = ForumClient(rpc_error=True)  # any RPCError => not a forum
 fmod.resolve_channel = make_fake_entity(TG_NF, title="Plain Group", forum=False)
@@ -2526,11 +2388,11 @@ with contextlib.redirect_stdout(out_dr):
 assert rc_dr == 0 and f"Removed tg{TG_ID} (nameless_group)" in out_dr.getvalue(), out_dr.getvalue()
 
 fmod.resolve_channel = disp_resolve
-dg._chat = disp_chat
+dg._chat = real_chat_man
 if disp_start is not None:
     fmod.start_client = disp_start
-print("PASS alias-next-to-id stdout: bare opener + named result for raw-id fetches, aliases on both"
-      " update lines, view/remove/topics headers; @username surfaces bit-for-bit unchanged")
+print("PASS alias-next-to-id stdout: stored aliases decorate fetch/update/view/topics/remove lines;"
+      " downloads assign nothing (zero LLM calls, no `aliases filled` segment); @username surfaces unchanged")
 
 # --------------------------------------------------- 2ch board storage ----
 # Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —

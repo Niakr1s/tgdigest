@@ -21,7 +21,7 @@ import re
 import sys
 from dataclasses import dataclass
 
-from .aliases import alias_suffix, fill_missing
+from .aliases import alias_suffix
 from .config import ConfigError, Settings
 from .db import Store
 
@@ -35,8 +35,6 @@ class FetchResult:
     forum_topics: int = 0        # topics cached for this run (0 when the chat is not a forum)
     thread_stamped: int = 0      # posts mapped to a topic during this run
     senders_cached: int = 0      # sender identities newly added to the users cache this run
-    aliases_filled: int = 0      # channel+topic spec aliases assigned during/after this run
-    alias_name: str | None = None  # this channel's alias when one was assigned THIS run (display only)
 
 
 _URL_PREFIXES = ("http://", "https://")
@@ -52,7 +50,8 @@ def parse_channel_topic(spec: str) -> tuple[int | str, int | str | None]:
     Accepts every plain channel form plus `CHANNEL/TOPIC` for forum groups with topics
     ("subchats"), e.g. `2068969949/10942` or `socksfactory/subscriptions`: the slot is either a
     numeric topic id (returned as int, unchanged behavior) or an alias token (returned as the
-    lowercase string; callers resolve it to its numeric anchor via Store.topic_id_for_alias).
+    lowercase string; callers resolve it to its numeric anchor via the topic_subs store, where
+    `Store.topic_sub_by_alias` finds it — globally unique within the Telegram namespace).
     t.me links keep their legacy path-stripping behavior — topics are never taken from URLs, so
     there is no collision with message links. Other garbage in the slot is a clean error.
     """
@@ -452,31 +451,6 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     return new, topics_cached, stamped, senders_cached
 
 
-def _fill_aliases(store: Store, settings: Settings, tg_id: int) -> tuple[int, str | None]:
-    """Best-effort alias fill after a successful download of one channel.
-
-    Deterministic username aliases need no LLM and always land; title-based ones (username-less
-    channels, freshly enumerated topics) go through one batched call when anything is missing.
-    Sibling of the sender-resolution contract: an unreachable LLM only warns — it never sinks a
-    download, and untouched NULLs simply retry on the next run or `tgdigest telegram aliases --fill`.
-
-    Returns (total assigned this run, this channel's own alias name if one was just given) — the
-    name feeds the result line; topic-only fills have no channel name and report None.
-    """
-    try:
-        report = fill_missing(store, settings, [tg_id])
-    except Exception as exc:  # noqa: BLE001 — fill_missing is built not to raise; belt-and-braces anyway
-        print(f"warning: alias fill failed ({exc}) — run `tgdigest telegram aliases --fill` later", file=sys.stderr)
-        return 0, None
-    if report.llm_error:
-        print(
-            f"warning: aliases could not be generated ({report.llm_error}) — posts are stored fine; "
-            "retry later with `tgdigest telegram aliases --fill`",
-            file=sys.stderr,
-        )
-    return report.channels_filled + report.topics_filled, report.channel_names.get(tg_id)
-
-
 async def fetch_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
     """Window import: the newest `fetch_limit` posts of one channel (0 = unlimited),
     regardless of what is already stored."""
@@ -488,8 +462,7 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
 
     limit = settings.digest.fetch_limit  # 0 means unlimited window
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None)
-    aliases_filled, alias_name = _fill_aliases(store, settings, tg_id)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled, alias_name=alias_name)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
 
 
 async def update_channel(client, store: Store, settings: Settings, spec: int | str) -> FetchResult:
@@ -512,8 +485,7 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
         )
 
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
-    aliases_filled, alias_name = _fill_aliases(store, settings, tg_id)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, aliases_filled=aliases_filled, alias_name=alias_name)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
 
 
 async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):
@@ -556,11 +528,6 @@ async def _run_targets(client, store: Store, settings: Settings, specs: list[str
             line += f" · forum: {result.forum_topics} topic(s), {result.thread_stamped} post(s) stamped"
         if result.senders_cached:
             line += f" · senders: {result.senders_cached} resolved"
-        # the old `· aliases: N` counter became actual names — channel aliases only (topics are
-        # skipped by design; they stay visible via `tgdigest telegram aliases`). Steady-state and
-        # topic-only fills simply print no segment.
-        if not result.username and result.alias_name:
-            line += f" · aliases filled: {result.alias_name}"
         print(line, flush=True)
     return results, failures
 
