@@ -72,15 +72,15 @@ CREATE TABLE IF NOT EXISTS users (
 -- table keeps no per-thread bookkeeping of its own. Watch rows store subject_filter = str(thread_num)
 -- as a sentinel, so pair-form spec resolution (BOARD/THREAD-NUM) keeps working through the same
 -- lookup, and a partial unique index allows at most one watch per numbered thread per board.
--- The alias is a deterministic slug assigned at subscribe time (no LLM fill pass); its global
--- uniqueness against Telegram channel aliases is code-enforced at assignment, keeping `-c <token>`
--- resolution and digest filenames collision-free across providers.
+-- The alias is USER-CHOSEN (`-a` at subscribe time — nothing is generated anymore) and unique within
+-- the BOARD namespace only: telegram tokens never reserve against boards and vice versa (the two
+-- providers keep separate pools; a token may exist on both without collision).
 CREATE TABLE IF NOT EXISTS board_channels (
     id              INTEGER PRIMARY KEY,          -- surrogate key; FK target for board_posts
     board           TEXT NOT NULL,                -- 2ch board code ("s", "wrk", …) — the spec prefix before the first "/"
     subject_filter  TEXT NOT NULL,                -- series: user-supplied regex (matched case-insensitively against thread subjects), stored verbatim; watch: str(thread_num) sentinel
     thread_num      INTEGER,                      -- single-thread watch: the tracked numbered thread; NULL for every series row
-    alias           TEXT NOT NULL UNIQUE,         -- short lowercase spec token; unique across providers (code-checked at assignment)
+    alias           TEXT NOT NULL UNIQUE,         -- user-chosen token (`-a`); unique within the board namespace only — telegram aliases never reserve against it
     added_at        TEXT NOT NULL DEFAULT (datetime('now')),
     last_fetched_at TEXT,                         -- ISO-8601 UTC of the most recent successful board fetch
     UNIQUE(board, subject_filter)                 -- re-subscribing the exact same pair is detected before any network work

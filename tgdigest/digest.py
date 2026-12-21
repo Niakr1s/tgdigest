@@ -655,7 +655,7 @@ def board_output_path(settings: Settings, alias: str, period: Period, *, merged:
 
     Board analog of `output_path`: daily files land under `out/<period.label>/<alias>_<label>.md`,
     `--merged` scopes use the fixed rolling `<alias>_merged.md` at the out/ root. Unlike Telegram,
-    board aliases are NOT NULL and immutable after subscribe (deterministic slugs), so there is no
+    board aliases are NOT NULL and immutable after subscribe (user-chosen `-a` tokens), so there is no
     username/tg<id>/topic fallback chain — the alias IS the file part."""
     name = f"{alias}_{'merged' if merged else period.label}.md"
     directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
