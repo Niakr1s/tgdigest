@@ -395,9 +395,10 @@ def _cmd_channels(settings: Settings, remove_specs: list[str] | None = None) -> 
         return 0
 
     def token(r) -> str:
-        if r["alias"]:
-            return str(r["alias"])
-        return f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}"
+        base = str(r["alias"]) if r["alias"] else (f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}")
+        # Topic-only shells are parents of individually-subscribed topics, not enrolled scopes —
+        # mark them so the inventory never reads as a whole-channel subscription.
+        return f"{base} (topic-only)" if not int(r["whole_channel"]) else base
 
     name_w = max(len(token(r)) for r in rows) + 2
     print(f"{'ALIAS':<{name_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
@@ -440,8 +441,13 @@ def _cmd_aliases(settings: Settings, store: Store, specs: list[str] | None = Non
 
 
 def _print_alias_listing(store: Store, rows: list, scoped: set[int] | None = None) -> None:
-    """Pure-DB alias listing: one row per channel (identity + alias + title), then every
-    individually-subscribed topic with the tokens it can be targeted with."""
+    """Pure-DB alias listing: one row per enrolled channel (identity + alias + title), then every
+    individually-subscribed topic with the tokens it can be targeted with.
+
+    Topic-only shells (`whole_channel=0`) are hidden from UNSCOPED listings — they are parents of
+    subscribed topics, not scopes in their own right (their topics show below with parent targets).
+    An explicitly-scoped `aliases -c <shell>` still shows the requested row, marked `(topic-only)`.
+    """
     if not rows:
         print("No channels stored yet. Add one with e.g.:  tgdigest telegram subscribe -c @username -a <alias>")
         return
@@ -449,17 +455,27 @@ def _print_alias_listing(store: Store, rows: list, scoped: set[int] | None = Non
     def ident(r) -> str:
         return f"@{r['username']}" if r["username"] else f"tg{r['tg_id']}"
 
-    name_w = max(len(ident(r)) for r in rows) + 2
-    alias_w = max(max((len(str(r["alias"] or "—")) for r in rows), default=5), 5) + 2
-    print(f"{'CHANNEL':<{name_w}} {'ALIAS':<{alias_w}} TITLE")
+    shown = [r for r in rows if scoped is not None or int(r["whole_channel"])]
+
+    def title_cell(r) -> str:
+        cell = (r["title"] or "")[:48]
+        return f"{cell} (topic-only)" if not int(r["whole_channel"]) else cell
+
     missing = 0
-    for r in rows:
-        alias = str(r["alias"]) if r["alias"] else "—"
-        if not r["alias"]:
-            missing += 1
-        print(f"{ident(r):<{name_w}} {alias:<{alias_w}} {(r['title'] or '')[:48]}")
+    if shown:
+        name_w = max(len(ident(r)) for r in shown) + 2
+        alias_w = max(max((len(str(r["alias"] or "—")) for r in shown), default=5), 5) + 2
+        print(f"{'CHANNEL':<{name_w}} {'ALIAS':<{alias_w}} TITLE")
+        for r in shown:
+            alias = str(r["alias"]) if r["alias"] else "—"
+            # Shells never count toward the missing-alias hint — enrolling a parent whole is a
+            # deliberate `subscribe -c` decision, not an unfinished business item.
+            if not r["alias"] and int(r["whole_channel"]):
+                missing += 1
+            print(f"{ident(r):<{name_w}} {alias:<{alias_w}} {title_cell(r)}")
 
     subs = [s for s in store.list_topic_subs() if scoped is None or int(s["tg_id"]) in scoped]
+    printed_subs = False
     if subs:
         by_tg = {int(r["tg_id"]): r for r in rows}
         aw = max(max(len(str(s["alias"])) for s in subs), 5) + 2
@@ -469,9 +485,13 @@ def _print_alias_listing(store: Store, rows: list, scoped: set[int] | None = Non
             title = (s["topic_title"] or f"#{int(s['topic_id'])}")[:48]
             target = f"{parent['alias'] or parent['username'] or int(s['tg_id'])}/{int(s['topic_id'])}"
             print(f"  {str(s['alias']):<{aw}}{target} — {title} ({int(s['post_count'])} post(s))")
+        printed_subs = True
 
     if missing:
         print(f"\n{missing} channel(s) without an alias yet — assign one with `tgdigest telegram subscribe -c <spec> -a <alias>`.")
+    elif not shown and not printed_subs:
+        # Defensive fallback: nothing enumerable on either surface (e.g. a shell row whose subs are gone).
+        print("Nothing enrolled or subscribed yet — topics appear here once you `telegram subscribe -t ... -a <alias>` one.")
 
 
 def _check_alias_token(alias: str, reserved: dict[str, str], what: str) -> None:
@@ -864,7 +884,9 @@ async def _login_async(settings: Settings) -> None:
         await client.disconnect()
 
 
-async def _fetch_phase(settings: Settings, store: Store, specs: list[str] | None, *, mode: str = "window"):
+async def _fetch_phase(settings: Settings, store: Store, specs: list | None, *, mode: str = "window"):
+    """One client lifecycle around `fetch_all`/`update_all`. Targets are plain live specs (username/
+    peer id) or `(spec, tid)` tuples — a tuple anchors that ONE refresh to a single forum topic."""
     from .fetch import fetch_all, start_client, update_all
 
     client = await start_client(settings)
@@ -1025,18 +1047,22 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     is stated in its header.
     A scope whose output file already exists is skipped outright for that period — no fetch, no LLM
     call — unless `-f`/`--force` asks for regeneration: an existing digest is a user artifact (rule
-    9). A channel enters the catch-up queue only while *some* of its scopes still has a missing file
-    for *some* selected period; one successful uncapped catch-up then guarantees complete stored data
-    for every selected day (message ids are monotonic). A channel whose refresh fails (or that was
-    never reachable) is skipped — summarizing partial data would be misleading.
+    9). A channel enters the catch-up plan only while *some* of its scopes still has a missing file
+    for *some* selected period; one successful uncapped whole-channel catch-up then guarantees complete
+    stored data for every selected day (message ids are monotonic). A channel whose needs are
+    exclusively individually-subscribed topics instead gets ONE ANCHORED task per topic — resuming at
+    that topic's own watermark, so a topic-only subscription never drags the rest of the chat in. A
+    refresh failure skips its scope(s): summarizing partial data would be misleading. Gating is
+    task-granular — one failed anchored task costs only its own topic scope, never a sibling's.
 
     Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS` suffix to digest a single forum topic
     (thread-filtered); the alias form resolves through the durable topic_subs store, and a bare
     token that matches no channel may be a subscribed topic alias on its own (the Telegram alias
     pool is globally unique — never ambiguous). Targets dedupe on (channel, resolved topic id), so
     the same group can be digested whole and per-topic in one run. Channel specs accept stored
-    aliases too (rule 15) — resolved after username/numeric forms. Refreshing is always channel-level
-    — one catch-up covers every spec of that group. Whole-channel digests of forum-shaped data get a
+    aliases too (rule 15) — resolved after username/numeric forms. Refreshes match each scope's need:
+    an enrolled channel is caught up whole once (covering every spec of that group), while a topic
+    scope without whole enrollment refreshes ANCHORED to its own topic. Whole-channel digests of forum-shaped data get a
     topic-grouped prompt (see summarize_channel); there is deliberately no `chan/general`
     pseudo-spec: NULL-thread posts only appear here, as the leading "No topic" section. With no
     specs at all, EVERY stored scope is digested: enrolled whole channels plus each individually
@@ -1061,24 +1087,21 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     # slots resolve against topic_subs here and again after refresh; both agree because subscriptions
     # are durable rows that nothing in a fetch run can create or change. Under `--merged` the same
     # gate checks each scope's fixed `_merged.md` rolling file instead of period-dated ones.
-    to_fetch: list = []          # specs handed to the fetch phase (catch-up mode)
-    refresh_targets: set[int] = set()  # tg_ids targeted for refresh (skip candidates if they fail)
+    # Catch-up plan keyed by channel: which scopes still need a refresh (None = the whole channel,
+    # an int = one forum topic). Materialized below into fetch-phase tasks once every scope is seen.
+    needs: dict[int, set[int | None]] = {}
+    live_of: dict[int, int | str] = {}  # tg_id -> spec Telethon can resolve live (never an alias)
 
     def queue_channel(row, tid: int | None) -> None:
-        """Skip-gate one scope; enqueue its channel for catch-up while anything is missing."""
+        """Skip-gate one scope; record its channel for catch-up while anything is missing."""
         tg_id = int(row["tg_id"])
         if not force and all(
             output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
             for pe in periods
         ):
             return              # every selected day already digested — this scope needs no work
-        if tg_id in refresh_targets:
-            return              # one catch-up per channel covers all of its scopes
-        refresh_targets.add(tg_id)
-        # Hand the fetch phase something Telethon can resolve live (username/peer id), never an
-        # alias string — aliases are a database-side spec surface only. Topic scopes ride their
-        # parent's whole-channel catch-up: stored thread stamps scope them at digest time.
-        to_fetch.append(row["username"] or tg_id)
+        needs.setdefault(tg_id, set()).add(tid)
+        live_of[tg_id] = row["username"] or tg_id
 
     if explicit_specs:
         for (_chan, tslot), spec in zip(parsed, explicit_specs):
@@ -1109,7 +1132,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     else:
         # Default: every stored scope — enrolled whole channels plus each individually-subscribed
         # topic. Topic-only shells (whole_channel=0) contribute only their topics, never a
-        # whole-channel pull; one catch-up per parent channel covers all of its scopes.
+        # whole-channel pull; an enrolled channel's whole catch-up covers its subscribed topics too.
         for r in by_id.values():
             if r["whole_channel"]:
                 queue_channel(r, None)
@@ -1118,16 +1141,27 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             if owner is not None:
                 queue_channel(owner, int(s["topic_id"]))
 
-    refreshed_ids: set[int] = set()
+    # Materialize the plan: a whole-channel need collapses to ONE plain-spec catch-up that covers
+    # every topic scope of that channel; otherwise each topic gets its own ANCHORED task resuming at
+    # its watermark — subscribing one topic never drags the rest of the chat in. Plain specs keep
+    # the legacy shape (`_run_targets` accepts both); tuples anchor a single forum topic.
+    to_fetch: list = []
+    for tg_id, tids in needs.items():
+        if None in tids:
+            to_fetch.append(live_of[tg_id])
+        else:
+            to_fetch.extend((live_of[tg_id], tid) for tid in sorted(tids))
+
+    refreshed: set[tuple[int, int | None]] = set()  # successful (tg_id, anchor) pairs — task-granular
     if to_fetch:
-        print(f"Catching up {len(to_fetch)} channel(s) from Telegram before summarizing ...", flush=True)
+        print(f"Catching up {len(to_fetch)} target(s) from Telegram before summarizing ...", flush=True)
         try:
             results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
             for res in results:
-                refreshed_ids.add(int(res.tg_id))
+                refreshed.add((int(res.tg_id), getattr(res, "thread_id", None)))
         except Exception as exc:  # noqa: BLE001 — e.g. missing credentials / proxy down; keep going with fresh channels
             print(
-                f"ERROR catching up {len(to_fetch)} channel(s): {exc} — check credentials/proxy "
+                f"ERROR catching up {len(to_fetch)} target(s): {exc} — check credentials/proxy "
                 "or run `tgdigest telegram update`/`tgdigest telegram fetch` first; unrefreshable channels will be skipped",
                 file=sys.stderr,
             )
@@ -1204,10 +1238,11 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                     display = row["title"] or (f"@{row['username']}" if row["username"] else f"tg{tg_id}")
                     print(f"[{display}] {existing} exists — skipping (-f to regenerate)", flush=True)
                     continue
-            if tg_id in refresh_targets and tg_id not in refreshed_ids:
+            if tg_id in needs and (tg_id, None) not in refreshed and (tg_id, tid) not in refreshed:
                 failures += 1
+                scope_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
                 print(
-                    f"ERROR @{row['username'] or tg_id}: needs a Telegram refresh before summarizing "
+                    f"ERROR {scope_disp}: needs a Telegram refresh before summarizing "
                     "but the refresh failed — skipping (re-run after fixing credentials/proxy)",
                     file=sys.stderr,
                 )

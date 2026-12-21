@@ -721,11 +721,12 @@ async def spy_raises(settings_, store_, specs, **kw):
 
 
 async def spy_success(settings_, store_, spec_list, **kw):
-    """Catch-up that succeeds for every queued channel with zero new posts.
+    """Catch-up that succeeds for every queued target with zero new posts.
 
     Resolves each queued spec back to its stored row so _run_summarize's refresh
-    bookkeeping sees the channels as refreshed and digestion proceeds - an offline-safe
-    stand-in for a real Telegram round-trip.
+    bookkeeping sees the targets as refreshed and digestion proceeds - an offline-safe
+    stand-in for a real Telegram round-trip. Tasks are plain live specs or (spec, tid)
+    tuples; anchored results stamp thread_id exactly like fetch.update_channel does.
     """
     fetch_calls.append(list(spec_list))
     rows = store_.list_channels()
@@ -733,11 +734,12 @@ async def spy_success(settings_, store_, spec_list, **kw):
     by_id = {int(r["tg_id"]): r for r in rows}
     results = []
     for s in spec_list:
-        row = by_user.get(str(s).lower()) if isinstance(s, str) else by_id.get(int(s))
+        spec, tid = s if isinstance(s, tuple) else (s, None)
+        row = by_user.get(str(spec).lower()) if isinstance(spec, str) else by_id.get(int(spec))
         tg = int(row["tg_id"]) if row is not None else 0
         results.append(FetchResult(
             tg_id=tg, username=row["username"] if row else None,
-            title=row["title"] if row else None, new_posts=0,
+            title=row["title"] if row else None, new_posts=0, thread_id=tid,
         ))
     return results, 0
 
@@ -1672,8 +1674,8 @@ try:
     with contextlib.redirect_stdout(out_sh2):
         # -f: same reason - pb/pb2 above already wrote the topic-scoped file
         rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", f"forumgroup/{TA}", "-f"])
-    assert rc == 0 and fetch_calls[-1] == ["forumgroup"], \
-        f"topic-scoped run must still catch up at channel level: {fetch_calls}"
+    assert rc == 0 and fetch_calls[-1] == [("forumgroup", TA)], \
+        f"explicit topic composite must anchor its catch-up to that ONE topic: {fetch_calls}"
     assert "--- Topic:" not in caps[-1], "topic-scoped CLI run stays flat, no sections"
 
     # -- topics command: live listing + cache, dedupe across spec forms, stored-only validation
@@ -1818,7 +1820,78 @@ try:
         rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml"])
     assert rc == 0 and default_tasks[-1][1] == "window" and ("shellchan", 911) in default_tasks[-1][0], default_tasks[-1]
 
-    # cleanup: the shell row cascades its subscription away; betatopic goes too
+    # -- summarize catch-up is ANCHORED per subscribed-topic scope: a topic-only shell never drags
+    # the whole chat in, while an enrolled channel's single plain-spec catch-up covers its topics ----
+    store.add_topic_sub(TG_SHELL, 912, "shelltopic2")  # second topic on the same shell
+
+    cli_mod._fetch_phase = spy_success
+    out_sm = io.StringIO()
+    with contextlib.redirect_stdout(out_sm):
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-14"])
+    assert rc == 0, (rc, out_sm.getvalue())
+    sm_tasks = fetch_calls[-1]
+    assert ("shellchan", 911) in sm_tasks and ("shellchan", 912) in sm_tasks, \
+        f"shell topics get anchored summarize tasks: {sm_tasks}"
+    assert "shellchan" not in sm_tasks and (TG_SHELL, None) not in sm_tasks, \
+        f"a topic-only shell must NEVER be caught up whole by summarize: {sm_tasks}"
+    assert ("forumgroup", TB) not in sm_tasks and "forumgroup" in sm_tasks, \
+        f"enrolled channels catch up whole once; their subscribed topics ride along: {sm_tasks}"
+
+    # task-granular failure gating: one anchored task fails -> ONLY its scope skips with an ERROR;
+    # the sibling topic scope of the same channel still digests (and no stale-data leak either way)
+    async def spy_partial(settings_, store_, tasks, **kw):
+        fetch_calls.append(list(tasks))
+        rows = store_.list_channels()
+        by_user = {(r["username"] or "").lower(): r for r in rows if r["username"]}
+        by_id = {int(r["tg_id"]): r for r in rows}
+        results = []
+        for s in tasks:
+            spec, tid = s if isinstance(s, tuple) else (s, None)
+            if tid == 912:
+                continue  # simulate THIS anchored task failing; the sibling must survive it
+            row = by_user.get(str(spec).lower()) if isinstance(spec, str) else by_id.get(int(spec))
+            results.append(FetchResult(
+                tg_id=int(row["tg_id"]) if row is not None else 0,
+                username=row["username"] if row else None, title=row["title"] if row else None,
+                new_posts=0, thread_id=tid,
+            ))
+        return results, 1
+
+    cli_mod._fetch_phase = spy_partial
+    err_pf = io.StringIO()
+    out_pf = io.StringIO()
+    with contextlib.redirect_stdout(out_pf), contextlib.redirect_stderr(err_pf):
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-14"])
+    pf_err, pf_out = err_pf.getvalue(), out_pf.getvalue()
+    assert rc == 1 and "/912: needs a Telegram refresh" in pf_err, (rc, pf_err)
+    assert "/911: needs a Telegram refresh" not in pf_err, f"the sibling scope must not be skipped: {pf_err}"
+    assert "@shellchan / #911] no posts in period" in pf_out, \
+        f"the surviving topic scope still reaches the digest phase: {pf_out}"
+
+    # -- listings: `channels` marks topic-only shells; UNSCOPED `aliases` hides them entirely (their
+    # topics stay listed with parent targets); a scoped lookup shows the requested row, marked -------
+    out_chs = io.StringIO()
+    with contextlib.redirect_stdout(out_chs):
+        rc_chs = cli_mod.main(["telegram", "channels", "--config", "config.toml"])
+    chs_txt = out_chs.getvalue()
+    assert rc_chs == 0 and "@shellchan (topic-only)" in chs_txt, chs_txt
+
+    out_als2 = io.StringIO()
+    with contextlib.redirect_stdout(out_als2):
+        rc_al2 = cli_mod.main(["telegram", "aliases", "--config", "config.toml"])
+    als2_txt = out_als2.getvalue()
+    assert "@shellchan" not in als2_txt and "(topic-only)" not in als2_txt, \
+        f"unscoped aliases must hide topic-only shells: {als2_txt}"
+    assert "shelltopic" in als2_txt and "shellchan/911" in als2_txt, \
+        f"subscribed topics stay listed with their parent targets: {als2_txt}"
+
+    out_alsc = io.StringIO()
+    with contextlib.redirect_stdout(out_alsc):
+        rc_alc = cli_mod.main(["telegram", "aliases", "--config", "config.toml", "-c", "@shellchan"])
+    alsc_txt = out_alsc.getvalue()
+    assert rc_alc == 0 and "(topic-only)" in alsc_txt and "shelltopic" in alsc_txt, (rc_alc, alsc_txt)
+
+    # cleanup: the shell row cascades its subscriptions away; betatopic goes too
     store.remove_channel(TG_SHELL)
     store.remove_topic_sub(TG_FORUM, TB)
 

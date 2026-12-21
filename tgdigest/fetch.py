@@ -39,6 +39,7 @@ class FetchResult:
     forum_topics: int = 0        # topics cached for this run (0 when the chat is not a forum)
     thread_stamped: int = 0      # posts mapped to a topic during this run
     senders_cached: int = 0      # sender identities newly added to the users cache this run
+    thread_id: int | None = None  # the ONE forum topic this refresh was anchored to (None = whole channel)
 
 
 _URL_PREFIXES = ("http://", "https://")
@@ -475,7 +476,7 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
     limit = settings.digest.fetch_limit  # 0 means unlimited window
     new, topics_cached, stamped, senders_cached = await _download_newer(
         client, entity, store, tg_id, min_id=None, limit=limit if limit > 0 else None, reply_to=thread_id)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, thread_id=thread_id)
 
 
 async def update_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None) -> FetchResult:
@@ -502,7 +503,7 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
             )
         new, topics_cached, stamped, senders_cached = await _download_newer(
             client, entity, store, tg_id, min_id=watermark, limit=None, reply_to=thread_id)
-        return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
+        return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, thread_id=thread_id)
 
     existing_max = store.max_message_id(tg_id)
     if existing_max <= 0:
@@ -513,7 +514,7 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
         )
 
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
-    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
+    return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, thread_id=thread_id)
 
 
 @dataclass
