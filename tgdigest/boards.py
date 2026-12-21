@@ -46,6 +46,13 @@ from .db import Store
 # Board code as api2ch accepts it on the wire ([a-z0-9_]+); specs are normalized to lowercase.
 _BOARD_RE = re.compile(r"[a-z0-9_]+")
 
+# Registry of known board providers (sources). 2ch is the only adapter today; a future imageboard
+# registers its name here TOGETHER WITH its own lazily-imported client module and per-source sync/URL
+# dispatch — the CLI's `board -p/--provider` flag validates against this tuple, so an entry without
+# an adapter would promise what cannot be served. Landing plan lives in AGENTS.md (multi-source note).
+BOARD_PROVIDERS = ("2ch",)
+DEFAULT_BOARD_PROVIDER = "2ch"
+
 @dataclass
 class BoardSyncResult:
     """Outcome of one sync pass over a board subscription (initial or catch-up — same code path)."""

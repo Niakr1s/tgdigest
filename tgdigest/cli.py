@@ -15,7 +15,7 @@ from . import __version__
 from .aliases import alias_suffix, reserved_tokens, username_alias, valid_alias
 from .config import ConfigError, Settings, load_settings
 from .db import Store
-from .boards import parse_board_spec, parse_watch_spec, thread_url, validate_board_code
+from .boards import BOARD_PROVIDERS, DEFAULT_BOARD_PROVIDER, parse_board_spec, parse_watch_spec, thread_url, validate_board_code
 from .fetch import (
     ConnectionFailedError,
     normalize_channel_spec,
@@ -111,7 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gsum.add_argument(
         "--merged", action="store_true",
         help="write ONE rolling digest per scope as telegram_<scope>_merged.md / "
-             "board_<alias>_merged.md instead of one file per day (selection must be contiguous; "
+             "board_2ch_<alias>_merged.md instead of one file per day (selection must be contiguous; "
              "fixed names with no date — the headers show which window they cover, and -f refreshes "
              "existing ones)",
     )
@@ -246,6 +246,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="2ch boards provider: subscribe to numbered-thread series and keep them current",
     )
     bd.set_defaults(provider="board")
+    # Board source selection at the NAMESPACE level (`tgdigest board -p 2ch list ...`): argparse validates
+    # against boards.BOARD_PROVIDERS, so an unregistered provider dies rc 2 before any work. dest is
+    # deliberately NOT "provider" — that name carries the routing stamp set just above (set_defaults), and
+    # a same-dest leaf-visible default would clobber it through the subparser merge: the --config lesson
+    # from v0.36 in reverse. Validation-only until adapters exist: every stored row is 2ch today, so the
+    # value flows nowhere observable — new sources wire it into per-row dispatch when they land.
+    bd.add_argument(
+        "-p", "--provider", dest="source", metavar="PROVIDER", choices=BOARD_PROVIDERS,
+        default=DEFAULT_BOARD_PROVIDER,
+        help="board provider to work against — '2ch' is the only source with an adapter so far "
+             "(the default); more imageboards register over time",
+    )
     bd_sub = bd.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
 
     bsub = bd_sub.add_parser(
@@ -331,7 +343,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_time_selectors(bsum)
     bsum.add_argument(
         "--merged", action="store_true",
-        help="write ONE rolling digest per subscription as board_<alias>_merged.md instead of one "
+        help="write ONE rolling digest per subscription as board_2ch_<alias>_merged.md instead of one "
              "file per day (selection must be contiguous; fixed name with no date — the header shows "
              "which window it covers, and -f refreshes an existing one)",
     )
@@ -1654,7 +1666,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     Board sibling of `_run_summarize` with the same contracts: every selector contributes days to one
     union; by default each selected day gets its own digest (chronological) under out/<label>/, and
-    `--merged` collapses a contiguous selection into ONE rolling `board_<alias>_merged.md` per subscription.
+    `--merged` collapses a contiguous selection into ONE rolling `board_2ch_<alias>_merged.md` per subscription.
     A scope whose output file already exists is skipped outright for that period — no sync, no LLM call —
     unless `-f` asks for regeneration (an existing digest is a user artifact). Unlike Telegram there are
     no topic slots and aliases never change after subscribe, so kind-addressed targets (`-m` series /

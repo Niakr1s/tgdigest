@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 
+from .boards import DEFAULT_BOARD_PROVIDER
 from .config import Settings
 from .db import Store
 from .periods import Period
@@ -654,16 +655,22 @@ def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit:
     return header + "\n\n".join(blocks)
 
 
-def board_output_path(settings: Settings, alias: str, period: Period, *, merged: bool = False) -> Path:
+def board_output_path(
+    settings: Settings, alias: str, period: Period, *,
+    merged: bool = False, source: str = DEFAULT_BOARD_PROVIDER,
+) -> Path:
     """Resolve one subscription's digest file path — the shared gate/writer name source.
 
-    Board analog of `output_path`: daily files land under `out/<period.label>/board_<alias>_<label>.md`,
-    `--merged` scopes use the fixed rolling `board_<alias>_merged.md` at the out/ root. The
-    `board_` prefix mirrors Telegram's `telegram_` one — alias tokens live in separate namespaces,
-    so identical tokens can never collide in the shared out/ tree. Unlike Telegram,
-    board aliases are NOT NULL and immutable after subscribe (user-chosen `-a` tokens), so there is no
-    username/tg<id>/topic fallback chain — the alias IS the file part."""
-    name = f"board_{alias}_{'merged' if merged else period.label}.md"
+    Board analog of `output_path`: daily files land under
+    `out/<period.label>/board_<source>_<alias>_<label>.md`, `--merged` scopes use the fixed rolling
+    `board_<source>_<alias>_merged.md` at the out/ root. The source segment makes artifacts
+    self-describing detached from any DB — a copied `board_2ch_g_thread.md` says what it is — and keeps
+    future imageboards (`board_4chan_…`) collision-free even under one shared alias pool. It defaults to
+    boards.DEFAULT_BOARD_PROVIDER ('2ch': every stored row today), so gate/writer callers pass nothing
+    until rows carry their own source column. Unlike Telegram, board aliases are NOT NULL and immutable
+    after subscribe (user-chosen `-a` tokens), so there is no username/tg<id>/topic fallback chain —
+    the alias IS the file part."""
+    name = f"board_{source}_{alias}_{'merged' if merged else period.label}.md"
     directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
     return directory / name
 
@@ -742,7 +749,7 @@ def summarize_board(
     posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped, sections=sections, section_heading="", linkify=_board_md_links)
     text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
 
-    path = board_output_path(settings, alias, period, merged=merged)
+    path = board_output_path(settings, alias, period, merged=merged)  # source defaults to '2ch'; rows carry their own once a second imageboard lands (AGENTS design note)
     path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
     path.write_text(text, encoding="utf-8")
 

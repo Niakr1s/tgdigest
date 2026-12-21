@@ -3893,7 +3893,17 @@ try:
     # --- happy path: one catch-up for the selection, exactly one LLM pass, file contract pinned -----
     day_pe = resolve_periods(board_flags(day="2026-12-15"))[0]
     daily_path = dg.board_output_path(board_settings, "s_gnulinux_thread", day_pe)
-    assert daily_path.name == "board_s_gnulinux_thread_2026-12-15.md" and daily_path.parent.name == "2026-12-15"
+    assert daily_path.name == "board_2ch_s_gnulinux_thread_2026-12-15.md" and daily_path.parent.name == "2026-12-15"
+
+    # Source-segment contract: the default is '2ch' (every stored row today), but an explicit source
+    # flows into both forms verbatim — that's how a future imageboard's files will read. Per rule 9's
+    # precedent, a file under the PRE-segment name lingers untouched while regeneration writes alongside.
+    assert dg.board_output_path(board_settings, "x", day_pe).name == "board_2ch_x_2026-12-15.md"
+    assert dg.board_output_path(board_settings, "x", day_pe, merged=True).name == "board_2ch_x_merged.md"
+    assert dg.board_output_path(board_settings, "x", day_pe, source="4chan").name == "board_4chan_x_2026-12-15.md"
+    legacy_day = daily_path.parent / ("board_s_gnulinux_thread_" + day_pe.label + ".md")
+    legacy_day.parent.mkdir(parents=True, exist_ok=True)   # the writer's mkdir hasn't run yet at this point
+    legacy_day.write_text("legacy pre-source-segment artifact", encoding="utf-8")
 
     cli_s1 = SeriesClient()   # empty listing + no after_posts → sync adopts/polls nothing, stamps freshness
     bmod.create_board_client = lambda: cli_s1
@@ -3906,6 +3916,7 @@ try:
     assert f"[s_gnulinux_thread] digest written to {daily_path}" in out_s1
     assert daily_path.exists() and cli_s1.closed is True                              # client lifecycle closes even on success
 
+    assert legacy_day.read_text(encoding="utf-8") == "legacy pre-source-segment artifact"   # gate never recognizes pre-segment names — they linger untouched (rule 9)
     assert len(board_stub_calls) == 1, "exactly one LLM pass per scope per period"
     sys_p1, user_p1 = board_stub_calls[0]
     # System prompt pins — nameless-conversation rules, the keep-threads-distinct rule for grouped
@@ -4014,7 +4025,7 @@ try:
 
     # --- --merged rolling artifact at the out/ root; skip-if-exists + -f like daily files -----------
     merged_path = dg.board_output_path(board_settings, "s_gnulinux_thread", day_pe, merged=True)
-    assert merged_path.name == "board_s_gnulinux_thread_merged.md" and merged_path.parent == board_settings.paths.out_dir
+    assert merged_path.name == "board_2ch_s_gnulinux_thread_merged.md" and merged_path.parent == board_settings.paths.out_dir
     cli_s8 = SeriesClient()
     bmod.create_board_client = lambda: cli_s8
     rc_mm, out_mm, err_mm = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
@@ -4133,7 +4144,7 @@ assert rc_wd == 0 and err_wd == "" and cli_watch.closed is True
 assert cli_watch.calls == [("posts_after", "s", 424242, 502)]                # watermark-as-is poll (MAX post_num — file-only counts); ZERO listing calls — watches never reconcile
 assert "s_424242: adopted 0 thread(s), +1 post(s)" in out_wd                # catch-up narration uniform with series (nothing new to adopt; boundary deduped)
 watch_path = dg.board_output_path(board_settings, "s_424242", resolve_periods(board_flags(day="2026-12-15"))[0])
-assert watch_path.name == "board_s_424242_2026-12-15.md" and watch_path.parent.name == "2026-12-15"   # the rule-9 contract, verbatim for watches
+assert watch_path.name == "board_2ch_s_424242_2026-12-15.md" and watch_path.parent.name == "2026-12-15"   # the rule-9 contract, verbatim for watches
 assert f"[s_424242] digest written to {watch_path}" in out_wd
 assert len(board_stub_calls) == n_stub_before + 1                            # exactly one LLM pass
 
@@ -4356,7 +4367,7 @@ credentials = "empty_creds.toml"
     assert len(fetch_calls) > n_f_d and len(sync_calls) > n_s_d, "both providers must catch up before digesting"
     assert "Telegram:" in stdout_d and "Board subscriptions:" in stdout_d, stdout_d
     assert "\n\nBoard subscriptions:" in stdout_d, f"phase separator must separate the providers: {stdout_d!r}"
-    for name in (f"telegram_gchan_{YL}.md", f"telegram_dup_{YL}.md", f"board_gsub_{YL}.md", f"board_dup_{YL}.md"):
+    for name in (f"telegram_gchan_{YL}.md", f"telegram_dup_{YL}.md", f"board_2ch_gsub_{YL}.md", f"board_2ch_dup_{YL}.md"):
         p = gsettings.paths.out_dir / YL / name
         assert p.is_file() and "Global digest body." in p.read_text(), f"missing {p}"
 
@@ -4382,7 +4393,7 @@ credentials = "empty_creds.toml"
     with contextlib.redirect_stdout(io.StringIO()):
         rcG = cli_mod.main(["summarize", "--yesterday", "--merged", "--config", "globalcfg.toml"])
     assert rcG == 0, rcG
-    for name in ("telegram_gchan_merged.md", "telegram_dup_merged.md", "board_gsub_merged.md", "board_dup_merged.md"):
+    for name in ("telegram_gchan_merged.md", "telegram_dup_merged.md", "board_2ch_gsub_merged.md", "board_2ch_dup_merged.md"):
         p = gsettings.paths.out_dir / name
         assert p.is_file() and "Global digest body." in p.read_text(), f"missing {p}"
     n_f_g, n_s_g = len(fetch_calls), len(sync_calls)
@@ -4488,7 +4499,7 @@ print("PASS listing prettification: ellipsis on truncated table titles; nested f
 # --- CLI ergonomics pins: bare-invocation help, top-level --config precedence, --dry-run removals ----
 # A) Bare invocations print their namespace's help with rc 0 (exploration-friendly); invalid choices
 #    still die in argparse — the guard-loop entries above already pin that shape for specifiers.
-for argv_bare, needle_bare in (([], "usage: tgdigest"), (["telegram"], "login"), (["board"], "subscribe")):
+for argv_bare, needle_bare in (([], "usage: tgdigest"), (["telegram"], "login"), (["board"], "subscribe"), (["board"], "--provider")):
     out_bare, err_bare = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out_bare), contextlib.redirect_stderr(err_bare):
         rc_bare = cli_mod.main(argv_bare)
@@ -4591,9 +4602,29 @@ with contextlib.redirect_stdout(out_rm2):
     rc_rm2 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--remove", "drychan"])
 assert rc_rm2 == 0 and "Removed tg7401 (drychan) (1 post(s))" in out_rm2.getvalue(), out_rm2.getvalue()
 dstore.close()
+
+# E) Board provider flag `-p/--provider`: namespace-validated against boards.BOARD_PROVIDERS — the
+#    explicit default is byte-identical to omitting it; an unregistered source dies in argparse rc 2.
+out_pd, err_pd = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_pd), contextlib.redirect_stderr(err_pd):
+    rc_pd0 = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml"])
+out_pe, err_pe = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_pe), contextlib.redirect_stderr(err_pe):
+    rc_pd1 = cli_mod.main(["board", "-p", "2ch", "subscriptions", "--config", "drycfg.toml"])
+assert rc_pd0 == 0 and rc_pd1 == 0 and err_pd.getvalue() == "" and err_pe.getvalue() == "", (rc_pd0, rc_pd1)
+assert out_pd.getvalue() == out_pe.getvalue(), "explicit -p 2ch must be byte-identical to the default"
+err_pb = io.StringIO()
+try:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_pb):
+        cli_mod.main(["board", "-p", "4chan", "subscriptions", "--config", "drycfg.toml"])
+    raise AssertionError("unregistered provider must stay rc 2 — argparse choices reject it before any work")
+except SystemExit as exc:
+    assert exc.code == 2 and "4chan" in err_pb.getvalue(), (exc.code, err_pb.getvalue())
+
 print("PASS CLI ergonomics: bare invocations print namespace help (rc 0) while invalid choices stay rc 2;"
       " --config accepted top-level with leaf precedence and documented discovery order; --dry-run previews"
-      " both removal surfaces atomically ('Would remove' lines, kind-aware watch identities, storage untouched)")
+      " both removal surfaces atomically ('Would remove' lines, kind-aware watch identities, storage untouched);"
+      " board -p/--provider is namespace-validated — explicit 2ch byte-identical to the default, unregistered sources rc 2")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")
