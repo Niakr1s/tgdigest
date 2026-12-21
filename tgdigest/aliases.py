@@ -2,15 +2,16 @@
 
 Aliases are short, lowercase, human-friendly names for `-c` specs — [a-z0-9_], 2–40 chars —
 accepted everywhere a username or id is (and forum topics as `<channel>/<topic>` composites).
-Since v0.31 they are ALWAYS user-chosen: `--alias/-a` at subscribe time, never generated. The
+Since v0.31 they are ALWAYS either user-chosen or deterministically adopted — never generated. The
 rules live in AGENTS.md rule 15:
 
 - A channel with a Telegram username always carries its lowercased username as alias — that form is
-  authoritative and deterministic; an explicit `-a` for it must match (or be omitted).
-- Everything else takes the token the user supplies at subscribe time. The Telegram pool (channel
-  aliases ∪ individually-subscribed topic aliases) is globally unique, enforced in code at add time
-  (no index can span two tables); the board namespace is separate — the same token may exist on
-  both providers without collision.
+  authoritative and deterministic, so omitting `-a` adopts it silently; an explicit `-a` must match.
+- Everything else takes the token the user supplies at subscribe time — via `-a`, or (since v0.38)
+  typed into a stdin prompt when `-a` is omitted. The Telegram pool (channel aliases ∪
+  individually-subscribed topic aliases) is globally unique, enforced in code at add time (no index
+  can span two tables); the board namespace is separate — the same token may exist on both providers
+  without collision.
 
 What remains here is deliberately small: the canonical shape check (`valid_alias`), the username →
 alias sanitization used when a channel row already carries its handle, and `alias_suffix`, the one

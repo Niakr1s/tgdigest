@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .aliases import alias_suffix, username_alias
@@ -524,28 +525,50 @@ def _import_limit(settings: Settings) -> int | None:
     return limit if limit > 0 else None
 
 
-async def subscribe_channel(client, store: Store, settings: Settings, spec: int | str, *, alias: str) -> SubscribeResult:
+async def subscribe_channel(client, store: Store, settings: Settings, spec: int | str, *,
+                            alias: str | None = None,
+                            alias_prompt: Callable[[], str] | None = None) -> SubscribeResult:
     """Register a whole-channel subscription and run its first window import.
 
-    The caller (CLI) has already validated the token's shape and namespace collisions before any
+    An explicit `alias` has already been validated by the caller (shape + namespace pool) before any
     network work; what remains enforced here is the username rule — a channel with a Telegram
-    username always carries its lowercased username as spec token, so `-a` must match it. Storage
-    happens only after resolution succeeds, and ANY import failure rolls the row back to its exact
-    pre-call state (a created row is removed; an existing shell/legacy row gets its previous
-    whole-channel enrollment and alias restored), keeping `subscribe` fully retryable — same
-    contract as board series subscribe. ConfigErrors (resolution failures) leave nothing stored by
-    construction: they raise before the first write.
+    username always carries its lowercased username as spec token, so an explicit alias must match it.
+    With NO alias supplied the token is decided right after live resolution: a username'd channel
+    adopts its deterministic canonical form (with a stdout note), and otherwise `alias_prompt` —
+    when given, e.g. the CLI's interactive stdin prompt — supplies a user-chosen token at exactly
+    that moment; with neither, this raises cleanly. Storage happens only after the decision, and ANY
+    import failure rolls the row back to its exact pre-call state (a created row is removed; an
+    existing shell/legacy row gets its previous whole-channel enrollment and alias restored), keeping
+    `subscribe` fully retryable — same contract as board series subscribe. ConfigErrors (resolution
+    failures, missing decision inputs) leave nothing stored by construction: they raise before the
+    first write.
     """
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
     username = getattr(entity, "username", None)
     title = getattr(entity, "title", None)
     canon = username_alias(username)
-    if canon and alias != canon:
-        raise ConfigError(
-            f"channel @{username} carries its username as spec token — subscribe with `-a {canon}` "
-            "(the canonical form is deterministic; a different token would only shadow it)"
-        )
+    if alias is not None and canon:
+        # An explicit token on a username'd channel must BE the canonical form (rule 15).
+        if alias != canon:
+            raise ConfigError(
+                f"channel @{username} carries its username as spec token — subscribe with `-a {canon}` "
+                "(the canonical form is deterministic; a different token would only shadow it)"
+            )
+    elif alias is None and canon:
+        # No explicit token, username derivable: adopt the deterministic canonical form.
+        alias = canon
+        print(f"channel @{username} carries its username as spec token — adopting `{canon}`", flush=True)
+    elif alias is None:
+        # Nothing stored under and nothing derivable: this is the caller's interactive decision
+        # point (the CLI invokes its stdin prompt exactly here). Without a decider there is no
+        # token to store under — rule 15 never generates one.
+        if alias_prompt is None:
+            raise ConfigError(
+                f"channel @{username or tg_id} has no derivable spec token — pass `-a <alias>` "
+                "(user-chosen, [a-z0-9_], 2–40 chars)"
+            )
+        alias = str(alias_prompt())
     prior_whole = store.channel_whole(tg_id)     # None: the row does not exist yet
     prior_alias = store.channel_alias(tg_id)
     assigned_new_alias = False

@@ -10,6 +10,7 @@ import asyncio
 import datetime as dt
 import os
 import sys
+from collections.abc import Callable
 
 from . import __version__
 from .aliases import alias_suffix, reserved_tokens, username_alias, valid_alias
@@ -159,8 +160,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "subscribe", parents=[cfg],
         help="register one entity under a user-chosen alias and import its first window — exactly "
               "one spec flag per invocation: `-c CHANNEL` (whole channel) or `-t CHANNEL/TOPIC_ID` "
-              "(one forum topic). Aliases are never generated; re-registering an enrolled entity just "
-              "reports its stored token",
+              "(one forum topic). Aliases are never auto-generated, but `-a` is optional: username'd "
+              "channels adopt their canonical lowercased username; everything else prompts on stdin. "
+              "Re-registering an enrolled entity just reports its stored token",
     )
     subsc.add_argument(
         "-c", "--channel", metavar="SPEC", dest="chan_spec",
@@ -175,9 +177,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subsc.add_argument(
         "-a", "--alias", metavar="ALIAS", dest="alias",
-        help="spec token [a-z0-9_], 2–40 chars — required for any entity without a stored alias and "
-              "unique across the whole telegram namespace (channels AND subscribed topics share one "
-              "pool); username'd channels must use their lowercased username",
+        help="spec token [a-z0-9_], 2–40 chars, unique across the whole telegram namespace (channels "
+              "AND subscribed topics share one pool) — optional: omitting it makes username'd channels "
+              "adopt their canonical form and everything else prompt on stdin; a username'd channel's "
+              "token must be its lowercased username",
     )
     subsc.add_argument(
         "--limit", type=int, metavar="N",
@@ -266,8 +269,8 @@ def _build_parser() -> argparse.ArgumentParser:
              "flag per invocation: `-m BOARD/SUBJECT-FILTER` for a thread SERIES (filter matched "
              "case-insensitively against live thread titles — every matching numbered thread, including "
              "future roll-overs, belongs to that one scope) or `-s THREAD` for a single-thread WATCH "
-             "(a 2ch thread URL or BOARD/THREAD-NUM). Aliases are never generated; re-subscribing an "
-             "existing subscription just reports its token",
+             "(a 2ch thread URL or BOARD/THREAD-NUM). Nothing is ever generated: omit `-a` and you're "
+             "prompted on stdin; re-subscribing an existing subscription just reports its token",
     )
     bsub.add_argument(
         "-m", "--multi", dest="multi", metavar="BOARD/SUBJECT-FILTER",
@@ -283,10 +286,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bsub.add_argument(
         "-a", "--alias", metavar="ALIAS", dest="alias",
-        help="spec token [a-z0-9_], 2–40 chars — required for a NEW subscription and unique across the "
-             "board namespace (series and watches share one pool; telegram aliases are a separate "
-             "namespace and never collide); re-subscribing an existing subscription takes `-a` only to "
-             "confirm its stored token",
+        help="spec token [a-z0-9_], 2–40 chars, unique across the board namespace (series and watches "
+             "share one pool; telegram aliases are a separate namespace and never collide) — optional: "
+             "omitting it prompts for a new subscription's token on stdin; re-subscribing an existing "
+             "subscription takes `-a` only to confirm its stored token",
     )
 
     bub = bd_sub.add_parser(
@@ -644,11 +647,33 @@ def _check_alias_token(alias: str, reserved: dict[str, str], what: str) -> None:
         raise ConfigError(f"alias {alias!r} is already taken in the telegram namespace — it is {holder}")
 
 
+def _prompt_alias(what: str, check: Callable[[str], None]) -> str:
+    """Ask stdin for a user-chosen spec token (rule 15's interactive path) and return it.
+
+    Loops until the input passes `check` — shape + namespace validation, which names a taken token's
+    holder in its error; every rejection is printed on stderr and re-asks. EOF/Ctrl-C degrades
+    honestly to a clean rc-2 ("pass `-a <alias>` explicitly"), so scripts and cron never hang on an
+    unanswered prompt; piped input works like any stdin reader (no TTY gate)."""
+    while True:
+        try:
+            raw = input(f"no spec token for {what} — enter one ([a-z0-9_], 2–40 chars): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise ConfigError("no alias entered — pass `-a <alias>` explicitly") from None
+        try:
+            check(raw)
+        except ConfigError as exc:
+            print(f"  {exc} — try again", file=sys.stderr, flush=True)
+            continue
+        return raw
+
+
 def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -> int:
-    """`subscribe`: register one entity with a user-chosen alias and import its first window.
+    """`subscribe`: register one entity under a user-chosen alias and import its first window.
 
     Exactly one spec flag per invocation (argparse cannot enforce exclusivity of two optionals — the
-    runtime guard mirrors board subscribe's). Everything the database already knows is validated
+    runtime guard mirrors board subscribe's). `-a` is optional: username'd channels adopt their
+    deterministic canonical token, everything else prompts on stdin (`_prompt_alias`) before any
+    network work; explicit tokens are unchanged. Everything the database already knows is validated
     BEFORE any network work: token shape, namespace collisions, and the username-canonical rule for
     stored rows. Re-registering an enrolled entity is a pure report — zero network, zero writes.
     State-changing runs roll their storage back exactly on import failure (fetch.subscribe_* keeps
@@ -670,7 +695,9 @@ def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -
 
 def _subscribe_channel_cli(settings: Settings, store: Store, raw_chan: str, alias_raw: str) -> int:
     """Whole-channel add/re-enroll path. Stored rows short-circuit to a report when already enrolled;
-    everything else assigns/repairs the token and runs the first window import (with rollback)."""
+    everything else assigns/repairs the token and runs the first window import (with rollback). An
+    omitted `-a` adopts a username'd row's canonical form or prompts before network work; brand-new
+    channels defer the decision to fetch.subscribe_channel, right after live resolution."""
     spec = normalize_channel_spec(raw_chan)  # ConfigError on garbage specs — exit 2, zero network
     by_id, by_user, by_alias = _snapshot(store)
     row = _resolve_row(spec, by_id, by_user, by_alias)
@@ -699,33 +726,44 @@ def _subscribe_channel_cli(settings: Settings, store: Store, raw_chan: str, alia
         # State-changing path: token assignment and/or whole-channel enrollment (+ first window import).
         if not alias_raw:
             if canon:
-                raise ConfigError(
-                    f"channel @{row['username']}'s spec token is its username — subscribe with `-a {canon}` "
-                    "(the canonical form is deterministic; a different token would only shadow it)"
+                # Deterministic adoption — a username'd channel's spec token IS its lowercased username (rule 15).
+                alias_raw = canon
+                print(f"channel @{row['username']} carries its username as spec token — adopting `{canon}`", flush=True)
+            elif want is None:
+                # Nothing stored under and nothing derivable: ask before any network work (interactive path).
+                alias_raw = _prompt_alias(
+                    f"channel {label}", lambda a: _check_alias_token(a, reserved_tokens(store), f"channel {label}")
                 )
-            raise ConfigError(
-                f"channel {label} has no spec token yet — pass `-a <alias>` ([a-z0-9_], 2–40 chars) to subscribe it"
-            )
-        if want is None:  # username-less row: the fresh token must clear the whole namespace pool
+            else:
+                # Rare legacy state — an anonymous row already carrying its own token: enroll under it as-is.
+                alias_raw = str(row["alias"])
+        if want is None:  # fresh user-chosen token must clear the whole namespace pool (adoption never needs this)
             _check_alias_token(alias_raw, reserved_tokens(store), f"channel {label}")
         # Hand Telethon something resolvable live — never an alias string (database-side surface only).
         return _run_subscribe_async(settings, store, chan_spec=(row["username"] or tg_id),
                                     alias=(canon or alias_raw), what=label)
 
-    # Brand-new channel: nothing stored yet; validate the token shape + pool collisions up front.
-    if not alias_raw:
-        raise ConfigError(
-            "subscribing a new channel needs `-a <alias>` ([a-z0-9_], 2–40 chars) — aliases are "
-            "user-chosen and never generated"
-        )
-    _check_alias_token(alias_raw, reserved_tokens(store), f"new channel {str(raw_chan).strip()!r}")
-    return _run_subscribe_async(settings, store, chan_spec=spec, alias=alias_raw, what=str(raw_chan).strip())
+    # Brand-new channel: nothing stored yet. An explicit -a is shape+pool validated up front (zero network);
+    # an omitted one defers to fetch.subscribe_channel — username-ness is only known after live resolution,
+    # where the token is canonically adopted or chosen via the stdin prompt callback. A garbage spec dies as a
+    # clean ConfigError during resolution, before ever reaching the prompt.
+    raw_label = str(raw_chan).strip()
+    if alias_raw:
+        _check_alias_token(alias_raw, reserved_tokens(store), f"new channel {raw_label!r}")
+        prompt = None
+    else:
+        def prompt() -> str:
+            return _prompt_alias(f"new channel {raw_label!r}",
+                                 lambda a: _check_alias_token(a, reserved_tokens(store), f"new channel {raw_label!r}"))
+
+    return _run_subscribe_async(settings, store, chan_spec=spec, alias=alias_raw or None, what=raw_label,
+                                alias_prompt=prompt)
 
 
 def _subscribe_topic_cli(settings: Settings, store: Store, raw_topic: str, alias_raw: str) -> int:
-    """Single-topic add path. Numeric ids only (the alias is assigned here with `-a`, never parsed);
-    an existing subscription reports its token with zero network; otherwise the parent may become a
-    metadata-only shell before the anchored first import."""
+    """Single-topic add path. Numeric ids only (the alias is assigned here — `-a` or the stdin prompt,
+    never parsed from the target); an existing subscription reports its token with zero network;
+    otherwise the parent may become a metadata-only shell before the anchored first import."""
     chan_part, tslot = parse_channel_topic(raw_topic)  # ConfigError on garbage — exit 2; URL non-collision preserved
     if not isinstance(tslot, int):
         raise ConfigError(
@@ -747,29 +785,32 @@ def _subscribe_topic_cli(settings: Settings, store: Store, raw_topic: str, alias
         print(f"  topic #{tslot}: already subscribed as {want}")
         return 0
 
-    if not alias_raw:
-        raise ConfigError(
-            "subscribing a forum topic needs `-a <alias>` ([a-z0-9_], 2–40 chars) — aliases are "
-            "user-chosen and never generated"
-        )
-    _check_alias_token(alias_raw, reserved_tokens(store), what)
+    if alias_raw:
+        _check_alias_token(alias_raw, reserved_tokens(store), what)
+    else:
+        # Topics have no derivable token — ask before any network work (rule 15's interactive path).
+        alias_raw = _prompt_alias(what, lambda a: _check_alias_token(a, reserved_tokens(store), what))
     # Stored parent → its username/peer id (aliases are database-side only); new parent → probe the raw spec.
     live = (row["username"] or tg_id) if row is not None else spec
     return _run_subscribe_async(settings, store, chan_spec=live, alias=alias_raw, topic_id=tslot, what=what)
 
 
-def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | str, alias: str,
-                         topic_id: int | None = None, what: str) -> int:
+def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | str, alias: str | None,
+                         what: str, topic_id: int | None = None,
+                         alias_prompt: Callable[[], str] | None = None) -> int:
     """Client lifecycle for `subscribe` lives here (same pattern as board subscribe). Storage and the
-    first window import run inside fetch.subscribe_*; an import failure has already rolled back to the
-    exact pre-call state there, so it surfaces as ERROR + exit 1 while ConfigErrors stay clean rc-2."""
+    first window import run inside fetch.subscribe_*; an omitted channel alias is decided there — canonical
+    adoption or the `alias_prompt` callback (interactive stdin), invoked exactly post-resolution. An import
+    failure has already rolled back to the exact pre-call state there, so it surfaces as ERROR + exit 1 while
+    ConfigErrors stay clean rc-2."""
     from .fetch import start_client, subscribe_channel, subscribe_topic
 
     async def run():
         client = await start_client(settings)
         try:
             if topic_id is None:
-                return await subscribe_channel(client, store, settings, chan_spec, alias=alias)
+                return await subscribe_channel(client, store, settings, chan_spec, alias=alias,
+                                               alias_prompt=alias_prompt)
             return await subscribe_topic(client, store, settings, chan_spec, topic_id, alias=alias)
         finally:
             await client.disconnect()
@@ -2050,16 +2091,33 @@ def _board_alias_check(alias_raw: str) -> None:
         )
 
 
+def _check_board_token(store: Store, alias_raw: str) -> None:
+    """Shape + board-namespace-pool validation for a user-chosen token — clean rc-2 on any problem.
+
+    Series and watches share ONE pool (board_channels.alias), so a taken token names its holder via
+    describe_subscription. Used by both the explicit `-a` paths and the interactive prompt's re-check."""
+    from .boards import describe_subscription
+
+    _board_alias_check(alias_raw)
+    holder = store.board_channel_by_alias(alias_raw)
+    if holder is not None:
+        raise ConfigError(
+            f"alias {alias_raw!r} is already taken in the board namespace — it belongs to "
+            f"{describe_subscription(holder)}"
+        )
+
+
 def _cmd_board_subscribe(store: Store, args: argparse.Namespace) -> int:
     """`board subscribe`: register ONE subscription under a user-chosen alias and run its first pass.
 
     Exactly one spec flag per invocation (argparse cannot enforce exclusivity of two optionals — the
     runtime guard mirrors telegram subscribe's; aliases pair unambiguously with the entity they name).
     Everything the database knows is validated BEFORE any network work: spec syntax, pair ownership
-    (cross-kind collisions are clean rc-2 errors), token shape and board-namespace uniqueness.
-    Re-subscribing an existing subscription is a pure report — zero network; `-a` may be omitted or
-    must match its stored token. State-changing runs roll their storage back exactly on failure (the
-    boards engine keeps the pre-call state), so subscribe stays retryable."""
+    (cross-kind collisions are clean rc-2 errors), token shape and board-namespace uniqueness. An
+    omitted `-a` prompts on stdin before the client exists (nothing is ever generated); when
+    re-subscribing it may be omitted or must match the stored token. State-changing runs roll their
+    storage back exactly on failure (the boards engine keeps the pre-call state), so subscribe stays
+    retryable."""
     multi_raw = getattr(args, "multi", None)
     single_raw = getattr(args, "single", None)
     if bool(multi_raw) == bool(single_raw):  # covers both-missing and both-given
@@ -2098,18 +2156,12 @@ def _subscribe_series_cli(store: Store, raw_spec: str, alias_raw: str) -> int:
         print(f"  {board}/{subject}: already subscribed as {want}")
         return 0
 
-    if not alias_raw:
-        raise ConfigError(
-            "subscribing a new board subscription needs `-a <alias>` ([a-z0-9_], 2–40 chars) — "
-            "aliases are user-chosen and never generated"
-        )
-    _board_alias_check(alias_raw)
-    holder = store.board_channel_by_alias(alias_raw)
-    if holder is not None:
-        raise ConfigError(
-            f"alias {alias_raw!r} is already taken in the board namespace — it belongs to "
-            f"{describe_subscription(holder)}"
-        )
+    if alias_raw:
+        _check_board_token(store, alias_raw)
+    else:
+        # Nothing derivable (a regex filter with spaces doesn't tokenize safely) — ask before the client exists.
+        alias_raw = _prompt_alias(f"new board series {board}/{subject}",
+                                  lambda a: _check_board_token(store, a))
     return _run_board_add_async(store, board=board, subject_filter=subject, alias=alias_raw,
                                 what=f"{board}/{subject}")
 
@@ -2140,18 +2192,12 @@ def _subscribe_watch_cli(store: Store, raw_spec: str, alias_raw: str) -> int:
         print(f"  {board}/{tnum}: already watched as {want}")
         return 0
 
-    if not alias_raw:
-        raise ConfigError(
-            "watching a new thread needs `-a <alias>` ([a-z0-9_], 2–40 chars) — aliases are "
-            "user-chosen and never generated"
-        )
-    _board_alias_check(alias_raw)
-    holder = store.board_channel_by_alias(alias_raw)
-    if holder is not None:
-        raise ConfigError(
-            f"alias {alias_raw!r} is already taken in the board namespace — it belongs to "
-            f"{describe_subscription(holder)}"
-        )
+    if alias_raw:
+        _check_board_token(store, alias_raw)
+    else:
+        # A watch could pre-fill from its number, but rule 15 stays strict: no generated suggestions.
+        alias_raw = _prompt_alias(f"new board watch {board}/{tnum}",
+                                  lambda a: _check_board_token(store, a))
     return _run_board_add_async(store, board=board, thread_num=tnum, alias=alias_raw,
                                 what=f"{board}/{tnum}")
 

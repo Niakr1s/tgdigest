@@ -6,6 +6,7 @@ and chdirs there — no network is ever touched (Telethon and the LLM endpoint a
 deliberately unreachable). No pytest needed; plain asserts throughout.
 """
 import asyncio
+import builtins
 import contextlib
 import datetime as dt
 import io
@@ -2570,6 +2571,18 @@ def boom_start(*a, **kw):  # zero-network pin: any client creation from here is 
 real_sub_resolve = fmod.resolve_channel
 real_sub_start = getattr(fmod, "start_client", None)
 
+# stdin control for the v0.38 prompt paths: canned responses are consumed in order and an exhausted
+# list raises EOFError exactly like a closed tty — no prompt can ever block this suite.
+_real_input = builtins.input
+_stdin_responses: list[str] = []
+
+
+def _fake_input(prompt=""):
+    if not _stdin_responses:
+        raise EOFError
+    return _stdin_responses.pop(0)
+
+
 # -- exactly one spec flag per invocation (runtime guard — argparse cannot enforce it) ----
 for argv in (["telegram", "subscribe"], ["telegram", "subscribe", "-c", "modetest", "-t", "5100/7"]):
     err_g = io.StringIO()
@@ -2578,12 +2591,18 @@ for argv in (["telegram", "subscribe"], ["telegram", "subscribe", "-c", "modetes
     assert rc == 2 and "exactly one spec flag" in err_g.getvalue(), (rc, err_g.getvalue())
 
 fmod.start_client = boom_start
+builtins.input = _fake_input
 try:
-    # -- new channel without -a -> clean rc-2 naming the requirement ------------------------
+    # -- a STORED anonymous row without -a still prompts before any client exists; an unanswered ----
+    # prompt (closed stdin) degrades honestly to rc-2 naming `-a`, with zero writes and zero network.
+    # (Brand-new channels no longer fail here — their token decision moved to post-resolution.) -----
+    store.add_channel(6192, None, "Prompt Shell")
+    _stdin_responses[:] = []
     err_na = io.StringIO()
     with contextlib.redirect_stderr(err_na):
-        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@brandnew"])
-    assert rc == 2 and "-a <alias>" in err_na.getvalue(), (rc, err_na.getvalue())
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(6192)])
+    assert rc == 2 and "no alias entered" in err_na.getvalue() and "`-a <alias>`" in err_na.getvalue(), (rc, err_na.getvalue())
+    assert store.channel_alias(6192) is None, "an unanswered prompt must write nothing"
 
     # -- invalid token shape + namespace-pool collisions: all rejected before any client ----
     store.add_channel(6190, None, "Sub Taken Host")            # squatter holding the collision token
@@ -2646,12 +2665,17 @@ try:
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(TG_SUB)])  # numeric id too
     assert rc == 0 and "already subscribed as subnews" in out_r2.getvalue(), (rc, out_r2.getvalue())
 
-    # -- an unresolvable handle for a username-less row is NOT the entity: it stays a clean ----
-    # new-channel request demanding -a (never silently matched to a stored channel)
+    # -- an unresolvable handle never silently mutates a stored channel: the token decision is now ----
+    # deferred to post-resolution, so with no stdin answer EOF degrades to rc-2 and the row stays exactly
+    # as it was (resolution legitimately needs the client here — boom disarmed just for this pin)
+    fmod.start_client = fake_start_fc
+    _stdin_responses[:] = []
     err_orph = io.StringIO()
     with contextlib.redirect_stderr(err_orph):
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@subtestnew"])
-    assert rc == 2 and "-a <alias>" in err_orph.getvalue(), (rc, err_orph.getvalue())
+    assert rc == 2 and "no alias entered" in err_orph.getvalue(), (rc, err_orph.getvalue())
+    assert store.channel_alias(TG_SUB) == "subnews" and store.channel_whole(TG_SUB) == 1
+    fmod.start_client = boom_start   # re-arm: the mismatch pin below is a stored-row check — zero network
 
     # -- stored entity + different -a -> clean rc-2 naming the stored token ------------------
     err_mis = io.StringIO()
@@ -2678,6 +2702,25 @@ try:
     assert rc == 2 and "`-a liveuser`" in err_canon.getvalue(), (rc, err_canon.getvalue())
     assert not any(r["tg_id"] == TG_SUBU for r in store.list_channels()), "failed canonical check must store nothing"
 
+    # -- silent canonical adoption: a brand-new username'd channel with NO -a adopts its lowercased ----
+    # username right after live resolution — deterministic rule, never generated (the v0.38 fix path) ---
+    TG_SUBN = 6107
+    fmod.resolve_channel = make_fake_resolve(TG_SUBN, username="AdoptedUser", title=None)
+    fc_ad = FakeClient([FakeMsg(51)])
+
+    async def fake_start_adopt(*a, **kw):
+        return fc_ad
+
+    fmod.start_client = fake_start_adopt
+    out_ad = io.StringIO()
+    with contextlib.redirect_stdout(out_ad):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@adoptish"])
+    assert rc == 0, (rc, out_ad.getvalue())
+    assert store.channel_alias(TG_SUBN) == "adopteduser" and store.channel_whole(TG_SUBN) == 1
+    assert "adopting `adopteduser`" in out_ad.getvalue() and "alias adopteduser" in out_ad.getvalue(), out_ad.getvalue()
+    fmod.resolve_channel = fake_resolve_u   # hand BOTH stubs back to the pins below
+    fmod.start_client = fake_start_live
+
     out_l = io.StringIO()
     with contextlib.redirect_stdout(out_l):
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@liveuserish", "-a", "liveuser"])
@@ -2695,6 +2738,27 @@ try:
     with contextlib.redirect_stdout(out_rp):
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(6103), "-a", "repairme"])
     assert rc == 0 and store.channel_alias(6103) == "repairme" and store.channel_whole(6103) == 1
+
+    # -- prompted token for a username-less fresh channel: shape garbage -> taken token (holder ----
+    # named on stderr) -> accepted; the loop re-asks until stdin yields a valid unique token ----------
+    TG_SUBP = 6108
+    fmod.resolve_channel = make_fake_resolve(TG_SUBP, username=None, title="Prompted Sub")
+    fc_pr = FakeClient([FakeMsg(61)])
+
+    async def fake_start_prompt(*a, **kw):
+        return fc_pr
+
+    fmod.start_client = fake_start_prompt
+    _stdin_responses[:] = ["Bad!", "subtaken", "looped_tok"]   # shape -> pool collision (held by 6190) -> accepted
+    err_lp = io.StringIO()
+    out_lp = io.StringIO()
+    with contextlib.redirect_stdout(out_lp), contextlib.redirect_stderr(err_lp):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(TG_SUBP)])
+    assert rc == 0, (rc, out_lp.getvalue(), err_lp.getvalue())
+    assert store.channel_alias(TG_SUBP) == "looped_tok" and store.channel_whole(TG_SUBP) == 1
+    assert err_lp.getvalue().count("try again") == 2, err_lp.getvalue()          # both rejections narrated
+    assert "invalid alias" in err_lp.getvalue() and "already taken in the telegram namespace" in err_lp.getvalue()
+    assert "alias looped_tok" in out_lp.getvalue(), out_lp.getvalue()
 
     # -- topic subscription on a fresh parent: metadata-only shell + anchored import ---------
     TG_SUBT = 6104
@@ -2725,6 +2789,14 @@ try:
     with contextlib.redirect_stderr(err_t3):
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", f"{TG_SUBT}/71", "-a", "othername"])
     assert rc == 2 and "already subscribed as 'subtopicone'" in err_t3.getvalue(), (rc, err_t3.getvalue())
+
+    # -- a topic add with no -a prompts BEFORE any client exists: boom stays armed through the ----
+    # prompt, so reaching start_client here would crash the suite — EOF degrades to rc-2 instead ---
+    _stdin_responses[:] = []
+    err_t4 = io.StringIO()
+    with contextlib.redirect_stderr(err_t4):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", f"{TG_SUBT}/73"])
+    assert rc == 2 and "no alias entered" in err_t4.getvalue(), (rc, err_t4.getvalue())
 
     # -- rollback: failed whole-channel import leaves no row ---------------------------------
     TG_ROLL = 6105
@@ -2764,6 +2836,7 @@ try:
     assert any(r["tg_id"] == TG_SUBT for r in store.list_channels()), "existing parent must survive a failed topic add"
 
 finally:
+    builtins.input = _real_input
     fmod.resolve_channel = real_sub_resolve
     if real_sub_start is not None:
         fmod.start_client = real_sub_start
@@ -2776,7 +2849,9 @@ assert rc == 0 and "subnews" in out_al.getvalue(), (rc, out_al.getvalue())
 assert "subtopicone" in out_al.getvalue() and "#71" in out_al.getvalue(), out_al.getvalue()
 
 print("PASS telegram subscribe: one-entity guard, pool/shape validation before any network, canonical username rule,"
-      " first-window import kwargs (incl. reply_to anchor), shell creation for topic adds, exact rollback on failure,"
+      " optional -a (silent canonical adoption post-resolution for username'd channels; stdin prompt loops that"
+      " re-ask on shape/collision naming the holder; EOF degrades to rc-2 with zero writes), first-window import"
+      " kwargs (incl. reply_to anchor), shell creation for topic adds, exact rollback on failure,"
       " zero-network re-registration reports + canonical repair")
 # --------------------------------------------------- 2ch board storage ----
 # Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —
@@ -3459,6 +3534,7 @@ assert "-m/--multi" in err_vn.getvalue() and "-s/--single" in err_vn.getvalue()
 _sub_touches: list[int] = []
 _orig_factory_sn = bmod.create_board_client
 bmod.create_board_client = lambda: _sub_touches.append(1)
+builtins.input = _fake_input   # v0.38: an omitted -a prompts on stdin — canned EOF reproduces a closed tty
 
 def expect_rc2(argv, needles):
     """Run main() and assert a clean rc-2 error carrying every needle (stdout+stderr captured)."""
@@ -3471,10 +3547,16 @@ def expect_rc2(argv, needles):
 
 expect_rc2(["board", "subscribe"], ["exactly one spec flag", "`-m BOARD/SUBJECT-FILTER`", "`-s THREAD`"])  # neither kind
 expect_rc2(["board", "subscribe", "-m", "s/x thread", "-s", "s/42"], ["exactly one spec flag"])            # both at once — argparse can't enforce exclusivity of two optionals
-expect_rc2(["board", "subscribe", "-m", "s/GNULinux thread"], ["needs `-a <alias>`", "never generated"])   # new subscription without a token
-expect_rc2(["board", "subscribe", "-s", "s/3754911", "-a", "Bad Token!"], ["invalid alias"])               # shape garbage
+# v0.38: a new subscription without -a PROMPTS on stdin first; with no answer (EOF) that degrades to a
+# clean rc-2 naming `-a` — and the prompt still precedes the client factory, so touches stay empty. -----
+_stdin_responses[:] = []
+expect_rc2(["board", "subscribe", "-m", "s/GNULinux thread"], ["no alias entered", "`-a <alias>`"])        # series without a token
+_stdin_responses[:] = []
+expect_rc2(["board", "subscribe", "-s", "s/98"], ["no alias entered", "`-a <alias>`"])                     # watch without a token, same guarantee
+expect_rc2(["board", "subscribe", "-s", "s/3754911", "-a", "Bad Token!"], ["invalid alias"])               # shape garbage (explicit -a: no prompt involved)
 assert _sub_touches == [], f"validation must die before the client factory: {_sub_touches}"
 bmod.create_board_client = _orig_factory_sn
+builtins.input = _real_input
 
 # `update` on an empty database: honest note, rc 0 — and provably zero network (no client is ever created)
 _update_touches: list[int] = []
@@ -3564,6 +3646,31 @@ with contextlib.redirect_stdout(out_al2):
     rc_al2 = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
 assert rc_al2 == 0 and "watched_two" in out_al2.getvalue() \
     and bmod.thread_url("s", 42) in out_al2.getvalue(), out_al2.getvalue()
+
+# prompted watch add (no -a): shape garbage -> taken token re-ask naming its holder -> accepted token,
+# fetch-first add stores the row exactly like an explicit `-a` would have
+builtins.input = _fake_input
+cli_w3 = SeriesClient()
+cli_w3.thread_titles[77] = "Prompted Watch"
+cli_w3.thread_posts[77] = [FakePost(77, 77, EPOCH, "op of prompted watch")]
+bmod.create_board_client = lambda: cli_w3
+err_pw = io.StringIO()
+out_pw = io.StringIO()
+try:
+    _stdin_responses[:] = ["No!", "watched_two", "prompted_watch"]
+    with contextlib.redirect_stdout(out_pw), contextlib.redirect_stderr(err_pw):
+        rc_pw = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-s", "s/77"])
+finally:
+    bmod.create_board_client = _orig_client_factory
+    builtins.input = _real_input
+assert rc_pw == 0 and cli_w3.closed is True, (rc_pw, err_pw.getvalue())
+assert "prompted_watch: adopted 1 thread(s), +1 post(s)" in out_pw.getvalue(), out_pw.getvalue()
+assert err_pw.getvalue().count("try again") == 2, err_pw.getvalue()                    # both rejections narrated
+assert "invalid alias" in err_pw.getvalue(), err_pw.getvalue()
+assert "already taken in the board namespace" in err_pw.getvalue() and "watch 'watched_two'" in err_pw.getvalue(), err_pw.getvalue()
+_pw_read = Store(Path("boards_cli.db"))
+assert _pw_read.board_channel_by_alias("prompted_watch") is not None                   # ...and it stored under exactly that token
+_pw_read.close()
 
 # failure path: exit 1 + ERROR line; the engine rolled storage back exactly — nothing stored, other rows untouched
 cli_f = SeriesClient()
@@ -3777,7 +3884,9 @@ print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex tex
       " (slug derivation + cross-provider reservations GONE; separate-namespace pin), foreign-post attribution skip, raw_json best-effort fallback,"
       " adoption/rollover/watermark-as-is polling with boundary dedupe + lifecycle-row registration (cached subject, timestamp-driven OP time),"
       " freeze-on-vanish / resume-and-refresh-on-reappear churn (+ grouped view over the churn state), dead-thread warn-and-skip vs strict propagation,"
-      " subscribe engine rollback/zero-match store + CLI contract end-to-end (one entity per invocation, `-a` shape/holder/mismatch rc-2s zero-network,"
+      " subscribe engine rollback/zero-match store + CLI contract end-to-end (one entity per invocation, `-a` optional —"
+      " an omitted token prompts BEFORE the client factory with EOF degrading to rc-2 zero-touch, prompted adds re-ask on"
+      " shape/collision naming the holder then store under the typed token, explicit shape/holder/mismatch rc-2s,"
       " report paths for both kinds, cross-kind pair collisions rejected in both directions, client close lifecycle);"
       " `board subscriptions` doubling as the pure-DB directory (empty-store note; series pair spec on header rows, watch thread line carrying its derived URL);"
       " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
