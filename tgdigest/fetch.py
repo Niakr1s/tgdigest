@@ -39,7 +39,7 @@ class FetchResult:
     new_posts: int
     forum_topics: int = 0        # topics cached for this run (0 when the chat is not a forum)
     thread_stamped: int = 0      # posts mapped to a topic during this run
-    senders_cached: int = 0      # sender identities newly added to the users cache this run
+    senders_cached: int = 0      # sender identities newly added to the users cache this run (RPC-resolved or post_author-seeded)
     thread_id: int | None = None  # the ONE forum topic this refresh was anchored to (None = whole channel)
 
 
@@ -360,43 +360,74 @@ async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[t
     return len(topics), stamped
 
 
-async def _resolve_senders(client, store: Store, sender_ids) -> int:
+async def _resolve_senders(client, store: Store, sender_ids, evidence=None) -> int:
     """Resolve poster peer ids to cached display identities; returns count newly added.
 
     Only ids missing from the users cache are queried (GetUsers takes <=200 peers per call), so
     repeat fetches of a group cost zero extra RPCs. Cached rows are never refreshed — accepted
-    staleness keeps attribution cheap forever. A failing chunk warns on stderr and stays
-    unresolved: those posts simply render unknown(<id>) until a later window re-fetch retries.
-    """
+    staleness keeps attribution cheap forever. Two best-effort layers keep one bad id from
+    poisoning a batch:
+
+    A) element isolation — Telethon resolves every id locally BEFORE the RPC goes out, so a single
+       structurally dead id aborts its whole chunk; a failing chunk is retried per element instead,
+       healthy siblings still cache and only true failures stay unresolved.
+    B) post_author seeding — ids GetUsers cannot reach but whose messages carry Telegram's own
+       display-name snapshot (raw_json `post_author`, mined fresh or from stored rows by the caller)
+       are seeded from that evidence rather than left rendering unknown(<id>); RPC identities always
+       win and seeds never touch cached rows. Snapshot staleness is accepted, same philosophy as
+       cached renames/deletions.
+
+    Warnings name only ids left with neither a resolution nor metadata; everything else retries on
+    later fetches per rule 14's cache-once contract."""
     known = store.cached_sender_ids(sender_ids)
     missing = sorted(sid for sid in set(sender_ids) if sid not in known)
-    if not missing:
+    if not missing and not evidence:
         return 0
 
     from telethon.tl.functions.users import GetUsersRequest  # lazy heavy dep, per convention
 
     now = _iso_utc(dt.datetime.now(dt.timezone.utc))
     rows: list[tuple[int, str | None, str | None, str | None, str | None, str]] = []
+    resolved: set[int] = set()
+    failed: list[int] = []
+
+    def absorb(found) -> None:  # User / Channel / Chat — getattr defaults cover every entity shape
+        for u in found or ():
+            uid = int(u.id)
+            rows.append((uid,
+                         getattr(u, "username", None) or None,
+                         getattr(u, "first_name", None) or None,
+                         getattr(u, "last_name", None) or None,
+                         getattr(u, "title", None) or None,
+                         now))
+            resolved.add(uid)
+
     for i in range(0, len(missing), 200):
         chunk = missing[i : i + 200]
         try:
-            found = await client(GetUsersRequest(id=chunk))
+            absorb(await client(GetUsersRequest(id=chunk)))
         except Exception as exc:  # noqa: BLE001 — best-effort attribution must not sink the download
-            print(
-                f"warning: could not resolve {len(chunk)} sender id(s) ({exc}) — those posts show "
-                "no author name until a later fetch retries",
-                file=sys.stderr,
-            )
-            continue
-        for u in found:  # User / Channel / Chat — getattr defaults cover every entity shape
-            rows.append((
-                int(u.id),
-                getattr(u, "username", None) or None,
-                getattr(u, "first_name", None) or None,
-                getattr(u, "last_name", None) or None,
-                getattr(u, "title", None) or None,
-                now,
-            ))
+            failed.extend(chunk)   # A: retried per element below; one bad id cannot poison the chunk
+
+    stuck: list[tuple[int, str]] = []
+    for sid in failed:   # each tiny RPC isolates its own culprit; healthy siblings still land above
+        try:
+            absorb(await client(GetUsersRequest(id=[sid])))
+        except Exception as exc:  # noqa: BLE001
+            stuck.append((sid, str(exc)))
+
+    if evidence:   # B: metadata seeds for anything still uncached — RPC identities (resolved) win above
+        for sid in sorted(evidence):
+            name = evidence[sid]
+            if name and sid not in known and sid not in resolved:
+                rows.append((sid, None, name, None, None, now))
+
+    lost = [(sid, exc) for sid, exc in stuck if not (evidence or {}).get(sid)]
+    if lost:   # seeded ids render a real name — only true unknowns deserve the warning
+        shown = ", ".join(str(sid) for sid, _ in lost[:5]) + (" …" if len(lost) > 5 else "")
+        print(f"warning: could not resolve {len(lost)} sender id(s): {shown} ({lost[0][1]}) — "
+              f"those posts show no author name until a later fetch retries", file=sys.stderr)
+
     return store.cache_senders(rows) if rows else 0
 
 
@@ -413,6 +444,9 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     # Poster peer ids kept parallel to items rather than a 6th tuple slot, so the forum-stamping
     # code stays untouched; messages without a sender simply have no entry here.
     sender_of: dict[int, int] = {}
+    # Rule 14 B evidence: post_author display-name snapshots keyed by normalized sender id — this
+    # download's fresh captures first, stored-row backfill below heals older unresolved senders.
+    evidence: dict[int, str] = {}
     # Telethon compares message ids against min_id locally and does NOT accept None;
     # 0 is its "no lower bound" sentinel (message ids start at 1). limit=None means
     # unlimited (RequestIter normalizes it to infinity), which we rely on for the
@@ -433,20 +467,32 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
         ))
         sid = getattr(msg, "sender_id", None) or None  # 0/absent → no attribution possible
         if sid is not None:
-            sender_of[mid] = _sender_peer_id(int(sid))
+            pid = _sender_peer_id(int(sid))
+            sender_of[mid] = pid
+            pa = getattr(msg, "post_author", None)   # Telethon's own display name for signed channel posts
+            if pa and pid != tg_id:   # the host chat renders from channels anyway — never seed it into users
+                evidence[pid] = str(pa)
 
     items.sort(key=lambda t: t[0])
     new = store.insert_posts(tg_id, [(mid, date_iso, text, raw) for mid, date_iso, text, raw, _rep in items]) if items else 0
     topics_cached, stamped = await _stamp_threads(client, entity, store, tg_id, items) if items else (0, 0)
+    # Rule 14 B backfill: heal stored-but-uncached senders from their raw_json post_author metadata —
+    # ANY later fetch of the channel qualifies, no window big enough to re-download them required.
+    # Self-emptying (Store.sender_evidence excludes cached ids); fresh captures win over old snapshots.
+    for sid, name in store.sender_evidence(tg_id).items():
+        if sid != tg_id:
+            evidence.setdefault(sid, name)
     senders_cached = 0
-    if sender_of:
+    if sender_of or evidence:
         # Stamp every downloaded message — including rows stored by earlier runs (heals NULL
         # senders on window re-fetch) — then resolve names only for ids never seen before.
-        store.record_senders(tg_id, list(sender_of.items()))
+        if sender_of:
+            store.record_senders(tg_id, list(sender_of.items()))
         # The host chat's own id is excluded: broadcast-channel posts (and anonymous-admin forum
         # posts) are authored by the channel itself. GetUsers cannot fetch channel peers at all,
         # and its identity already lives in the channels table — renderers inject it from there.
-        senders_cached = await _resolve_senders(client, store, set(sender_of.values()) - {tg_id})
+        senders_cached = await _resolve_senders(
+            client, store, (set(sender_of.values()) | set(evidence)) - {tg_id}, evidence)
     # Record fetch time even when nothing new arrived — summarize() uses this to
     # decide whether a channel's data can be trusted for a past period.
     store.touch_fetched(tg_id, _iso_utc(dt.datetime.now(dt.timezone.utc)))

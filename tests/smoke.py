@@ -10,6 +10,7 @@ import builtins
 import contextlib
 import datetime as dt
 import io
+import json
 import os
 import re
 import sqlite3
@@ -2123,6 +2124,119 @@ try:
     fc_retry = SenderClient([], {3120: fake_user(3120, username="retried")})
     asyncio.run(fmod._resolve_senders(fc_retry, store, [3120]))  # next run heals it
     assert store.sender_rows([3120])[3120]["username"] == "retried"
+
+    # -- element isolation + post_author seeding + stored-backfill healing -----------------------
+
+    # A: one structurally dead id must not poison its chunk — Telethon resolves every id locally
+    # BEFORE the RPC goes out and aborts the whole batch on the first unmappable peer; the fix
+    # retries elements individually so healthy siblings still cache.
+    store.add_channel(3208, "senderpoison", None)
+    fmod.resolve_channel = make_fake_resolve(3208, username="senderpoison")
+
+    class PoisonClient(SenderClient):
+        """Raises for any GetUsers call whose ids include the poison id — mimics Telethon's local
+        get_input_entity ValueError aborting a whole request batch before the network."""
+
+        def __init__(self, messages, users, poison):
+            super().__init__(messages, users)
+            self.poison = poison
+
+        async def __call__(self, request):
+            if isinstance(request, GetUsersRequest):
+                self.user_calls.append(list(request.id))
+                if self.poison in request.id:
+                    raise ValueError(f"Could not find the input entity for PeerUser(user_id={self.poison})")
+                return [self.users[i] for i in request.id if i in self.users]
+            return None
+
+    pc = PoisonClient([SenderMsg(70, sender_id=3130), SenderMsg(71, sender_id=3131)],
+                      {3130: fake_user(3130, username="ok_one"), 3131: fake_user(3131, username="ok_two")},
+                      poison=3131)
+    err_p = io.StringIO()
+    with contextlib.redirect_stderr(err_p):
+        res_p = asyncio.run(fmod.fetch_channel(pc, store, settings, "senderpoison"))
+    assert pc.user_calls == [[3130, 3131], [3130], [3131]], \
+        f"failed chunk must be retried per element: {pc.user_calls}"
+    assert res_p.new_posts == 2 and res_p.senders_cached == 1, \
+        f"healthy sibling caches despite the poisoned chunk: {res_p}"
+    assert store.sender_rows([3130])[3130]["username"] == "ok_one", "isolated sibling must cache"
+    assert 3131 not in store.cached_sender_ids([3131]), "the poison id itself stays uncached for retry"
+    warn_p = err_p.getvalue()
+    assert "could not resolve 1 sender id(s): 3131" in warn_p and "3130" not in warn_p, \
+        f"warning must name only the true failure: {warn_p!r}"
+
+    # B: post_author metadata seeds ids GetUsers structurally cannot reach — RPC first, snapshot
+    # fills the gap; a seeded id renders its name and produces NO warning (it isn't unknown anymore).
+    store.add_channel(3209, "seedtest", None)
+    fmod.resolve_channel = make_fake_resolve(3209, username="seedtest")
+    m_seed = SenderMsg(72, sender_id=3140)
+    m_seed.post_author = "Shpak Aleksandr"   # Telethon's display-name snapshot for signed channel posts
+    pc2 = PoisonClient([m_seed, SenderMsg(73, sender_id=3141)],
+                       {3141: fake_user(3141, username="healthy")}, poison=3140)
+    err_s2 = io.StringIO()
+    with contextlib.redirect_stderr(err_s2):
+        res_s2 = asyncio.run(fmod.fetch_channel(pc2, store, settings, "seedtest"))
+    assert res_s2.senders_cached == 2, f"RPC identity + metadata seed both count: {res_s2}"
+    row_seed = store.sender_rows([3140])[3140]
+    assert (row_seed["username"], row_seed["first_name"]) == (None, "Shpak Aleksandr"), \
+        f"seed lands as a display-name snapshot: {row_seed['username']!r}/{row_seed['first_name']!r}"
+    assert dg.author_label(row_seed, 3140) == "Shpak Aleksandr(3140)"
+    assert err_s2.getvalue() == "", f"a seeded id must not warn — it renders a real name: {err_s2.getvalue()!r}"
+
+    # cache-once stands for metadata seeds too: once cached, a refetch costs zero RPCs and the
+    # snapshot is terminal — even an identity that could now resolve never overwrites it.
+    pc3 = PoisonClient([m_seed, SenderMsg(73, sender_id=3141)],
+                       {3140: fake_user(3140, username="rescued"), 3141: fake_user(3141, username="healthy")},
+                       poison=9998)   # nothing dead anymore — the point is that nothing may be refreshed
+    res_s3 = asyncio.run(fmod.fetch_channel(pc3, store, settings, "seedtest"))
+    assert pc3.user_calls == [], f"fully-cached refetch must cost zero sender RPCs: {pc3.user_calls}"
+    assert res_s3.senders_cached == 0 and res_s3.new_posts == 0, res_s3
+    row_seed2 = store.sender_rows([3140])[3140]
+    assert (row_seed2["username"], row_seed2["first_name"]) == (None, "Shpak Aleksandr"), \
+        "seed is terminal under cache-once — never refreshed"
+
+    # B ordering: when GetUsers CAN resolve an id that also carries metadata, the RPC identity wins —
+    # seeds only ever fill gaps, never replace real usernames/full names.
+    store.add_channel(3210, "seedwin", None)
+    fmod.resolve_channel = make_fake_resolve(3210, username="seedwin")
+    m_win = SenderMsg(74, sender_id=3142)
+    m_win.post_author = "Snapshot Name"
+    fc_w = SenderClient([m_win], {3142: fake_user(3142, username="real_handle", first="Real", last="Name")})
+    res_w = asyncio.run(fmod.fetch_channel(fc_w, store, settings, "seedwin"))
+    row_w = store.sender_rows([3142])[3142]
+    assert (row_w["username"], row_w["first_name"]) == ("real_handle", "Real"), \
+        f"RPC identity beats the snapshot: {row_w['username']!r}/{row_w['first_name']!r}"
+    assert fc_w.user_calls == [[3142]] and res_w.senders_cached == 1, (fc_w.user_calls, res_w)
+
+    # Stored-row backfill: an old unresolved sender whose raw_json carries post_author gets healed by
+    # ANY later fetch of the channel — no window big enough to re-download it required. Malformed
+    # raw_json contributes nothing and stays uncached.
+    store.add_channel(3211, "healtest", None)
+    fmod.resolve_channel = make_fake_resolve(3211, username="healtest")
+    store.insert_posts(3211, [
+        (80, "2026-06-17T05:45:59+00:00", "old post", json.dumps({"id": 80, "post_author": "Shpak Aleksandr"})),
+        (81, "2026-06-17T06:00:00+00:00", "garbage raw", "{not json"),
+    ])
+    store.record_senders(3211, [(80, 3160), (81, 3161)])
+    fc_h = PoisonClient([], {}, poison=3160)   # GetUsers structurally dead; nothing new to download
+    err_h = io.StringIO()
+    with contextlib.redirect_stderr(err_h):
+        res_h = asyncio.run(fmod.fetch_channel(fc_h, store, settings, "healtest"))
+    assert res_h.new_posts == 0 and res_h.senders_cached == 1, f"backfill heals without downloading: {res_h}"
+    row_h = store.sender_rows([3160])[3160]
+    assert dg.author_label(row_h, 3160) == "Shpak Aleksandr(3160)"
+    assert err_h.getvalue() == "", f"a healed sender must not warn: {err_h.getvalue()!r}"
+    heal_rows = {int(r["message_id"]): r for r in store.channel_posts(3211)}
+    assert dg.post_line(heal_rows[80], 0, store.sender_rows([3160])).startswith("[#80 | Shpak Aleksandr(3160) |"), \
+        "healed sender renders through the normal label path"
+
+    # self-emptying: after healing, the backfill query drops cached ids — a second no-op fetch costs
+    # zero RPCs and touches nothing.
+    fc_h2 = PoisonClient([], {}, poison=3160)
+    res_h2 = asyncio.run(fmod.fetch_channel(fc_h2, store, settings, "healtest"))
+    assert fc_h2.user_calls == [] and res_h2.senders_cached == 0, (fc_h2.user_calls, res_h2)
+    assert 3161 not in store.cached_sender_ids([3161]), "metadata-less malformed-raw sender stays uncached"
+    print("PASS sender isolation + post_author seeding + stored-backfill healing")
 
     # channel-as-sender: broadcast posts carry the host chat's own peer id as sender_id. That id
     # is excluded from GetUsers (channel peers can't be fetched there), stamped on the post, and

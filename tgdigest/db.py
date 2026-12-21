@@ -540,6 +540,23 @@ class Store:
             found.update(int(r["tg_id"]) for r in rows)
         return found
 
+    def sender_evidence(self, channel_tg_id: int) -> dict[int, str]:
+        """post_author display-name snapshots for this channel's still-uncached senders (rule 14 B).
+
+        Telegram's own metadata — the `post_author` field Telethon captured in raw_json at download
+        time for signed broadcast-channel posts — is a last-resort label source for ids GetUsers
+        structurally cannot reach. The query self-empties: once an id is seeded into users it drops
+        out (NOT IN), so healed senders cost nothing on later fetches. NULL/malformed raw_json and
+        missing keys simply contribute no evidence."""
+        cur = self._conn.execute(
+            "SELECT sender_id, MAX(json_extract(raw_json, '$.post_author')) AS name FROM posts "
+            "WHERE channel_tg_id = ? AND sender_id IS NOT NULL "
+            "AND raw_json IS NOT NULL AND json_valid(raw_json) "
+            "AND sender_id NOT IN (SELECT tg_id FROM users) GROUP BY sender_id",
+            (channel_tg_id,),
+        )
+        return {int(sid): name for sid, name in cur.fetchall() if name}
+
     def sender_rows(self, sender_ids) -> dict[int, sqlite3.Row]:
         """Cached identity rows for the given peer ids — the read-time source for author labels."""
         result: dict[int, sqlite3.Row] = {}
