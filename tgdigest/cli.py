@@ -199,23 +199,31 @@ def _build_parser() -> argparse.ArgumentParser:
 
     bsub = bd_sub.add_parser(
         "subscribe", parents=[cfg],
-        help="add subscriptions: -m/--multi for thread SERIES (BOARD/SUBJECT-FILTER specs matched "
+        help="add one subscription under a user-chosen alias and run its first pass — exactly one spec "
+             "flag per invocation: `-m BOARD/SUBJECT-FILTER` for a thread SERIES (filter matched "
              "case-insensitively against live thread titles — every matching numbered thread, including "
-             "future roll-overs, belongs to that one scope) and -s/--single for single-thread WATCHES "
-             "(a 2ch thread URL or BOARD/THREAD-NUM). Re-subscribing/re-watching an existing one just "
-             "reports its alias",
+             "future roll-overs, belongs to that one scope) or `-s THREAD` for a single-thread WATCH "
+             "(a 2ch thread URL or BOARD/THREAD-NUM). Aliases are never generated; re-subscribing an "
+             "existing subscription just reports its token",
     )
     bsub.add_argument(
-        "-m", "--multi", action="append", dest="multis", metavar="BOARD/SUBJECT-FILTER",
-        help="thread-series spec like 's/GNULinux thread' (quote it — titles contain spaces), repeatable; "
+        "-m", "--multi", dest="multi", metavar="BOARD/SUBJECT-FILTER",
+        help="thread-series spec like 's/GNULinux thread' (quote it — titles contain spaces); "
              "the filter is a case-insensitive regex matched against thread subjects — a '#' in it "
              "is ordinary regex text, and every matching numbered thread belongs to the series",
     )
     bsub.add_argument(
-        "-s", "--single", action="append", dest="singles", metavar="THREAD",
+        "-s", "--single", dest="single", metavar="THREAD",
         help="single-thread watch: a full 2ch URL ('https://2ch.su/s/res/3754911.html', mirror and "
-             "'#post' anchor accepted — the anchor is ignored) or BOARD/THREAD-NUM ('s/3754911'), "
-             "repeatable; the watched thread becomes its own subscription with its own digest stream",
+             "'#post' anchor accepted — the anchor is ignored) or BOARD/THREAD-NUM ('s/3754911'); "
+             "the watched thread becomes its own subscription with its own digest stream",
+    )
+    bsub.add_argument(
+        "-a", "--alias", metavar="ALIAS", dest="alias",
+        help="spec token [a-z0-9_], 2–40 chars — required for a NEW subscription and unique across the "
+             "board namespace (series and watches share one pool; telegram aliases are a separate "
+             "namespace and never collide); re-subscribing an existing subscription takes `-a` only to "
+             "confirm its stored token",
     )
 
     bub = bd_sub.add_parser(
@@ -309,6 +317,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="delete a subscription together with its posts and thread rows (repeatable). All specs "
              "are validated first — an unknown spec removes nothing at all. Written digests in out/ "
              "are user artifacts and are never touched",
+    )
+
+    bd_sub.add_parser(
+        "aliases", parents=[cfg],
+        help="list stored board subscriptions with their spec tokens (pure DB — aliases are "
+             "user-chosen at subscribe time, never generated; telegram has its own separate namespace)",
     )
     return parser
 
@@ -1332,8 +1346,8 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
     if unknown:
         raise ConfigError(
             f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing shown. "
-            "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER` (series) or "
-            "`-s 2ch thread URL / BOARD/THREAD-NUM` (watch)"
+            "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER -a <alias>` "
+            "(series) or `-s 2ch thread URL / BOARD/THREAD-NUM -a <alias>` (watch)"
         )
 
     for row in targets.values():
@@ -1419,7 +1433,7 @@ def _cmd_board_subscriptions(
             rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
 
         if not rows:
-            print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -m 's/GNULinux thread'")
+            print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -m 's/GNULinux thread' -a <alias>")
             return 0
 
         alias_w = max(len(str(r["alias"])) for r in rows) + 2
@@ -1534,7 +1548,7 @@ async def _board_sync_phase(store: Store, rows) -> set[int]:
                 )
                 continue
             synced.add(int(row["id"]))
-            # Same phrasing as subscribe_boards' result lines, so board sync narration is uniform;
+            # Same phrasing as `board subscribe`'s result line, so board sync narration is uniform;
             # lifecycle churn (freeze/reactivate) only shows up when there IS churn.
             line = f"  {res.alias}: adopted {len(res.adopted_threads)} thread(s), +{res.new_posts} post(s)"
             if res.deactivated:
@@ -1586,8 +1600,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                     failures += 1
                     print(
                         f"ERROR {str(raw).strip()}: not a stored board subscription — skipping. "
-                        "Subscribe it first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER` "
-                        "(series) or `-s 2ch thread URL / BOARD/THREAD-NUM` (watch)",
+                        "Subscribe it first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER -a <alias>` "
+                        "(series) or `-s 2ch thread URL / BOARD/THREAD-NUM -a <alias>` (watch)",
                         file=sys.stderr,
                     )
                     continue
@@ -1745,19 +1759,14 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
     cmd = args.command
 
     if cmd == "subscribe":
-        # Two spec kinds, one validate-all-first contract across BOTH (boards.subscribe_boards parses
-        # everything before any storage/network work); at least one of the two flags is required.
-        multis = getattr(args, "multis", None) or []
-        singles = getattr(args, "singles", None) or []
-        if not multis and not singles:
-            raise ConfigError(
-                "nothing to subscribe — give at least one -m/--multi (BOARD/SUBJECT-FILTER series) "
-                "or -s/--single (2ch thread URL or BOARD/THREAD-NUM watch)"
-            )
+        # One entity per invocation (mirrors `telegram subscribe`): exactly one of -m/-s plus a
+        # user-chosen token. All DB-side validation happens before any client is created.
         with Store(settings.paths.db) as store:
-            results, failures = asyncio.run(_board_subscribe_async(store, multis, singles))
-        print(f"Done: {len(results)} subscription(s) synced, {failures} error(s).")
-        return 1 if failures else 0
+            return _cmd_board_subscribe(store, args)
+
+    if cmd == "aliases":
+        with Store(settings.paths.db) as store:
+            return _cmd_board_aliases(store)
 
     if cmd == "update":
         # board sibling of telegram's update: catch up STORED subscriptions only — an unknown spec is a
@@ -1766,7 +1775,7 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         specs = getattr(args, "specs", None) or []
         with Store(settings.paths.db) as store:
             if not specs and not store.list_board_channels():
-                print("No board subscriptions stored yet — nothing to update. Add one with:  tgdigest board subscribe -m 's/GNULinux thread'")
+                print("No board subscriptions stored yet — nothing to update. Add one with:  tgdigest board subscribe -m 's/GNULinux thread' -a <alias>")
                 return 0
             rows: list[object] = []
             seen_ids: set[int] = set()
@@ -1784,7 +1793,7 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
                 if unknown:
                     raise ConfigError(
                         f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
-                        "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER` "
+                        "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER -a <alias>` "
                         "(update only catches up stored subscriptions)"
                     )
             else:
@@ -1830,10 +1839,127 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         return _run_board_summarize(settings, store, args)
 
 
-async def _board_subscribe_async(store: Store, multis: list[str], singles: list[str]):
-    """One async phase for `board subscribe` — client lifecycle lives here so the sync surfaces and
-    tests keep working with injected fake clients. Spec parsing (and its exit-2 validation) happens
-    inside boards.subscribe_boards BEFORE any storage or network work, across BOTH spec kinds."""
+def _board_alias_check(alias_raw: str) -> None:
+    """Shape validation for a user-chosen board token — clean rc-2 on any problem. Board aliases live
+    in their OWN namespace (board_channels.alias UNIQUE); telegram tokens never reserve against them."""
+    if not valid_alias(alias_raw):
+        raise ConfigError(
+            f"invalid alias {alias_raw!r} — aliases are [a-z0-9_], 2–40 chars "
+            "(lowercase letters, digits and underscores)"
+        )
+
+
+def _cmd_board_subscribe(store: Store, args: argparse.Namespace) -> int:
+    """`board subscribe`: register ONE subscription under a user-chosen alias and run its first pass.
+
+    Exactly one spec flag per invocation (argparse cannot enforce exclusivity of two optionals — the
+    runtime guard mirrors telegram subscribe's; aliases pair unambiguously with the entity they name).
+    Everything the database knows is validated BEFORE any network work: spec syntax, pair ownership
+    (cross-kind collisions are clean rc-2 errors), token shape and board-namespace uniqueness.
+    Re-subscribing an existing subscription is a pure report — zero network; `-a` may be omitted or
+    must match its stored token. State-changing runs roll their storage back exactly on failure (the
+    boards engine keeps the pre-call state), so subscribe stays retryable."""
+    multi_raw = getattr(args, "multi", None)
+    single_raw = getattr(args, "single", None)
+    if bool(multi_raw) == bool(single_raw):  # covers both-missing and both-given
+        raise ConfigError(
+            "board subscribe needs exactly one spec flag: `-m BOARD/SUBJECT-FILTER` for a thread "
+            "series or `-s THREAD` (a 2ch URL or BOARD/THREAD-NUM) for a single-thread watch — "
+            "one entity per invocation"
+        )
+    alias_raw = str(getattr(args, "alias") or "").strip()
+    if multi_raw is not None:
+        return _subscribe_series_cli(store, str(multi_raw), alias_raw)
+    return _subscribe_watch_cli(store, str(single_raw), alias_raw)
+
+
+def _subscribe_series_cli(store: Store, raw_spec: str, alias_raw: str) -> int:
+    """Whole-series add/report path. An existing pair reports its stored token with zero network; a
+    fresh add validates the token against the board namespace and runs the first sync (rollback on failure)."""
+    from .boards import describe_subscription, parse_board_spec
+
+    board, subject = parse_board_spec(raw_spec)  # ConfigError on garbage — exit 2, zero network
+    existing = store.find_board_channel(board, subject)
+    if existing is not None:
+        if existing["thread_num"] is not None:
+            # A WATCH owns this pair (its sentinel filter equals the series' filter text).
+            raise ConfigError(
+                f"{board}/{subject} pairs with watched thread #{int(existing['thread_num'])} — that "
+                f"pair is held by {describe_subscription(existing)}; nothing stored"
+            )
+        want = str(existing["alias"])
+        if alias_raw:
+            _board_alias_check(alias_raw)
+            if alias_raw != want:
+                raise ConfigError(
+                    f"{board}/{subject} is already subscribed as {want!r} — `-a` must match it, or be omitted"
+                )
+        print(f"  {board}/{subject}: already subscribed as {want}")
+        return 0
+
+    if not alias_raw:
+        raise ConfigError(
+            "subscribing a new board subscription needs `-a <alias>` ([a-z0-9_], 2–40 chars) — "
+            "aliases are user-chosen and never generated"
+        )
+    _board_alias_check(alias_raw)
+    holder = store.board_channel_by_alias(alias_raw)
+    if holder is not None:
+        raise ConfigError(
+            f"alias {alias_raw!r} is already taken in the board namespace — it belongs to "
+            f"{describe_subscription(holder)}"
+        )
+    return _run_board_add_async(store, board=board, subject_filter=subject, alias=alias_raw,
+                                what=f"{board}/{subject}")
+
+
+def _subscribe_watch_cli(store: Store, raw_spec: str, alias_raw: str) -> int:
+    """Single-watch add/report path — the pure-DB validation layer around boards.subscribe_watch's
+    fetch-first retryable add. Both pair forms (URL and BOARD/THREAD-NUM) reach a stored watch through
+    the same sentinel lookup."""
+    from .boards import describe_subscription, parse_watch_spec
+
+    board, tnum = parse_watch_spec(raw_spec)  # ConfigError on garbage — exit 2, zero network
+    sentinel = str(tnum)
+    existing = store.find_board_channel(board, sentinel)
+    if existing is not None:
+        if existing["thread_num"] is None:
+            # A SERIES owns this pair (its filter text equals the thread number).
+            raise ConfigError(
+                f"{board}/{tnum} pairs with a stored subscription already — it is held by "
+                f"{describe_subscription(existing)}; nothing stored"
+            )
+        want = str(existing["alias"])
+        if alias_raw:
+            _board_alias_check(alias_raw)
+            if alias_raw != want:
+                raise ConfigError(
+                    f"{board}/{tnum} is already watched as {want!r} — `-a` must match it, or be omitted"
+                )
+        print(f"  {board}/{tnum}: already watched as {want}")
+        return 0
+
+    if not alias_raw:
+        raise ConfigError(
+            "watching a new thread needs `-a <alias>` ([a-z0-9_], 2–40 chars) — aliases are "
+            "user-chosen and never generated"
+        )
+    _board_alias_check(alias_raw)
+    holder = store.board_channel_by_alias(alias_raw)
+    if holder is not None:
+        raise ConfigError(
+            f"alias {alias_raw!r} is already taken in the board namespace — it belongs to "
+            f"{describe_subscription(holder)}"
+        )
+    return _run_board_add_async(store, board=board, thread_num=tnum, alias=alias_raw,
+                                what=f"{board}/{tnum}")
+
+
+def _run_board_add_async(store: Store, *, board: str, alias: str, what: str,
+                         subject_filter: str | None = None, thread_num: int | None = None) -> int:
+    """Client lifecycle for a `board subscribe` add (mirrors telegram's `_run_subscribe_async`).
+    Storage and the first pass run inside boards.subscribe_*; any failure has already rolled back to
+    exactly nothing there, so it surfaces as ERROR + exit 1 while ConfigErrors stay clean rc-2."""
     from . import boards as bdmod
 
     try:
@@ -1842,10 +1968,53 @@ async def _board_subscribe_async(store: Store, multis: list[str], singles: list[
         raise ConfigError(
             f"the board provider needs the api2ch package ({exc}) — reinstall with `.venv/bin/python -m pip install -e .`"
         ) from None
+
+    async def run():
+        try:
+            if thread_num is None:
+                return await bdmod.subscribe_series(client, store, board, subject_filter, alias=alias)
+            return await bdmod.subscribe_watch(client, store, board, thread_num, alias=alias)
+        finally:
+            await client.close()
+
+    print(f"Subscribing {what} ...", flush=True)
     try:
-        return await bdmod.subscribe_boards(client, store, multis, watch_specs=singles)
-    finally:
-        await client.close()
+        result = asyncio.run(run())
+    except ConfigError:
+        raise  # defensive existence backstops stay clean rc-2 — nothing was stored by construction
+    except Exception as exc:  # noqa: BLE001 — network/pass failure; rollback already happened inside boards.subscribe_*
+        print(f"ERROR subscribing {what}: {exc} — nothing was stored; fix the problem and re-run",
+              file=sys.stderr, flush=True)
+        return 1
+
+    print(f"  {result.alias}: adopted {len(result.adopted_threads)} thread(s), +{result.new_posts} post(s)", flush=True)
+    return 0
+
+
+def _cmd_board_aliases(store: Store) -> int:
+    """Pure-DB token directory for boards: one row per subscription — the alias it can be targeted
+    with, its kind, the pair/URL that addresses it and its post count. Nothing is ever generated."""
+    from .boards import thread_url
+
+    rows = store.list_board_channels()
+    if not rows:
+        print("No board subscriptions stored yet. Add one with e.g.:  "
+              "tgdigest board subscribe -m 's/GNULinux thread' -a <alias>")
+        return 0
+
+    def target(r) -> str:
+        if r["thread_num"] is not None:
+            return thread_url(str(r["board"]), int(r["thread_num"]))
+        return f"{r['board']}/{r['subject_filter']}"
+
+    alias_w = max(len(str(r["alias"])) for r in rows) + 2
+    kind_w = max(len("series"), len("watch")) + 2
+    target_w = max(len(target(r)) for r in rows) + 2
+    print(f"{'ALIAS':<{alias_w}} {'KIND':<{kind_w}} {'TARGET':<{target_w}} POSTS")
+    for r in rows:
+        kind = "watch" if r["thread_num"] is not None else "series"
+        print(f"{str(r['alias']):<{alias_w}} {kind:<{kind_w}} {target(r):<{target_w}} {int(r['post_count'])}")
+    return 0
 
 
 def _silence_broken_pipe() -> None:

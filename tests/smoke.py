@@ -2946,7 +2946,7 @@ class SeriesClient:
         self.closed = True
 
 
-# --- spec parsing + deterministic slugs (pure, zero I/O) -------------------------------------------------
+# --- spec parsing (pure, zero I/O) ------------------------------------------------------------------------
 assert bmod.parse_board_spec("s/GNULinux thread") == ("s", "GNULinux thread")   # first-/ split keeps spaces in titles intact
 assert bmod.parse_board_spec(" WRK /Some Thread ") == ("wrk", "Some Thread")    # board code lowercased, filter trimmed verbatim
 assert bmod.parse_board_spec("ai/linux/windows thread") == ("ai", "linux/windows thread")  # slashes inside the filter survive
@@ -2965,23 +2965,20 @@ try:
 except ConfigError as exc:
     assert "not a valid regex" in str(exc)
 
-assert bmod.board_slug("s", "GNULinux thread", set()) == "s_gnulinux_thread"
-assert bmod.board_slug("wrk", "Нефтяной тред?", set()) == "wrk_series"   # non-ASCII filters fall back to <board>_series
-_taken = {"s_gnulinux_thread"}
-assert bmod.board_slug("s", "GNULinux thread", _taken) == "s_gnulinux_thread_2"   # deterministic collision suffixes...
-_taken.add("s_gnulinux_thread_2")
-assert bmod.board_slug("s", "GNULinux thread", _taken) == "s_gnulinux_thread_3"   # ...in order
-
-# cross-provider alias reservations: no DB index spans two tables, so _reserved_aliases enforces them in code
-ra_p = Path("boards_reserved.db")
-ra_store = Store(ra_p)
-ra_store.add_channel(5001, "MixedCaseHandle", "H")            # username row -> canonical lowercase form reserved even without an alias
-ra_store.add_channel(5002, None, "Nameless Group")            # nameless channel: username_alias(None) is a safe no-op
-ra_store.set_channel_alias(5002, "wrk_series")                # telegram alias squatting the non-ASCII slug's base -> suffix must appear
-_reserved = bmod._reserved_aliases(ra_store)
-assert "mixedcasehandle" in _reserved and "wrk_series" in _reserved
-assert bmod.board_slug("wrk", "Нефтяной тред?", _reserved) == "wrk_series_2"
-ra_store.close(); ra_p.unlink()
+# Aliases are user-chosen tokens supplied with `-a` at subscribe time: the deterministic slug
+# derivation and its cross-provider reservation set are GONE. Board-namespace uniqueness lives in
+# the UNIQUE(alias) index plus CLI pre-checks (pinned below), and telegram/board token pools never
+# collide — a board alias equal to a stored telegram one is accepted by design (namespaces pinned
+# in the CLI section). `describe_subscription` is the shared error/listing identity of a row:
+_rp = Path("boards_describe.db")
+_rs = Store(_rp)
+_sid = _rs.add_board_subscription("s", "GNULinux thread", "gnulinux_series")
+_wid = _rs.add_board_subscription("wrk", "3754911", "watched_one", thread_num=3754911)
+assert bmod.describe_subscription(_rs.find_board_channel("s", "GNULinux thread")) == \
+    "series 'gnulinux_series' (s/GNULinux thread)"
+assert bmod.describe_subscription(_rs.find_board_channel("wrk", "3754911")) == \
+    "watch 'watched_one' (board wrk, thread #3754911)"
+_rs.close(); _rp.unlink()
 
 # --- post attribution / raw_json best-effort (pure) ------------------------------------------------------
 _items = bmod._post_items([FakePost(101, 101, EPOCH, "op"), FakePost(888, 777, EPOCH, "stray")], 101)
@@ -3165,60 +3162,49 @@ except Api2chHTTPError as exc:
     assert exc.code == 500
 ds.close(); dead_p.unlink()
 
-# --- subscribe_boards: atomicity, idempotency, rollback, zero-match promise --------------------------------
+# --- subscribe_series: user-token storage, zero-match promise, rollback, defensive backstop -----------------
 sub_p = Path("boards_sub.db")
 ss = Store(sub_p)
 
-# validate-all-first: one bad spec means nothing at all is stored or fetched (channels --remove atomicity, board flavor)
-cli_s = SeriesClient()
-try:
-    asyncio.run(bmod.subscribe_boards(cli_s, ss, ["s/GNULinux thread", "no-separator-here"]))
-    raise AssertionError("a garbage spec must abort the whole run before any work")
-except ConfigError as exc:
-    assert "BOARD/SUBJECT-FILTER" in str(exc)
-assert ss.list_board_channels() == [] and cli_s.calls == []                  # zero storage, zero network
-
-# healthy client but no matching threads yet — the subscription stores anyway with a warning (rollover promise)
+# healthy client but no matching threads yet — the subscription stores anyway with a warning (rollover promise),
+# under the token the USER chose (nothing is generated anymore)
 cli_ok = SeriesClient()
 cli_ok.listing = [fake_summary(900, "Something else entirely")]
-out_s1 = io.StringIO(); err_s1 = io.StringIO()
-with contextlib.redirect_stdout(out_s1), contextlib.redirect_stderr(err_s1):
-    results_c1, fails_c1 = asyncio.run(bmod.subscribe_boards(cli_ok, ss, ["s/GNULinux thread"]))
-assert (len(results_c1), fails_c1) == (1, 0) and results_c1[0].matched_threads == 0
+err_s1 = io.StringIO()
+with contextlib.redirect_stderr(err_s1):
+    result_c1 = asyncio.run(bmod.subscribe_series(cli_ok, ss, "s", "GNULinux thread", alias="gnulinux"))
+assert result_c1.matched_threads == 0 and result_c1.alias == "gnulinux"
 _row_sub = ss.find_board_channel("s", "GNULinux thread")
-assert _row_sub is not None and _row_sub["alias"] == "s_gnulinux_thread" and results_c1[0].alias == "s_gnulinux_thread"   # deterministic slug through the full path
+assert _row_sub is not None and _row_sub["alias"] == "gnulinux"
 assert "no threads match" in err_s1.getvalue()                               # warning points at later syncs adopting new numbered threads
-assert "Subscribing s/GNULinux thread ..." in out_s1.getvalue() and "adopted 0 thread(s), +0 post(s)" in out_s1.getvalue()
 
-# re-subscribe is idempotent: reports the stored alias, zero network work for it
+# the engine's existence check is a defensive BACKSTOP (zero network): the CLI reports re-subscriptions before calling in
 _calls_before = len(cli_ok.calls)
-out_s2 = io.StringIO()
-with contextlib.redirect_stdout(out_s2):
-    results_c2, fails_c2 = asyncio.run(bmod.subscribe_boards(cli_ok, ss, ["s/GNULinux thread"]))
-assert (len(results_c2), fails_c2) == (0, 0) and "already subscribed as s_gnulinux_thread" in out_s2.getvalue()
+try:
+    asyncio.run(bmod.subscribe_series(cli_ok, ss, "s", "GNULinux thread", alias="gnulinux"))
+    raise AssertionError("the engine must refuse an already-stored pair")
+except ConfigError as exc:
+    assert "already subscribed as 'gnulinux'" in str(exc)
 assert len(cli_ok.calls) == _calls_before
 
-# failed first sync rolls the subscription back so `subscribe` stays a working retry path; other specs continue.
+# a failed first sync rolls the subscription back exactly so `subscribe` stays a working retry path
 cli_bad = SeriesClient()
-cli_bad.listing_error = Api2chHTTPError("mirror unreachable", code=503)      # listing failure -> per-spec ERROR line, run continues with the rest
-out_s3 = io.StringIO(); err_s3 = io.StringIO()
-with contextlib.redirect_stdout(out_s3), contextlib.redirect_stderr(err_s3):
-    results_c3, fails_c3 = asyncio.run(bmod.subscribe_boards(cli_bad, ss, ["wrk/Oil thread", "s/GNULinux thread"]))
-assert (len(results_c3), fails_c3) == (0, 1)                                 # wrk failed + rolled back; s skipped as already subscribed
+cli_bad.listing_error = Api2chHTTPError("mirror unreachable", code=503)      # listing failure -> rollback + propagate for the CLI to report
+try:
+    asyncio.run(bmod.subscribe_series(cli_bad, ss, "wrk", "Oil thread", alias="oil"))
+    raise AssertionError("a failed first pass must propagate after rolling back")
+except Api2chHTTPError:
+    pass
 assert ss.find_board_channel("wrk", "Oil thread") is None                    # rollback left nothing behind — retryable
-assert "ERROR subscribing wrk/Oil thread" in err_s3.getvalue() and "(nothing stored)" in err_s3.getvalue()
-assert ss.board_channel_by_alias("s_gnulinux_thread") is not None            # the failure touched no other subscription
+assert ss.board_channel_by_alias("gnulinux") is not None                     # the failure touched no other subscription
 
-# healthy retry succeeds (stores + adopts), and a duplicate spec within one run dedupes — first occurrence wins
+# healthy retry succeeds (stores + adopts) under a fresh token
 cli_ok2 = SeriesClient()
 cli_ok2.listing = [fake_summary(77, "Oil thread")]
 cli_ok2.thread_posts[77] = [FakePost(77, 77, EPOCH, "op"), FakePost(88, 77, EPOCH, "reply")]
-out_s4 = io.StringIO()
-with contextlib.redirect_stdout(out_s4):
-    results_c4, fails_c4 = asyncio.run(bmod.subscribe_boards(cli_ok2, ss, ["wrk/Oil thread", "wrk/Oil thread"]))
-assert (len(results_c4), fails_c4) == (1, 0) and results_c4[0].adopted_threads == [77] and results_c4[0].new_posts == 2
-assert out_s4.getvalue().count("Subscribing wrk/Oil thread") == 1            # intra-run duplicate specs collapse to one pass
-assert ss.board_channel_by_alias("wrk_oil_thread")["board"] == "wrk"         # slug assigned; no collision against the reserved set here
+result_c4 = asyncio.run(bmod.subscribe_series(cli_ok2, ss, "wrk", "Oil thread", alias="oil_thread"))
+assert result_c4.adopted_threads == [77] and result_c4.new_posts == 2 and result_c4.alias == "oil_thread"
+assert ss.board_channel_by_alias("oil_thread")["board"] == "wrk"
 ss.close(); sub_p.unlink()
 
 # --- parse_watch_spec: URL and pair forms, clean rejections (pure, zero I/O) -----------------------
@@ -3275,73 +3261,75 @@ wss = Store(wp)
 cli_wa = SeriesClient()   # NOTE: no listing scripted at all — a watch add must NEVER call threads()
 cli_wa.thread_titles[3754911] = "Watched Thread"
 cli_wa.thread_posts[3754911] = [FakePost(3754911, 3754911, T_W, "op of watched thread"), FakePost(3754920, 3754911, T_W + 60, "reply")]
-out_wa, err_wa = io.StringIO(), io.StringIO()
-with contextlib.redirect_stdout(out_wa), contextlib.redirect_stderr(err_wa):
-    results_wa, fails_wa = asyncio.run(bmod.subscribe_boards(cli_wa, wss, [], watch_specs=["https://2ch.su/s/res/3754911.html"]))
-assert (len(results_wa), fails_wa) == (1, 0) and err_wa.getvalue() == ""
+err_wa = io.StringIO()
+with contextlib.redirect_stderr(err_wa):
+    result_wa = asyncio.run(bmod.subscribe_watch(cli_wa, wss, "s", 3754911, alias="watched_one"))
+assert err_wa.getvalue() == "" and result_wa.alias == "watched_one"
 assert cli_wa.calls == [("thread", "s", 3754911)]               # exactly one full-thread fetch — zero listing work at add time
 _row_w = wss.find_board_channel("s", "3754911")
-assert _row_w is not None and _row_w["alias"] == "s_3754911" and int(_row_w["thread_num"]) == 3754911   # deterministic slug = the digest filename pattern <board>_<thread id>
+assert _row_w is not None and int(_row_w["thread_num"]) == 3754911   # the user's token rides straight into alias (NOT NULL UNIQUE)
 assert len(wss.board_posts(int(_row_w["id"]))) == 2 and wss.board_thread_watermarks(int(_row_w["id"])) == {3754911: 3754920}
 _thr_w = wss.list_board_threads(int(_row_w["id"]))
 assert len(_thr_w) == 1 and _thr_w[0]["subject"] == "Watched Thread"          # subject seeded from the response's own .title (no listing entry exists for a watch)
 assert _thr_w[0]["created_ts"] == "2025-12-29T00:00:00+00:00" and int(_thr_w[0]["active"]) == 1   # OP time from the opening post's timestamp; active until proven dead/closed
-assert "s_3754911: adopted 1 thread(s), +2 post(s)" in out_wa.getvalue()      # narration uniform with series results
 
-# re-watching is idempotent — pair form of the same thread reports the stored alias, zero network work
+# re-watching through the engine is refused by its defensive backstop — zero network work (the CLI's report path catches it first)
 _calls_before = len(cli_wa.calls)
-out_wa2 = io.StringIO()
-with contextlib.redirect_stdout(out_wa2):
-    results_wa2, fails_wa2 = asyncio.run(bmod.subscribe_boards(cli_wa, wss, [], watch_specs=["s/3754911"]))
-assert (len(results_wa2), fails_wa2) == (0, 0) and "already watched as s_3754911" in out_wa2.getvalue()
+try:
+    asyncio.run(bmod.subscribe_watch(cli_wa, wss, "s", 3754911, alias="watched_one"))
+    raise AssertionError("the engine must refuse an already-watched pair")
+except ConfigError as exc:
+    assert "held by watch 'watched_one'" in str(exc) or "already" in str(exc)
 assert len(cli_wa.calls) == _calls_before
 
-# dead thread at add: ERROR line, NOTHING stored — retryable by construction (fetch precedes any insert)
+# dead thread at add: the exception propagates, NOTHING is stored — retryable by construction (fetch precedes any insert)
 cli_wd = SeriesClient()
 cli_wd.thread_errors[999] = Api2chHTTPError("not found", code=404)
-out_wd, err_wd = io.StringIO(), io.StringIO()
-with contextlib.redirect_stdout(out_wd), contextlib.redirect_stderr(err_wd):
-    results_wd, fails_wd = asyncio.run(bmod.subscribe_boards(cli_wd, wss, [], watch_specs=["s/999"]))
-assert (len(results_wd), fails_wd) == (0, 1)
-assert "ERROR watching s/999" in err_wd.getvalue() and "(nothing stored)" in err_wd.getvalue()
+try:
+    asyncio.run(bmod.subscribe_watch(cli_wd, wss, "s", 999, alias="dead_one"))
+    raise AssertionError("a dead thread add must propagate")
+except Api2chHTTPError:
+    pass
 assert wss.find_board_channel("s", "999") is None                           # nothing left behind — a retry later just works again
-assert wss.board_channel_by_alias("s_3754911") is not None                  # the failure touched no other subscription
+assert wss.board_channel_by_alias("watched_one") is not None                # the failure touched no other subscription
 
 # is_closed at add: stored + frozen immediately (terminal for a watch), warning on stderr, never polled
 cli_wc = SeriesClient()
 cli_wc.thread_posts[555] = [FakePost(555, 555, EPOCH, "closed thread opener")]
 cli_wc.thread_closed.add(555)
-out_wc, err_wc = io.StringIO(), io.StringIO()
-with contextlib.redirect_stdout(out_wc), contextlib.redirect_stderr(err_wc):
-    results_wc, fails_wc = asyncio.run(bmod.subscribe_boards(cli_wc, wss, [], watch_specs=["s/555"]))
-assert (len(results_wc), fails_wc) == (1, 0) and "reports closed" in err_wc.getvalue()
+err_wc = io.StringIO()
+with contextlib.redirect_stderr(err_wc):
+    result_wc = asyncio.run(bmod.subscribe_watch(cli_wc, wss, "s", 555, alias="closed_one"))
+assert "reports closed" in err_wc.getvalue() and result_wc.matched_threads == 1
 _row_c = wss.find_board_channel("s", "555")
 assert _row_c is not None and int(wss.list_board_threads(int(_row_c["id"]))[0]["active"]) == 0   # frozen at add — history digestible, polling never starts
 _calls_wc = len(cli_wc.calls)
 res_wc_sync = asyncio.run(bmod.sync_board(cli_wc, wss, _row_c))             # a later pass does ZERO network work for a closed watch
 assert res_wc_sync.new_posts == 0 and res_wc_sync.matched_threads == 0 and len(cli_wc.calls) == _calls_wc
 
-# cross-kind pair collisions: each kind's sentinel/form check rejects the other with a clean per-spec ERROR, zero network
+# cross-kind pair collisions: the engine's backstops reject each direction with a clean ConfigError, zero network
 cli_wx = SeriesClient()
-out_wx, err_wx = io.StringIO(), io.StringIO()
-with contextlib.redirect_stdout(out_wx), contextlib.redirect_stderr(err_wx):
-    results_wx, fails_wx = asyncio.run(bmod.subscribe_boards(cli_wx, wss, ["s/3754911"], watch_specs=[]))   # series whose filter text IS the watched number
-assert (len(results_wx), fails_wx) == (0, 1) and cli_wx.calls == []         # rejected before any fetch — UNIQUE would block it anyway
-assert "held by single-thread watch 's_3754911'" in err_wx.getvalue()
-# mirrored direction: a stored series owning the pair makes the WATCH spec fail cleanly too
+try:
+    asyncio.run(bmod.subscribe_series(cli_wx, wss, "s", "3754911", alias="series_one"))   # series whose filter text IS the watched number
+    raise AssertionError("a pair owned by a watch must be refused")
+except ConfigError as exc:
+    assert "watched thread #3754911" in str(exc)
+assert cli_wx.calls == []                                         # rejected before any fetch — UNIQUE would block it anyway
+# mirrored direction: a stored series owning the pair makes the WATCH add fail cleanly too
 wp2 = Path("boards_watchadd2.db")
 wss2 = Store(wp2)
 cli_srx = SeriesClient()
 cli_srx.listing = [fake_summary(3754911, "thread 3754911 discussion")]      # series with a literal-digit filter matches by regex search
 cli_srx.thread_posts[3754911] = [FakePost(3754911, 3754911, EPOCH, "op")]
-asyncio.run(bmod.subscribe_boards(cli_srx, wss2, ["s/3754911"]))            # the series stores fine on its own
+asyncio.run(bmod.subscribe_series(cli_srx, wss2, "s", "3754911", alias="digit_filter"))   # the series stores fine on its own
 assert wss2.find_board_channel("s", "3754911")["thread_num"] is None        # it's a SERIES row — no thread_num
 cli_wy = SeriesClient()
-out_wy, err_wy = io.StringIO(), io.StringIO()
-with contextlib.redirect_stdout(out_wy), contextlib.redirect_stderr(err_wy):
-    results_wy, fails_wy = asyncio.run(bmod.subscribe_boards(cli_wy, wss2, [], watch_specs=["s/3754911"]))
-assert (len(results_wy), fails_wy) == (0, 1) and cli_wy.calls == []         # zero network for the rejected watch add
-assert "held by series subscription" in err_wy.getvalue()
+try:
+    asyncio.run(bmod.subscribe_watch(cli_wy, wss2, "s", 3754911, alias="watch_two"))
+    raise AssertionError("a pair owned by a series must be refused")
+except ConfigError as exc:
+    assert "held by series 'digit_filter'" in str(exc)
+assert cli_wy.calls == []                                         # zero network for the rejected watch add
 wss2.close(); wp2.unlink()
 
 # --- watch sync semantics: watermark-as-is polling, terminal death-freeze, freshness on no-ops --------
@@ -3381,8 +3369,9 @@ except Api2chHTTPError as exc:
 wss.close(); wp.unlink()
 print("PASS watch storage/add/sync semantics: thread_num column + partial unique index (legacy-DB migration), "
       "watch-spec parsing (URL forms, mirrors, anchors ignored, clean rejections), fetch-first retryable adds "
-      "(.title/.op lifecycle seeds, is_closed freeze-at-add), idempotent re-watch, cross-kind pair collisions "
-      "rejected zero-network in both directions, watermark-as-is polling with boundary dedupe, terminal death-freeze "
+      "under user-chosen tokens (.title/.op lifecycle seeds, is_closed freeze-at-add), engine backstops refusing "
+      "stored pairs zero-network + cross-kind pair collisions rejected the same way in both directions, row identity via describe_subscription,"
+      " watermark-as-is polling with boundary dedupe, terminal death-freeze "
       "with history kept + freshness stamps on no-ops, strict propagation of non-absence errors")
 
 # --- board namespace end-to-end through cli_mod.main (stubbed client factory) --------------------------------
@@ -3419,18 +3408,27 @@ finally:
 assert rc_vn == 2 and out_vn.getvalue() == "" and err_vn.getvalue().startswith("error:")
 assert "-m/--multi" in err_vn.getvalue() and "-s/--single" in err_vn.getvalue()
 
-# subscribe with neither spec kind: clean exit-2 naming BOTH flags — zero network, zero storage
+# board subscribe contract pins — one entity per invocation, user-chosen `-a` for new subscriptions;
+# everything below dies with a clean rc-2 BEFORE any client is created (touch counter stays empty)
 _sub_touches: list[int] = []
 _orig_factory_sn = bmod.create_board_client
 bmod.create_board_client = lambda: _sub_touches.append(1)
-out_sn, err_sn = io.StringIO(), io.StringIO()
-try:
-    with contextlib.redirect_stdout(out_sn), contextlib.redirect_stderr(err_sn):
-        rc_sn = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml"])
-finally:
-    bmod.create_board_client = _orig_factory_sn
-assert rc_sn == 2 and err_sn.getvalue().startswith("error:") and _sub_touches == []
-assert "-m/--multi" in err_sn.getvalue() and "-s/--single" in err_sn.getvalue()
+
+def expect_rc2(argv, needles):
+    """Run main() and assert a clean rc-2 error carrying every needle (stdout+stderr captured)."""
+    out_b, err_b = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_b), contextlib.redirect_stderr(err_b):
+        rc_b = cli_mod.main([*argv, "--config", "boardcfg.toml"])
+    assert rc_b == 2 and err_b.getvalue().startswith("error:"), (argv, rc_b, err_b.getvalue())
+    for needle in needles:
+        assert needle in err_b.getvalue(), (needle, err_b.getvalue())
+
+expect_rc2(["board", "subscribe"], ["exactly one spec flag", "`-m BOARD/SUBJECT-FILTER`", "`-s THREAD`"])  # neither kind
+expect_rc2(["board", "subscribe", "-m", "s/x thread", "-s", "s/42"], ["exactly one spec flag"])            # both at once — argparse can't enforce exclusivity of two optionals
+expect_rc2(["board", "subscribe", "-m", "s/GNULinux thread"], ["needs `-a <alias>`", "never generated"])   # new subscription without a token
+expect_rc2(["board", "subscribe", "-s", "s/3754911", "-a", "Bad Token!"], ["invalid alias"])               # shape garbage
+assert _sub_touches == [], f"validation must die before the client factory: {_sub_touches}"
+bmod.create_board_client = _orig_factory_sn
 
 # `update` on an empty database: honest note, rc 0 — and provably zero network (no client is ever created)
 _update_touches: list[int] = []
@@ -3444,8 +3442,14 @@ finally:
     bmod.create_board_client = _orig_factory_u0
 assert rc_u0 == 0 and _update_touches == [] and err_u0.getvalue() == ""
 assert "No board subscriptions stored yet — nothing to update" in out_u0.getvalue()
+# `board aliases` on an empty database: honest note naming the add command WITH its token flag
+out_ae = io.StringIO()
+with contextlib.redirect_stdout(out_ae):
+    rc_ae = cli_mod.main(["board", "aliases", "--config", "boardcfg.toml"])
+assert rc_ae == 0 and "No board subscriptions stored yet" in out_ae.getvalue() and "-a <alias>" in out_ae.getvalue(), out_ae.getvalue()
 Path("boards_cli.db").unlink(missing_ok=True)
 
+# healthy add under a USER-CHOSEN token: narration + awaited client close; row visible to fresh readers
 cli_e = SeriesClient()
 cli_e.listing = [fake_summary(101, "GNULinux thread")]
 cli_e.thread_posts[101] = [FakePost(101, 101, EPOCH, "op"), FakePost(150, 101, EPOCH, "reply")]
@@ -3454,32 +3458,145 @@ bmod.create_board_client = lambda: cli_e
 out_cli = io.StringIO(); err_cli = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_cli), contextlib.redirect_stderr(err_cli):
-        rc_cli = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "s/GNULinux thread"])
+        rc_cli = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "s/GNULinux thread", "-a", "gnulinux"])
 finally:
     bmod.create_board_client = _orig_client_factory                         # stub restored — later sections see the real factory again
-assert rc_cli == 0 and cli_e.closed is True                                 # client lifecycle closes even on success (awaited in _board_subscribe_async)
-assert "s_gnulinux_thread: adopted 1 thread(s), +2 post(s)" in out_cli.getvalue()
-assert "Done: 1 subscription(s) synced, 0 error(s)." in out_cli.getvalue()
+assert rc_cli == 0 and cli_e.closed is True                                 # client lifecycle closes even on success (awaited in _run_board_add_async)
+assert "Subscribing s/GNULinux thread ..." in out_cli.getvalue()
+assert "gnulinux: adopted 1 thread(s), +2 post(s)" in out_cli.getvalue()
 
 # rows are visible from a fresh reader (main() closed its own store inside the with-block)
 rc_reader = Store(Path("boards_cli.db"))
 _rc_rows = rc_reader.list_board_channels()
-assert len(_rc_rows) == 1 and _rc_rows[0]["alias"] == "s_gnulinux_thread" and _rc_rows[0]["post_count"] == 2
-rc_reader.close(); Path("boards_cli.db").unlink()
+assert len(_rc_rows) == 1 and _rc_rows[0]["alias"] == "gnulinux" and _rc_rows[0]["post_count"] == 2
+rc_reader.close()
 
-# failure path: exit 1, ERROR line, nothing stored (rollback), Done counts the error honestly
+# `board aliases` is the pure-DB token directory: alias + kind + pair target + post count, nothing generated
+out_al = io.StringIO()
+with contextlib.redirect_stdout(out_al):
+    rc_al = cli_mod.main(["board", "aliases", "--config", "boardcfg.toml"])
+assert rc_al == 0 and "gnulinux" in out_al.getvalue() and "series" in out_al.getvalue() \
+    and "s/GNULinux thread" in out_al.getvalue(), out_al.getvalue()
+
+# re-subscribing an existing pair is a ZERO-NETWORK report: `-a` may be omitted or must match its stored token
+_report_touches: list[int] = []
+bmod.create_board_client = lambda: _report_touches.append(1)
+out_rs, err_rs = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_rs), contextlib.redirect_stderr(err_rs):
+    rc_rs = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "s/GNULinux thread"])
+assert rc_rs == 0 and _report_touches == [] and "already subscribed as gnulinux" in out_rs.getvalue()
+out_rs2, err_rs2 = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_rs2), contextlib.redirect_stderr(err_rs2):
+    rc_rs2 = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "s/GNULinux thread", "-a", "gnulinux"])
+assert rc_rs2 == 0 and _report_touches == [] and "already subscribed as gnulinux" in out_rs2.getvalue()
+err_rm = io.StringIO()
+with contextlib.redirect_stderr(err_rm):
+    rc_rm = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "s/GNULinux thread", "-a", "other_token"])
+assert rc_rm == 2 and "must match" in err_rm.getvalue() and _report_touches == []   # mismatched token: nothing written, no network
+err_ta = io.StringIO()
+with contextlib.redirect_stderr(err_ta):
+    rc_ta = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "wrk/Oil thread", "-a", "gnulinux"])
+assert rc_ta == 2 and "already taken in the board namespace" in err_ta.getvalue() \
+    and "series 'gnulinux'" in err_ta.getvalue() and _report_touches == []          # holder named, zero network
+
+# a watch add lands under its own token; re-watching reports through the kind's wording (same URL/pair forms)
+cli_w2 = SeriesClient()
+cli_w2.thread_titles[42] = "Watched Two"
+cli_w2.thread_posts[42] = [FakePost(42, 42, EPOCH, "op of watched two")]
+bmod.create_board_client = lambda: cli_w2
+out_w2 = io.StringIO()
+with contextlib.redirect_stdout(out_w2):
+    rc_w2 = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-s", "s/42", "-a", "watched_two"])
+assert rc_w2 == 0 and cli_w2.closed is True and "watched_two: adopted 1 thread(s), +1 post(s)" in out_w2.getvalue()
+out_rw, err_rw = io.StringIO(), io.StringIO()
+_report_touches.clear()
+with contextlib.redirect_stdout(out_rw), contextlib.redirect_stderr(err_rw):
+    rc_rw = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-s", "https://2ch.su/s/res/42.html"])
+assert rc_rw == 0 and _report_touches == [] and "already watched as watched_two" in out_rw.getvalue()   # URL form reaches the same watch
+# the directory now shows both kinds — watch targets carry their derived browser URL
+out_al2 = io.StringIO()
+with contextlib.redirect_stdout(out_al2):
+    rc_al2 = cli_mod.main(["board", "aliases", "--config", "boardcfg.toml"])
+assert rc_al2 == 0 and "watched_two" in out_al2.getvalue() and "watch" in out_al2.getvalue() \
+    and bmod.thread_url("s", 42) in out_al2.getvalue(), out_al2.getvalue()
+
+# failure path: exit 1 + ERROR line; the engine rolled storage back exactly — nothing stored, other rows untouched
 cli_f = SeriesClient()
 cli_f.listing_error = Api2chHTTPError("mirror unreachable", code=503)
 bmod.create_board_client = lambda: cli_f
 out_cli2 = io.StringIO(); err_cli2 = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_cli2), contextlib.redirect_stderr(err_cli2):
-        rc_cli2 = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "wrk/Down thread"])
+        rc_cli2 = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-m", "wrk/Down thread", "-a", "down_thread"])
 finally:
     bmod.create_board_client = _orig_client_factory
 assert rc_cli2 == 1 and cli_f.closed is True                                # lifecycle closes even when the pass fails
-assert "ERROR subscribing wrk/Down thread" in err_cli2.getvalue()
-assert "Done: 0 subscription(s) synced, 1 error(s)." in out_cli2.getvalue()
+assert "ERROR subscribing wrk/Down thread" in err_cli2.getvalue() and "nothing was stored" in err_cli2.getvalue()
+verify_rb = Store(Path("boards_cli.db"))
+assert verify_rb.find_board_channel("wrk", "Down thread") is None           # rollback left nothing behind — retryable
+assert verify_rb.board_channel_by_alias("gnulinux") is not None and verify_rb.board_channel_by_alias("watched_two") is not None
+verify_rb.close()
+Path("boards_cli.db").unlink(missing_ok=True)
+
+# cross-kind pair collisions at the CLI level: clean rc-2 in BOTH directions, zero network before any fetch
+Path("boardx.toml").write_text("""\
+[paths]
+db = "boards_xkind.db"
+session = "boards_xkind.session"
+out_dir = "boards_x_out"
+credentials = "boards_x_creds.toml"    # absent — board provider has no credentials; pinned so discovery stays honest
+""")
+cli_xk = SeriesClient()
+cli_xk.thread_titles[3754911] = "Watched Thread"
+cli_xk.thread_posts[3754911] = [FakePost(3754911, 3754911, EPOCH, "op")]
+bmod.create_board_client = lambda: cli_xk
+out_xk1 = io.StringIO()
+with contextlib.redirect_stdout(out_xk1):
+    rc_xk1 = cli_mod.main(["board", "subscribe", "--config", "boardx.toml", "-s", "https://2ch.su/s/res/3754911.html", "-a", "watched_one"])
+assert rc_xk1 == 0 and "watched_one: adopted 1 thread(s), +1 post(s)" in out_xk1.getvalue()
+_n_before = len(cli_xk.calls)
+err_xk2 = io.StringIO()
+with contextlib.redirect_stderr(err_xk2):
+    rc_xk2 = cli_mod.main(["board", "subscribe", "--config", "boardx.toml", "-m", "s/3754911", "-a", "series_one"])
+assert rc_xk2 == 2 and "held by watch 'watched_one'" in err_xk2.getvalue() and len(cli_xk.calls) == _n_before
+# mirrored direction, seeded pure-DB (no network needed for the check): a SERIES owning the pair rejects the watch add too
+Path("boards_xkind.db").unlink(missing_ok=True)
+_xs = Store(Path("boards_xkind.db"))
+_xs.add_board_subscription("s", "3754911", "digit_series")                  # series whose filter text IS the watched number
+_xs.close()
+err_xk3 = io.StringIO()
+with contextlib.redirect_stderr(err_xk3):
+    rc_xk3 = cli_mod.main(["board", "subscribe", "--config", "boardx.toml", "-s", "s/3754911", "-a", "watch_two"])
+assert rc_xk3 == 2 and "held by series 'digit_series'" in err_xk3.getvalue()
+Path("boardx.toml").unlink(missing_ok=True); Path("boards_xkind.db").unlink(missing_ok=True)
+
+# namespaces are SEPARATE: a board token equal to a stored TELEGRAM one is accepted — no cross-provider reservation anymore
+Path("boardtw.toml").write_text("""\
+[paths]
+db = "boards_twin.db"
+session = "boards_twin.session"
+out_dir = "boards_tw_out"
+credentials = "boards_tw_creds.toml"
+""")
+_tw = Store(Path("boards_twin.db"))
+_tw.add_channel(7001, "tgowner", "TG Owner")
+_tw.set_channel_alias(7001, "shared_tok")                                   # telegram-side holder of the token
+_tw.close()
+cli_tw = SeriesClient()
+cli_tw.listing = [fake_summary(55, "Shared thread")]
+cli_tw.thread_posts[55] = [FakePost(55, 55, EPOCH, "op")]
+bmod.create_board_client = lambda: cli_tw
+out_tw, err_tw = io.StringIO(), io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_tw), contextlib.redirect_stderr(err_tw):
+        rc_tw = cli_mod.main(["board", "subscribe", "--config", "boardtw.toml", "-m", "s/Shared thread", "-a", "shared_tok"])
+finally:
+    bmod.create_board_client = _orig_client_factory
+assert rc_tw == 0 and cli_tw.closed is True, (rc_tw, err_tw.getvalue())     # the telegram token does NOT reserve against boards
+_tw_read = Store(Path("boards_twin.db"))
+assert _tw_read.board_channel_by_alias("shared_tok") is not None            # ...and it stored under exactly that token
+_tw_read.close()
+Path("boardtw.toml").unlink(missing_ok=True); Path("boards_twin.db").unlink(missing_ok=True)
 
 # --- `update` + `subscriptions` end-to-end on a seeded series -----------------------------------------
 # One lifecycle churn pass through the CLI with two tracked threads carrying stored history: 701 stays
@@ -3610,11 +3727,13 @@ assert verify_rm2.list_board_channels() == []                           # cascad
 assert len(verify_rm2.board_posts(uid)) == 0 and verify_rm2.list_board_threads(uid) == []   # …posts AND thread rows with it
 verify_rm2.close()
 
-print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex text now — no anchors), deterministic slugs + collision suffixes,"
-      " cross-provider alias reservations, foreign-post attribution skip, raw_json best-effort fallback, adoption/rollover/watermark-as-is polling"
-      " with boundary dedupe + lifecycle-row registration (cached subject, timestamp-driven OP time),"
+print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex text now — no anchors), user-chosen tokens at subscribe time"
+      " (slug derivation + cross-provider reservations GONE; separate-namespace pin), foreign-post attribution skip, raw_json best-effort fallback,"
+      " adoption/rollover/watermark-as-is polling with boundary dedupe + lifecycle-row registration (cached subject, timestamp-driven OP time),"
       " freeze-on-vanish / resume-and-refresh-on-reappear churn (+ grouped view over the churn state), dead-thread warn-and-skip vs strict propagation,"
-      " subscribe atomicity/idempotency/rollback/zero-match store, CLI namespace end-to-end (exit codes, Done lines, client close lifecycle);"
+      " subscribe engine rollback/zero-match store + CLI contract end-to-end (one entity per invocation, `-a` shape/holder/mismatch rc-2s zero-network,"
+      " report paths for both kinds, cross-kind pair collisions rejected in both directions, client close lifecycle);"
+      " `board aliases` token directory (empty note; series pair targets + watch derived URLs);"
       " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
       " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + atomic removal cascade")
 
