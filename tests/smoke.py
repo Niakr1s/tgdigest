@@ -2508,11 +2508,14 @@ assert f"Fetching @dispuser ..." in n_txt and f"  @dispuser: +1 new post(s)" in 
 assert "(disp" not in n_txt and store.channel_alias(TG_UN) is None and len(man_calls) == 0, \
     f"@username lines must stay unchanged and alias-free after a download: {n_txt!r}"
 
-# view header keeps BOTH parens for username-less channels (alias paren + title paren)
+# view header LEADS with the stored alias for username-less channels — the alias is the handle, so
+# no `tg<id>` decoration here anymore (fetch/update/remove lines keep it; those report rows by id)
 out_dv = io.StringIO()
 with contextlib.redirect_stdout(out_dv):
     rc_dv = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", str(TG_ID)])
-assert rc_dv == 0 and f"tg{TG_ID} (nameless_group) (Nameless Group)" in out_dv.getvalue(), out_dv.getvalue()
+assert rc_dv == 0 and out_dv.getvalue().startswith("nameless_group (Nameless Group) — 2 post(s), oldest first"), \
+    out_dv.getvalue()
+assert f"tg{TG_ID}" not in out_dv.getvalue(), out_dv.getvalue()   # the numeric id is gone from this surface entirely
 
 # subscriptions on a nameless forum with an individually-subscribed topic: the promoted row leads
 # with its own token and carries the composite target through the parent's stored alias (rule 15)
@@ -2537,7 +2540,7 @@ fmod.resolve_channel = disp_resolve
 dg._chat = real_chat_man
 if disp_start is not None:
     fmod.start_client = disp_start
-print("PASS alias-next-to-id stdout: stored aliases decorate fetch/update/view/subscriptions/remove lines;"
+print("PASS alias surface: stored aliases decorate fetch/update/remove lines and lead view headers;"
       " downloads assign nothing (zero LLM calls, no `aliases filled` segment); @username surfaces unchanged")
 
 # ------------------------------------------------ telegram subscribe (manual aliases) ----
@@ -3712,6 +3715,7 @@ with contextlib.redirect_stdout(out_sub), contextlib.redirect_stderr(err_sub):
     rc_sub = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
 assert rc_sub == 0 and err_sub.getvalue() == ""
 assert "upd_series" in out_sub.getvalue() and "s/GNULinux thread" in out_sub.getvalue()   # alias header row carries spec + stats columns
+assert any(l.startswith("upd_series") and "[watch]" not in l for l in out_sub.getvalue().splitlines())   # series cells stay verbatim — no watch marker on regex-filter rows
 assert "#702" not in out_sub.getvalue()                               # frozen threads stay hidden by default
 assert out_sub.getvalue().index("#901") < out_sub.getvalue().index("#701")   # OP time ascending (901 opened earliest)
 assert "GNULinux thread · op 2026-12-17 15:00 · 2 post(s) · https://2ch.su/s/res/901.html" in out_sub.getvalue()   # adopted thread: subject + system-local OP stamp + stored count + derived URL
@@ -4096,12 +4100,12 @@ wstore.adopt_board_thread(watch_id, 424242, "Watched thread subject", "2026-12-1
 # view over the watch is pure DB — alias-addressed like every other surface. All three -s forms resolve to
 # the same row: stored alias, pair form (sentinel lookup) and a full thread URL (anchor-stripped by parse_watch_spec).
 rc_wv, out_wv, err_wv = run_board("board", "view", "-s", "s_424242")
-assert rc_wv == 0 and err_wv == "" and out_wv.splitlines()[0].startswith("s_424242 (s/424242)")
+assert rc_wv == 0 and err_wv == "" and out_wv.splitlines()[0].startswith("s_424242 (s/424242 [watch])")   # kind-aware header: the sentinel spec carries the watch marker
 assert "watched opener" in out_wv and "Watched thread subject (#424242)" in out_wv
 rc_wp, out_wp, err_wp = run_board("board", "view", "-s", "s/424242")
-assert rc_wp == 0 and err_wp == "" and out_wp.splitlines()[0].startswith("s_424242 (s/424242)")
+assert rc_wp == 0 and err_wp == "" and out_wp.splitlines()[0].startswith("s_424242 (s/424242 [watch])")   # kind-aware header: the sentinel spec carries the watch marker
 rc_wu, out_wu, err_wu = run_board("board", "view", "-s", "https://2ch.su/s/res/424242.html#post501")   # anchor accepted and dropped
-assert rc_wu == 0 and err_wu == "" and out_wu.splitlines()[0].startswith("s_424242 (s/424242)")
+assert rc_wu == 0 and err_wu == "" and out_wu.splitlines()[0].startswith("s_424242 (s/424242 [watch])")   # kind-aware header: the sentinel spec carries the watch marker
 # wrong kind is strict: the watch alias under -m names the right flag (-s), exit 2, no output
 rc_wk, out_wk, err_wk = run_board("board", "view", "-m", "s_424242")
 assert rc_wk == 2 and out_wk == "" and "-s" in err_wk
@@ -4153,7 +4157,7 @@ assert f"[s_424242] {watch_path} exists — skipping (-f to regenerate)" in out_
 # line comes from the lifecycle registry seeded at add time).
 rc_wsl, out_wsl, err_wsl = run_board("board", "subscriptions")
 assert rc_wsl == 0 and err_wsl == ""
-assert any(l.startswith("s_424242") for l in out_wsl.splitlines())                       # alias header row
+assert any(l.startswith("s_424242") and "s/424242 [watch]" in l for l in out_wsl.splitlines())   # alias header row — kind-aware spec cell (series cells carry no marker)
 assert "#424242" in out_wsl and "https://2ch.su/s/res/424242.html" in out_wsl             # thread line + derived URL
 assert "[inactive]" not in out_wsl                                                        # alive watch — no marker
 
@@ -4310,6 +4314,7 @@ try:
         f"default-all must reach both telegram channels: {fetch_calls}"
     assert set(sync_calls[-1]) == {g_cid, gd_cid}, sync_calls
     assert "Telegram:" in stdout_a and "Board subscriptions:" in stdout_a, stdout_a
+    assert "\n\nBoard subscriptions:" in stdout_a, f"phase separator must separate the providers: {stdout_a!r}"
     assert "Done: telegram 2/2 target(s), board 2/2 subscription(s) updated, 0 error(s)." in stdout_a, stdout_a
 
     # B) phase isolation: a dead Telegram client prints ERROR but the board phase STILL runs; rc 1,
@@ -4349,6 +4354,7 @@ credentials = "empty_creds.toml"
     assert rcD == 0, (rcD, stdout_d)
     assert len(fetch_calls) > n_f_d and len(sync_calls) > n_s_d, "both providers must catch up before digesting"
     assert "Telegram:" in stdout_d and "Board subscriptions:" in stdout_d, stdout_d
+    assert "\n\nBoard subscriptions:" in stdout_d, f"phase separator must separate the providers: {stdout_d!r}"
     for name in (f"telegram_gchan_{YL}.md", f"telegram_dup_{YL}.md", f"board_gsub_{YL}.md", f"board_dup_{YL}.md"):
         p = gsettings.paths.out_dir / YL / name
         assert p.is_file() and "Global digest body." in p.read_text(), f"missing {p}"
@@ -4399,6 +4405,7 @@ credentials = "empty_creds.toml"
     assert rcH == 0, (rcH, stdout_h)
     tg_part, sep, board_part = stdout_h.partition("Board subscriptions:")
     assert sep and "Telegram:" in tg_part, f"expected both phase banners: {stdout_h}"
+    assert "\n\nBoard subscriptions:" in stdout_h, f"phase separator must separate the providers: {stdout_h!r}"
     for token in ("gchan", "dup"):            # telegram section lists its own scopes...
         assert token in tg_part, f"telegram listing missing {token}: {tg_part}"
     for token in ("gsub", "dup"):             # ...and the board section its own — same token twice proves independence
@@ -4433,6 +4440,49 @@ print("PASS global commands: top-level update/summarize span both providers (no 
       " skip-gate zero-network reruns and rolling merged artifacts at the out/ root; top-level subscriptions"
       " lists both providers read-only — telegram first, board second under shared banners, with --all"
       " passing through to the frozen-board side only")
+
+# --- listing prettification pins: ellipsized titles + actionable-first nested topic order (pure DB) ----
+TG_PT, TG_FO = 7301, 7302
+LONG_TITLE = "A channel title long enough that the subscriptions table has to truncate it"
+store.add_channel(TG_PT, None, LONG_TITLE)
+store.set_channel_alias(TG_PT, "ellipsee")
+# forum parent with two nested topics: one holds posts, one is empty — rows WITH content lead the block
+# regardless of topic id order; empties follow by id (same rows and target hints as the old ordering)
+store.add_channel(TG_FO, None, "Prettify Forum")
+store.set_channel_alias(TG_FO, "prettify_forum")
+store.replace_topics(TG_FO, [
+    (7311, "Empty topic P", None, False, None),
+    (7312, "Busy topic P", None, False, None),
+])
+assert store.insert_posts(TG_FO, [
+    (1, "2026-12-20T10:00:00+00:00", "busy post one", None),
+    (2, "2026-12-20T10:01:00+00:00", "busy post two", None),
+    (3, "2026-12-20T10:02:00+00:00", "busy post three", None),
+]) == 3
+assert store.record_thread_info(TG_FO, [(1, None, 7312), (2, None, 7312), (3, None, 7312)]) == 3
+
+out_PT = io.StringIO()
+with contextlib.redirect_stdout(out_PT):
+    rc_PT = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
+pt_lines = out_PT.getvalue().splitlines()
+assert rc_PT == 0, (rc_PT, out_PT.getvalue()[:300])
+
+# titles longer than the cell width show a visible ellipsis — never cut silently mid-word
+ellip_row = next(ln for ln in pt_lines if ln.startswith("ellipsee"))
+assert "…" in ellip_row and LONG_TITLE not in ellip_row and LONG_TITLE[:47] in ellip_row, ellip_row
+
+# nested topic rows: topics with stored posts lead (count desc), empties follow by id — target hints intact
+i_busy = next(i for i, ln in enumerate(pt_lines) if "#7312" in ln)
+i_empty = next(i for i, ln in enumerate(pt_lines) if "#7311" in ln)
+assert i_busy < i_empty, f"actionable topics must lead the nested block: {pt_lines[i_busy:i_empty + 1]}"
+assert "3 post(s)" in pt_lines[i_busy] and "0 post(s)" in pt_lines[i_empty], (pt_lines[i_busy], pt_lines[i_empty])
+assert "target -c prettify_forum/7312" in pt_lines[i_busy], pt_lines[i_busy]
+
+# last block — leave the shared store as found anyway (removal cascades cached topics + stamped posts)
+store.remove_channel(TG_PT)
+store.remove_channel(TG_FO)
+print("PASS listing prettification: ellipsis on truncated table titles; nested forum-topic rows sort"
+      " actionable-first (post counts desc, empties by id)")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")

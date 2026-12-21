@@ -484,6 +484,14 @@ def _remove_tg_subs(store: Store, specs: list[str]) -> None:
             print(f"Removed subscription {alias} ({plabel}/{topic_id}) — its {n} post(s) stay stored under {plabel}")
 
 
+def _ellipsis(text: str, width: int = 48) -> str:
+    """Truncate a title for table cells with a visible marker — never cuts silently mid-word.
+
+    Cell widths are computed from the rendered text itself, so a truncated cell keeps the table aligned;
+    total length stays <= width (the ellipsis replaces the last character)."""
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
 def _cmd_subscriptions(settings: Settings, remove_specs: list[str] | None = None) -> int:
     """Subscription inventory in the shape of `board subscriptions`, plus atomic removal (`--remove`).
 
@@ -505,7 +513,7 @@ def _cmd_subscriptions(settings: Settings, remove_specs: list[str] | None = None
             subscribed_by_parent.setdefault(tg, set()).add(int(s["topic_id"]))
             parent = channels.get(tg)
             plabel = _tg_token(parent) if parent is not None else f"tg{tg}"
-            title = str(s["topic_title"] or f"#{int(s['topic_id'])}")[:48]
+            title = _ellipsis(str(s["topic_title"] or f"#{int(s['topic_id'])}"))
             entries.append({
                 "token": str(s["alias"]),
                 "title": f"{title} — {plabel}/{int(s['topic_id'])}",
@@ -519,7 +527,7 @@ def _cmd_subscriptions(settings: Settings, remove_specs: list[str] | None = None
                 continue  # shells are hidden scopes — their subscribed topics already got promoted rows
             entries.append({
                 "token": _tg_token(r),
-                "title": str(r["title"])[:48] if r["title"] else "—",
+                "title": _ellipsis(r["title"]) if r["title"] else "—",
                 "posts": int(r["post_count"]),
                 "latest": r["latest_post"],
                 "fetched": r["last_fetched_at"],
@@ -545,12 +553,14 @@ def _cmd_subscriptions(settings: Settings, remove_specs: list[str] | None = None
             cached = {int(t["topic_id"]): t for t in store.list_topics(tg)}
             counts = store.topic_post_counts(tg)  # every stored thread stamp — incl. ones the live cache no longer knows
             known = set(cached) | set(counts)
-            unsub = sorted(known - subscribed_by_parent.get(tg, set()))
+            # actionable first: topics with stored posts lead (count desc), empties follow by id —
+            # same rows and target hints as before, just scannable in one screenful
+            unsub = sorted(known - subscribed_by_parent.get(tg, set()), key=lambda t: (-counts.get(t, 0), t))
             for tid in unsub:
                 t = cached.get(tid)
                 bits = [f"#{tid}"]
                 if t is not None and t["title"]:
-                    bits.append(str(t["title"])[:48])
+                    bits.append(_ellipsis(str(t["title"])))
                 if t is not None and int(t["closed"]):
                     bits.append("[closed]")
                 bits.append(f"{counts.get(tid, 0)} post(s)")
@@ -808,7 +818,14 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         )
 
     for (tg_id, tid), row in targets.items():
-        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}{alias_suffix(row['alias'])}"
+        # Header label priority @username > stored alias > bare tg<id>: when an alias exists it IS the
+        # human handle (-c addresses it directly), so it leads alone instead of decorating a numeric id.
+        if row["username"]:
+            label = f"@{row['username']}"
+        elif row["alias"]:
+            label = str(row["alias"])
+        else:
+            label = f"tg{tg_id}"
         title = f" ({row['title']})" if row["title"] else ""
         scope = ""
         if tid is not None:
@@ -1318,6 +1335,16 @@ def _resolve_watch_target(store: Store, raw: str):
     return row
 
 
+def _board_spec_cell(row) -> str:
+    """One kind-aware spec rendering shared by the `board subscriptions` cells and board view headers.
+
+    Series show their subject filter verbatim; WATCHES store their thread number as a sentinel
+    filter, so theirs carries an explicit [watch] marker — otherwise `s/3754911` is indistinguishable
+    from a series whose filter text happens to be digits (both are real variants in the wild)."""
+    spec = f"{row['board']}/{row['subject_filter']}"
+    return spec if row["thread_num"] is None else f"{spec} [watch]"
+
+
 def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdown: bool = False) -> int:
     """Print a subscription's stored posts to stdout — pure-DB, never touches the network.
 
@@ -1357,7 +1384,7 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
 
     for row in targets.values():
         cid = int(row["id"])
-        label = f"{row['alias']} ({row['board']}/{row['subject_filter']})"
+        label = f"{row['alias']} ({_board_spec_cell(row)})"   # kind-aware — watch rows show [watch]
         rows = store.board_posts(cid)
         kept = [r for r in rows if (r["text"] or "").strip()]
         skipped = len(rows) - len(kept)
@@ -1404,7 +1431,7 @@ def _cmd_board_subscriptions(
     relies on the FK cascade for posts AND thread rows; written digests in out/ are user artifacts
     and are never touched (rule 12)."""
     def spec(r) -> str:
-        return f"{r['board']}/{r['subject_filter']}"
+        return _board_spec_cell(r)   # kind-aware cell — watch rows carry the [watch] marker here too
 
     with Store(settings.paths.db) as store:
         rows = store.list_board_channels()
@@ -1724,6 +1751,8 @@ def _global_update(settings: Settings) -> int:
                 errors += len(tg_tasks)  # nothing synced when the client itself never came up
         bd_ok = 0
         if bd_rows:
+            if tg_tasks:
+                print()  # breathing room between the two providers' output on one screenful
             print("Board subscriptions:", flush=True)
             synced: set[int] = set()
             try:
@@ -1755,6 +1784,7 @@ def _global_summarize(settings: Settings, args: argparse.Namespace) -> int:
     with Store(settings.paths.db) as store:
         print("Telegram:", flush=True)
         rc_tg = _run_summarize(settings, store, args)
+        print()  # breathing room between the two providers' output on one screenful
         print("Board subscriptions:", flush=True)
         rc_bd = _run_board_summarize(settings, store, args)
     return 1 if (rc_tg or rc_bd) else 0
@@ -1772,6 +1802,7 @@ def _global_subscriptions(settings: Settings, *, show_all: bool = False) -> int:
     threads marked `[inactive]`; telegram has no frozen concept and is unaffected."""
     print("Telegram:", flush=True)
     tg_rc = _cmd_subscriptions(settings)
+    print()  # breathing room between the two providers' output on one screenful
     print("Board subscriptions:", flush=True)
     bd_rc = _cmd_board_subscriptions(settings, show_all=show_all)
     return max(tg_rc, bd_rc)  # pure listings — a nonzero rc from either side still surfaces
