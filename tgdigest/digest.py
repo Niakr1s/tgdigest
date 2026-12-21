@@ -418,11 +418,13 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
     """Resolve one scope's digest file path — the alias contract (rules 9/15).
 
     Shared by the writer below and the CLI's skip-if-exists gate so both always agree on names.
-    All parts resolve from DB state at call time:
+    Every telegram digest filename carries the `telegram_` provider prefix — the token namespaces
+    of the two providers are deliberately separate (rule 15), so identical tokens must never
+    collide in the shared out/ tree. All parts resolve from DB state at call time:
 
     - channel part: the stored alias when present, else bare username / `tg<id>` fallback;
     - topic part: an individually-subscribed forum topic (a row in topic_subs) writes under its
-      OWN name — `<topic_alias>_<period>.md`, the board-watch contract, no infix at all. Any other
+      OWN name — `telegram_<topic_alias>_<period>.md`, no infix at all. Any other
       topic scope keeps the `_t<topic_id>` infix so two topics of one channel never collide.
 
     Daily digests live in a per-period subdirectory of out/ — `out/<period.label>/<name>.md`;
@@ -431,18 +433,19 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
 
     `merged=True` swaps the period label for the fixed rolling suffix `_merged.md` and stays at
     the out/ root — a rolling artifact has no date and therefore no day folder; which window it
-    covers is stated in the header (rule 6).
+    covers is stated in the header (rule 6). Files written before the prefix landed are never
+    renamed or removed — they linger as user artifacts while gates only recognize new names.
     """
     base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
     suffix = "merged" if merged else period.label
     if thread_id is not None:
         sub = store.topic_sub(tg_id, thread_id)
-        if sub is not None:  # subscribed topic: its own alias IS the filename (board-watch contract)
-            name = f"{sub['alias']}_{suffix}.md"
+        if sub is not None:  # subscribed topic: its own alias IS the filename token
+            name = f"telegram_{sub['alias']}_{suffix}.md"
         else:
-            name = f"{base}_t{thread_id}_{suffix}.md"
+            name = f"telegram_{base}_t{thread_id}_{suffix}.md"
     else:
-        name = f"{base}_{suffix}.md"
+        name = f"telegram_{base}_{suffix}.md"
     directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
     return directory / name
 
@@ -463,13 +466,14 @@ def summarize_channel(
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
     "general" posts stay out). If the topic is individually subscribed (a topic_subs row), its
-    file carries the topic alias as its OWN name — `<topic_alias>_<period>.md`; otherwise the
+    file carries the topic alias as its OWN name — `telegram_<topic_alias>_<period>.md`; otherwise the
     channel-anchored `_t<topic_id>` infix keeps two topics of one channel from colliding. Message
     ids are unique group-wide, so bare citation refs (`(#123)`) locate entries inside topic
     digests too.
 
-    The file name follows the alias contract: `<channel_alias>_<period>.md` (or the subscribed
-    topic's own `<topic_alias>_<period>.md`), where the channel part falls back to bare
+    The file name follows the alias contract under the `telegram_` provider prefix:
+    `telegram_<channel_alias>_<period>.md` (or the subscribed
+    topic's own `telegram_<topic_alias>_<period>.md`), where the channel part falls back to bare
     username/tg<id> when it has no stored alias — resolved from DB state at write time.
 
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
@@ -482,7 +486,7 @@ def summarize_channel(
     deterministic: contents depend only on period + DB state, never on which ids the model cited.
 
     `merged=True` (the `--merged` CLI mode) writes under the fixed rolling name
-    `<scope>_merged.md` instead of a period label: one artifact per scope with no date in its
+    `telegram_<scope>_merged.md` instead of a period label: one artifact per scope with no date in its
     name, governed by the same skip-if-exists/`-f` contract as daily files. Which window it
     covers is stated in its `- Period:` header line. Returns the written path (None on an empty
     period) either way.
@@ -653,11 +657,13 @@ def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit:
 def board_output_path(settings: Settings, alias: str, period: Period, *, merged: bool = False) -> Path:
     """Resolve one subscription's digest file path — the shared gate/writer name source.
 
-    Board analog of `output_path`: daily files land under `out/<period.label>/<alias>_<label>.md`,
-    `--merged` scopes use the fixed rolling `<alias>_merged.md` at the out/ root. Unlike Telegram,
+    Board analog of `output_path`: daily files land under `out/<period.label>/board_<alias>_<label>.md`,
+    `--merged` scopes use the fixed rolling `board_<alias>_merged.md` at the out/ root. The
+    `board_` prefix mirrors Telegram's `telegram_` one — alias tokens live in separate namespaces,
+    so identical tokens can never collide in the shared out/ tree. Unlike Telegram,
     board aliases are NOT NULL and immutable after subscribe (user-chosen `-a` tokens), so there is no
     username/tg<id>/topic fallback chain — the alias IS the file part."""
-    name = f"{alias}_{'merged' if merged else period.label}.md"
+    name = f"board_{alias}_{'merged' if merged else period.label}.md"
     directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
     return directory / name
 

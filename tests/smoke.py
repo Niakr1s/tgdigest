@@ -292,7 +292,7 @@ period = Period(
 )
 
 # unreachable LLM -> friendly error, no output file written
-expected_file = settings.paths.out_dir / "2026-12-15" / "testchannel_2026-12-15.md"
+expected_file = settings.paths.out_dir / "2026-12-15" / "telegram_testchannel_2026-12-15.md"
 try:
     dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
 except dg.DigestError as exc:
@@ -374,7 +374,7 @@ store.add_channel(TG14, None, "No Name")  # username-less: plain-### headings wo
 store.insert_posts(TG14, [(1, lo, "anon post", None)])
 p_anon = dg.summarize_channel(settings, store, TG14, None, "No Name", period)
 c_anon = p_anon.read_text()
-assert p_anon.name == "tg1014_2026-12-15.md" and p_anon.parent == settings.paths.out_dir / "2026-12-15", \
+assert p_anon.name == "telegram_tg1014_2026-12-15.md" and p_anon.parent == settings.paths.out_dir / "2026-12-15", \
         f"{p_anon}: daily digests live in per-period subdirectories of out/"
 assert "### 1\n\n*2026-12-15 03:00*" in c_anon, c_anon  # ref locates its heading by plain id...
 assert "t.me" not in c_anon and "[#999](#999)" in c_anon, c_anon  # ...no external URLs; username-less channels get clickable refs too
@@ -474,7 +474,7 @@ TG2 = 1002
 store.add_channel(TG2, "mediachannel", "Media Only")
 store.insert_posts(TG2, [(1, "2026-12-15T10:00:00+00:00", "", None)])
 assert dg.summarize_channel(settings, store, TG2, "mediachannel", "Media Only", period) is None
-assert not (settings.paths.out_dir / "2026-12-15" / "mediachannel_2026-12-15.md").exists()
+assert not (settings.paths.out_dir / "2026-12-15" / "telegram_mediachannel_2026-12-15.md").exists()
 print("PASS empty period + textless posts skipped")
 
 # ------------------------------------------------------------- post_line -----
@@ -761,7 +761,7 @@ try:
     assert fetch_calls[-1] == ["freshchan"], f"summarize must catch up even freshly fetched channels: {fetch_calls}"
     assert "Period:" in stdout_a and "Catching up" in stdout_a and "generating digest" in stdout_a, \
         f"progress lines missing (period line / catch-up phase / pre-LLM line): {stdout_a!r}"
-    f3 = settings.paths.out_dir / ylab / f"freshchan_{ylab}.md"
+    f3 = settings.paths.out_dir / ylab / f"telegram_freshchan_{ylab}.md"
     assert f3.is_file() and "CLI digest body." in f3.read_text(), f"missing {f3}"
 
     # B) catch-up yields no result for a channel (per-channel failure) -> skipped with error, rc 1, no file
@@ -773,7 +773,7 @@ try:
         rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "stalechan"])
     assert fetch_calls[-1] == ["stalechan"], f"channel must be caught up first: {fetch_calls}"
     assert rc == 1, f"expected exit 1 for unrefreshable channel, got {rc}"
-    assert not (settings.paths.out_dir / ylab / f"stalechan_{ylab}.md").exists(), "no output when refresh failed"
+    assert not (settings.paths.out_dir / ylab / f"telegram_stalechan_{ylab}.md").exists(), "no output when refresh failed"
 
     # C) fetch phase dies outright -> the catch-up every target needs never happened: stored posts must
     # NOT be digested; clean error, rc 1, no file (summarizing unrefreshed data would mislead)
@@ -785,7 +785,7 @@ try:
     with contextlib.redirect_stderr(err_bufC):
         rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan2"])
     assert rc == 1, f"expected exit 1 when the refresh dies, got {rc}"
-    assert not (settings.paths.out_dir / ylab / f"freshchan2_{ylab}.md").exists(), \
+    assert not (settings.paths.out_dir / ylab / f"telegram_freshchan2_{ylab}.md").exists(), \
         "stored posts must NOT be digested while their catch-up failed"
     assert "credentials/proxy" in err_bufC.getvalue(), err_bufC.getvalue()
 
@@ -850,7 +850,7 @@ try:
     stdout_i = out_bufI.getvalue()
     assert rc == 0, f"mixed skip/digest run must exit 0: {stdout_i}{err_bufI.getvalue()}"
     assert fetch_calls[-1] == ["skipmix"], f"only digested targets catch up: {fetch_calls}"
-    fmix = settings.paths.out_dir / ylab / f"skipmix_{ylab}.md"
+    fmix = settings.paths.out_dir / ylab / f"telegram_skipmix_{ylab}.md"
     assert fmix.is_file() and "CLI digest body (mixed)." in fmix.read_text(), \
         f"{fmix} missing\nstdout: {stdout_i!r}\nstderr: {err_bufI.getvalue()!r}"
     assert "1 digest(s) written, 1 skipped (digest exists)" in stdout_i, stdout_i
@@ -876,8 +876,8 @@ try:
     assert rc == 0 and "Periods: 2 selected day(s)" in stdout_j, f"multi-day opener missing:\n{stdout_j!r}"
     assert fetch_calls[-1] == ["multichan"] and len(fetch_calls) == n_before_j + 1, \
         f"one catch-up must cover the whole window: {fetch_calls[n_before_j:]}"
-    fj1 = settings.paths.out_dir / d_earlier.isoformat() / f"multichan_{d_earlier.isoformat()}.md"
-    fj2 = settings.paths.out_dir / yday.isoformat() / f"multichan_{yday.isoformat()}.md"
+    fj1 = settings.paths.out_dir / d_earlier.isoformat() / f"telegram_multichan_{d_earlier.isoformat()}.md"
+    fj2 = settings.paths.out_dir / yday.isoformat() / f"telegram_multichan_{yday.isoformat()}.md"
     assert fj1.is_file() and fj2.is_file() and "2 digest(s) written" in stdout_j, \
         f"both days must be digested: {stdout_j!r}"
 
@@ -891,7 +891,7 @@ try:
         f"backfill re-run over existing files must be network-free: {fetch_calls[n_after_j:]}"
     assert "2 skipped (digest exists)" in stdout_j2, stdout_j2
 
-    # K) --merged writes ONE rolling digest under the fixed <chan>_merged.md name (no date part;
+    # K) --merged writes ONE rolling digest under the fixed telegram_<chan>_merged.md name (no date part;
     # the header states which window it covers) — ordinary stdout narration included
     dg._chat = lambda s, sys_p, user_c: "CLI digest body (merged)."
     out_bufK = io.StringIO()
@@ -900,10 +900,10 @@ try:
                            "--to", yday.isoformat(), "--merged", "-c", "multichan"])
     stdout_k = out_bufK.getvalue()
     assert rc == 0 and fetch_calls[-1] == ["multichan"], f"merged run must catch up once: {fetch_calls}"
-    fm = settings.paths.out_dir / "multichan_merged.md"
+    fm = settings.paths.out_dir / "telegram_multichan_merged.md"
     assert fm.parent == settings.paths.out_dir, \
         f"{fm}: rolling _merged.md stays at the out/ root (no day folder)"
-    assert not (settings.paths.out_dir / f"multichan_{d_earlier.isoformat()}_{yday.isoformat()}.md").exists(), \
+    assert not (settings.paths.out_dir / f"telegram_multichan_{d_earlier.isoformat()}_{yday.isoformat()}.md").exists(), \
         "--merged must NOT write period/range-named files"
     merged_text = fm.read_text() if fm.is_file() else ""
     assert "CLI digest body (merged)." in merged_text and "(2 days)" in merged_text, \
@@ -941,7 +941,7 @@ finally:
 print("PASS CLI: always-on catch-up + progress lines, unrefreshable skip, dead-fetch-phase skip,"
       " unknown channel untouched, overwrite re-run, skip-existing-files default + -f overwrite,"
       " mixed run fetches only digested targets, multi-day split (one catch-up/window + network-free"
-      " backfill re-run) + --merged rolling <chan>_merged.md artifact (fixed name, skip-if-exists," " -f refresh), subscriptions list (header table with counts + freshness)")
+      " backfill re-run) + --merged rolling telegram_<chan>_merged.md artifact (fixed name, skip-if-exists," " -f refresh), subscriptions list (header table with counts + freshness)")
 
 # ------------------------------------------------- local-time display ---------
 expected_local = dt.datetime.fromisoformat("2026-12-18T21:41:50+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
@@ -1106,15 +1106,17 @@ finally:
 print("PASS fetch/update modes: window kwargs, uncapped catch-up, limit-0 import, unknown-channel guards, CLI wiring")
 
 # Provider namespaces: every command now lives under `tgdigest telegram ...`; the bare top-level
-# forms are a clean cut — argparse rejects each with usage + exit 2 (no deprecation shims).
-for legacy in ("login", "fetch", "update", "topics", "view", "summarize", "aliases", "channels"):
+# forms are a clean cut — argparse rejects each with usage + exit 2. The two GLOBAL top-level leaves (`update`, `summarize`)
+# are deliberate exceptions — pinned end-to-end in the global-commands section below.
+for legacy in ("login", "fetch", "topics", "view", "aliases", "channels"):
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             cli_mod.main([legacy, "--config", "config.toml"])
         raise AssertionError(f"bare {legacy!r} must be gone after the namespace restructure")
     except SystemExit as exc:
         assert exc.code == 2, (legacy, exc.code)
-print("PASS provider namespaces: all commands nested under `telegram`; bare legacy forms exit 2")
+print("PASS provider namespaces: targeted commands nested under `telegram`; bare telegram-only forms exit 2"
+      " (global update/summarize pinned in the global-commands section)")
 
 # Removed listing commands are a clean cut too: telegram topics/aliases/channels and board aliases
 # no longer exist — argparse rejects each leaf with usage + exit 2 (no deprecation shims).
@@ -1544,7 +1546,7 @@ try:
     dg._chat = make_stub("Root (#100) and child (#300).")
     pa = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
                               thread_id=TA, topic_title="Alpha topic")
-    fa = settings.paths.out_dir / period.label / f"forumgroup_t{TA}_{period.label}.md"
+    fa = settings.paths.out_dir / period.label / f"telegram_forumgroup_t{TA}_{period.label}.md"
     assert pa == fa and fa.is_file(), f"topic digest must land at {fa}"
     ca = caps[-1]
     for frag in ("alpha root", "beta reply", "alpha child"):
@@ -1564,7 +1566,7 @@ try:
     dg._chat = make_stub("Gamma (#200).")
     pb = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
                               thread_id=TB, topic_title="Beta topic")
-    fb = settings.paths.out_dir / period.label / f"forumgroup_t{TB}_{period.label}.md"
+    fb = settings.paths.out_dir / period.label / f"telegram_forumgroup_t{TB}_{period.label}.md"
     assert pb == fb and fb.is_file()
     for frag in ("gamma root",):
         assert frag in caps[-1]
@@ -1584,7 +1586,7 @@ try:
     # topics ordered by earliest post), NULL-thread posts included & citable; plain channel stays flat
     dg._chat = make_stub("General (#201) plus root (#100).")
     pw = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period)
-    fw = settings.paths.out_dir / period.label / f"forumgroup_{period.label}.md"
+    fw = settings.paths.out_dir / period.label / f"telegram_forumgroup_{period.label}.md"
     assert pw == fw and fw.is_file()
     cw = caps[-1]
     for frag in ("delta general", "orphan reply", "alpha root", "gamma root"):
@@ -2386,27 +2388,27 @@ print("PASS view via aliases: bare channel + composite + bare topic alias scopin
 dg._chat = lambda s, sys_p, user_c: "Body (#10)."
 p_av_t = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period,
                               thread_id=710, topic_title="Subscriptions")
-assert p_av_t == settings.paths.out_dir / period.label / f"subs_feed_{period.label}.md" and p_av_t.is_file(), p_av_t
+assert p_av_t == settings.paths.out_dir / period.label / f"telegram_subs_feed_{period.label}.md" and p_av_t.is_file(), p_av_t
 p_av_w = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period)
-assert p_av_w == settings.paths.out_dir / period.label / f"aliasview_{period.label}.md" and p_av_w.is_file(), p_av_w
+assert p_av_w == settings.paths.out_dir / period.label / f"telegram_aliasview_{period.label}.md" and p_av_w.is_file(), p_av_w
 # topics without a subscription fall back to the numeric-id infix (unchanged old contract)
 store.insert_posts(TG_AV, [(13, "2026-12-15T13:00:00+00:00", "orphan thread post", None)])
 store.conn.execute("UPDATE posts SET thread_id=999 WHERE channel_tg_id=? AND message_id=13", (TG_AV,))
 store.conn.commit()
 p_av_n = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period, thread_id=999)
-assert p_av_n == settings.paths.out_dir / period.label / f"aliasview_t999_{period.label}.md" and p_av_n.is_file(), p_av_n
+assert p_av_n == settings.paths.out_dir / period.label / f"telegram_aliasview_t999_{period.label}.md" and p_av_n.is_file(), p_av_n
 # channels that can never be named (no username, no title) keep the tg<id> fallback...
 TG_TGFB = 5120
 store.add_channel(TG_TGFB, None, None)
 store.insert_posts(TG_TGFB, [(1, "2026-12-15T10:00:00+00:00", "nameless post", None)])
 p_fb = dg.summarize_channel(settings, store, TG_TGFB, None, None, period)
-assert p_fb == settings.paths.out_dir / period.label / f"tg{TG_TGFB}_{period.label}.md" and p_fb.is_file(), p_fb
+assert p_fb == settings.paths.out_dir / period.label / f"telegram_tg{TG_TGFB}_{period.label}.md" and p_fb.is_file(), p_fb
 # ...and channels without a stored alias keep the bare-username form unchanged
 TG_UNF = 5121
 store.add_channel(TG_UNF, "unfilledchan", "Unfilled")
 store.insert_posts(TG_UNF, [(1, "2026-12-15T11:00:00+00:00", "pre-fill post", None)])
 p_un = dg.summarize_channel(settings, store, TG_UNF, "unfilledchan", "Unfilled", period)
-assert p_un == settings.paths.out_dir / period.label / f"unfilledchan_{period.label}.md" and p_un.is_file(), p_un
+assert p_un == settings.paths.out_dir / period.label / f"telegram_unfilledchan_{period.label}.md" and p_un.is_file(), p_un
 
 # -- CLI summarize: composite + bare topic alias end-to-end, lenient unknown errors ------
 day_label = resolve_periods(flags(day="2026-12-15"))[0].label
@@ -2415,7 +2417,7 @@ cli_mod._fetch_phase = spy_success  # summarize always catches up first - keep t
 out_cs = io.StringIO(); err_cs = io.StringIO()
 with contextlib.redirect_stdout(out_cs), contextlib.redirect_stderr(err_cs):
     rc_cs = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/subs_feed", "-f"])
-cli_digest = settings.paths.out_dir / day_label / f"subs_feed_{day_label}.md"
+cli_digest = settings.paths.out_dir / day_label / f"telegram_subs_feed_{day_label}.md"
 assert rc_cs == 0 and cli_digest.is_file() and "1 digest(s) written" in out_cs.getvalue(), (rc_cs, out_cs.getvalue())
 # the same scope without -f skips on its own-name file exactly like any other artifact
 out_csk = io.StringIO(); err_csk = io.StringIO()
@@ -2426,7 +2428,7 @@ assert rc_csk == 0 and "exists — skipping" in out_csk.getvalue(), out_csk.getv
 out_cb = io.StringIO(); err_cb = io.StringIO()
 with contextlib.redirect_stdout(out_cb), contextlib.redirect_stderr(err_cb):
     rc_cb = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "beta_chat"])
-cli_beta = settings.paths.out_dir / day_label / f"beta_chat_{day_label}.md"
+cli_beta = settings.paths.out_dir / day_label / f"telegram_beta_chat_{day_label}.md"
 assert rc_cb == 0 and cli_beta.is_file(), (rc_cb, out_cb.getvalue(), err_cb.getvalue())
 # unknown/misattributed alias slots stay lenient skips: ERROR + exit 1, never auto-subscribed
 out_ce = io.StringIO(); err_ce = io.StringIO()
@@ -3886,7 +3888,7 @@ try:
     # --- happy path: one catch-up for the selection, exactly one LLM pass, file contract pinned -----
     day_pe = resolve_periods(board_flags(day="2026-12-15"))[0]
     daily_path = dg.board_output_path(board_settings, "s_gnulinux_thread", day_pe)
-    assert daily_path.name == "s_gnulinux_thread_2026-12-15.md" and daily_path.parent.name == "2026-12-15"
+    assert daily_path.name == "board_s_gnulinux_thread_2026-12-15.md" and daily_path.parent.name == "2026-12-15"
 
     cli_s1 = SeriesClient()   # empty listing + no after_posts → sync adopts/polls nothing, stamps freshness
     bmod.create_board_client = lambda: cli_s1
@@ -4007,7 +4009,7 @@ try:
 
     # --- --merged rolling artifact at the out/ root; skip-if-exists + -f like daily files -----------
     merged_path = dg.board_output_path(board_settings, "s_gnulinux_thread", day_pe, merged=True)
-    assert merged_path.name == "s_gnulinux_thread_merged.md" and merged_path.parent == board_settings.paths.out_dir
+    assert merged_path.name == "board_s_gnulinux_thread_merged.md" and merged_path.parent == board_settings.paths.out_dir
     cli_s8 = SeriesClient()
     bmod.create_board_client = lambda: cli_s8
     rc_mm, out_mm, err_mm = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
@@ -4126,7 +4128,7 @@ assert rc_wd == 0 and err_wd == "" and cli_watch.closed is True
 assert cli_watch.calls == [("posts_after", "s", 424242, 502)]                # watermark-as-is poll (MAX post_num — file-only counts); ZERO listing calls — watches never reconcile
 assert "s_424242: adopted 0 thread(s), +1 post(s)" in out_wd                # catch-up narration uniform with series (nothing new to adopt; boundary deduped)
 watch_path = dg.board_output_path(board_settings, "s_424242", resolve_periods(board_flags(day="2026-12-15"))[0])
-assert watch_path.name == "s_424242_2026-12-15.md" and watch_path.parent.name == "2026-12-15"   # the rule-9 contract, verbatim for watches
+assert watch_path.name == "board_s_424242_2026-12-15.md" and watch_path.parent.name == "2026-12-15"   # the rule-9 contract, verbatim for watches
 assert f"[s_424242] digest written to {watch_path}" in out_wd
 assert len(board_stub_calls) == n_stub_before + 1                            # exactly one LLM pass
 
@@ -4234,6 +4236,166 @@ assert lc_err.closed is True, "client closes even when the listing fails"
 
 print("PASS board list: live discovery table (oldest-OP-first regardless of thread numbers, system-local OP/last-hit stamps, display-time URLs),"
       " repeat-entry dedupe, empty-listing note, validate-before-network exit-2 guards, clean mirror-failure error with client close")
+
+# --- global cross-provider commands: top-level update/summarize (own scratch config + store) ----------
+Path("globalcfg.toml").write_text("""\
+[paths]
+db = "global_cli.db"
+session = "global_cli.session"
+out_dir = "global_out"
+credentials = "global_creds.toml"    # absent — telegram runs behind the fetch-phase stub; pinned so discovery stays honest
+""")
+
+# Global `update` takes NO specifiers: any target-ish or time flag dies in argparse (exit 2), before any work.
+for _argv in (["update", "-c", "x"], ["update", "--today"]):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
+            cli_mod.main(_argv)
+        raise AssertionError(f"global {_argv[0]!r} must not accept specifiers/time flags")
+    except SystemExit as exc:
+        assert exc.code == 2, (_argv, exc.code)
+
+# Global summarize carries the full time-selector surface; zero selectors is the provider-parity
+# PeriodError (exit 2, "at least one time selector" guidance) before any network or LLM work.
+err_g0 = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g0):
+    rc_g0 = cli_mod.main(["summarize", "--config", "globalcfg.toml"])
+assert rc_g0 == 2 and "at least one time selector" in err_g0.getvalue(), (rc_g0, err_g0.getvalue())
+
+gsettings = load_settings("globalcfg.toml")
+gst = Store(gsettings.paths.db)
+p_yest_g = resolve_periods(flags(yesterday=True))[0]   # real now, system timezone — same helper the CLI section uses
+YL = p_yest_g.label
+
+# Seed BOTH providers in one store: whole telegram channels (gchan + a collision-token channel "dup") and
+# board subs (gsub series + the SAME token "dup" on the board side), posts inside yesterday's window. The
+# duplicate token across namespaces is the pin for the provider-prefixed filename contract (rules 9/15).
+G_MAIN, G_DUP = 7101, 7102
+gst.add_channel(G_MAIN, None, "Global Chan")
+gst.set_channel_alias(G_MAIN, "gchan")
+gst.insert_posts(G_MAIN, [(1, p_yest_g.start_utc.isoformat(), "tg post in window", None)])
+gst.add_channel(G_DUP, None, "Dup Chan")
+gst.set_channel_alias(G_DUP, "dup")
+gst.insert_posts(G_DUP, [(2, p_yest_g.start_utc.isoformat(), "dup tg post", None)])
+g_cid = gst.add_board_subscription("s", "Global thread", "gsub")
+gd_cid = gst.add_board_subscription("w", "Dup thread", "dup")   # same token as the telegram channel above
+gst.adopt_board_thread(g_cid, 2165, "Global thread", p_yest_g.start_utc.isoformat())
+gst.adopt_board_thread(gd_cid, 3165, "Dup thread", p_yest_g.start_utc.isoformat())
+gst.add_board_posts(g_cid, [(2165, 42, p_yest_g.start_utc.isoformat(), "board post in window", None)])
+gst.add_board_posts(gd_cid, [(3165, 43, p_yest_g.start_utc.isoformat(), "dup board post", None)])
+
+real_phase_g = cli_mod._fetch_phase
+real_sync_g = cli_mod._board_sync_phase
+real_chat_g = dg._chat
+sync_calls: list[list[int]] = []
+
+
+async def spy_sync_g(store_, rows):
+    """Board catch-up that succeeds for every queued row with zero network — offline-safe stand-in."""
+    sync_calls.append([int(r["id"]) for r in rows])
+    return {int(r["id"]) for r in rows}
+
+
+dg._chat = lambda s, sys_p, user_c: "Global digest body."
+try:
+    # A) global update catches up BOTH providers in one pass — per-phase banners + aggregated Done line
+    cli_mod._fetch_phase = spy_success          # shared success stub from the CLI end-to-end section
+    cli_mod._board_sync_phase = spy_sync_g
+    outA, errA = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(outA), contextlib.redirect_stderr(errA):
+        rcA = cli_mod.main(["update", "--config", "globalcfg.toml"])
+    stdout_a = outA.getvalue()
+    assert rcA == 0 and errA.getvalue() == "", (rcA, errA.getvalue())
+    assert {t[0] if isinstance(t, tuple) else t for t in fetch_calls[-1]} == {G_MAIN, G_DUP}, \
+        f"default-all must reach both telegram channels: {fetch_calls}"
+    assert set(sync_calls[-1]) == {g_cid, gd_cid}, sync_calls
+    assert "Telegram:" in stdout_a and "Board subscriptions:" in stdout_a, stdout_a
+    assert "Done: telegram 2/2 target(s), board 2/2 subscription(s) updated, 0 error(s)." in stdout_a, stdout_a
+
+    # B) phase isolation: a dead Telegram client prints ERROR but the board phase STILL runs; rc 1,
+    #    and the aggregated Done line reports both providers honestly (telegram 0/2, board 2/2)
+    cli_mod._fetch_phase = spy_raises           # raises ConnectionFailedError like credentials/proxy failure
+    n_sync_b = len(sync_calls)
+    outB, errB = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(outB), contextlib.redirect_stderr(errB):
+        rcB = cli_mod.main(["update", "--config", "globalcfg.toml"])
+    assert rcB == 1 and "ERROR catching up" in errB.getvalue(), (rcB, errB.getvalue())
+    assert len(sync_calls) > n_sync_b, f"board phase must run despite the telegram failure: {errB.getvalue()}"
+    assert "Done: telegram 0/2 target(s), board 2/2 subscription(s) updated, 2 error(s)." in outB.getvalue(), outB.getvalue()
+
+    # C) empty database -> honest combined note, rc 0, zero network for either provider
+    Path("emptycfg.toml").write_text("""\
+[paths]
+db = "empty_cli.db"
+session = "empty_cli.session"
+out_dir = "empty_out"
+credentials = "empty_creds.toml"
+""")
+    n_f_c, n_s_c = len(fetch_calls), len(sync_calls)
+    outC, errC = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(outC), contextlib.redirect_stderr(errC):
+        rcC = cli_mod.main(["update", "--config", "emptycfg.toml"])
+    assert rcC == 0 and "Nothing stored yet" in outC.getvalue(), (rcC, outC.getvalue())
+    assert len(fetch_calls) == n_f_c and len(sync_calls) == n_s_c, "empty store must touch no provider at all"
+
+    # D) global summarize digests EVERYTHING: all four scopes land with provider-prefixed names; the
+    #    identical "dup" token on both providers produces two DISTINCT files — the prefix IS the fix
+    cli_mod._fetch_phase = spy_success
+    n_f_d, n_s_d = len(fetch_calls), len(sync_calls)
+    outD = io.StringIO()
+    with contextlib.redirect_stdout(outD):
+        rcD = cli_mod.main(["summarize", "--yesterday", "--config", "globalcfg.toml"])
+    stdout_d = outD.getvalue()
+    assert rcD == 0, (rcD, stdout_d)
+    assert len(fetch_calls) > n_f_d and len(sync_calls) > n_s_d, "both providers must catch up before digesting"
+    assert "Telegram:" in stdout_d and "Board subscriptions:" in stdout_d, stdout_d
+    for name in (f"telegram_gchan_{YL}.md", f"telegram_dup_{YL}.md", f"board_gsub_{YL}.md", f"board_dup_{YL}.md"):
+        p = gsettings.paths.out_dir / YL / name
+        assert p.is_file() and "Global digest body." in p.read_text(), f"missing {p}"
+
+    # E) skip gate: the second run does ZERO network work — both gates recognize the prefixed names
+    n_f_e, n_s_e = len(fetch_calls), len(sync_calls)
+    outE = io.StringIO()
+    with contextlib.redirect_stdout(outE):
+        rcE = cli_mod.main(["summarize", "--yesterday", "--config", "globalcfg.toml"])
+    stdout_e = outE.getvalue()
+    assert rcE == 0 and len(fetch_calls) == n_f_e and len(sync_calls) == n_s_e, \
+        f"skip gate must suppress both phases entirely: {stdout_e}"
+    assert stdout_e.count("exists — skipping") == 4, f"all four prefixed scopes must report their skip line: {stdout_e}"
+
+    # F) -f regenerates everything despite the gate (both catch-up phases run again)
+    cli_mod._fetch_phase = spy_success
+    with contextlib.redirect_stdout(io.StringIO()):
+        rcF = cli_mod.main(["summarize", "--yesterday", "-f", "--config", "globalcfg.toml"])
+    assert rcF == 0 and len(fetch_calls) > n_f_e and len(sync_calls) > n_s_e, \
+        f"-f must re-run both providers' catch-ups: {fetch_calls[n_f_e:]}, {sync_calls[n_s_e:]}"
+
+    # G) --merged rolling artifacts: prefixed fixed names at the out/ root on BOTH provider sides, with
+    #    the same skip-if-exists contract (rerun = zero network, four skip lines)
+    with contextlib.redirect_stdout(io.StringIO()):
+        rcG = cli_mod.main(["summarize", "--yesterday", "--merged", "--config", "globalcfg.toml"])
+    assert rcG == 0, rcG
+    for name in ("telegram_gchan_merged.md", "telegram_dup_merged.md", "board_gsub_merged.md", "board_dup_merged.md"):
+        p = gsettings.paths.out_dir / name
+        assert p.is_file() and "Global digest body." in p.read_text(), f"missing {p}"
+    n_f_g, n_s_g = len(fetch_calls), len(sync_calls)
+    outG2 = io.StringIO()
+    with contextlib.redirect_stdout(outG2):
+        rcG2 = cli_mod.main(["summarize", "--yesterday", "--merged", "--config", "globalcfg.toml"])
+    stdout_g2 = outG2.getvalue()
+    assert rcG2 == 0 and len(fetch_calls) == n_f_g and len(sync_calls) == n_s_g, \
+        f"rolling artifacts must gate like daily files: {stdout_g2}"
+    assert stdout_g2.count("exists — skipping") == 4, stdout_g2
+finally:
+    cli_mod._fetch_phase = real_phase_g
+    cli_mod._board_sync_phase = real_sync_g
+    dg._chat = real_chat_g
+gst.close()
+
+print("PASS global commands: top-level update/summarize span both providers (no specifiers on update; full"
+      " time-selector surface + -f/--merged parity on summarize), phase-isolated failures with honest"
+      " aggregated Done lines, provider-prefixed digest names keep identical cross-provider tokens apart,"
+      " skip-gate zero-network reruns and rolling merged artifacts at the out/ root")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")

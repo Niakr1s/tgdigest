@@ -1,3 +1,3 @@
 """tgdigest — download Telegram channel posts and summarize them with a local LLM."""
 
-__version__ = "0.32.0"
+__version__ = "0.33.0"

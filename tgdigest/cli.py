@@ -1,6 +1,7 @@
-"""Command line interface — provider namespaces. Every command is Telegram-specific today and lives
-under `tgdigest telegram ...`; top-level cross-provider commands arrive later, when there are
-providers to span (dispatch carries the provider next to the leaf command)."""
+"""Command line interface — provider namespaces plus two global commands. Every targeted command
+lives under its provider (`tgdigest telegram ...`, `tgdigest board ...`); the top level spans both
+with `update` and `summarize` — no specifiers, always everything stored. Dispatch carries the
+provider next to the leaf command; the global leaves carry none (that absence is how they route)."""
 
 from __future__ import annotations
 
@@ -47,7 +48,8 @@ def _add_time_selectors(p: argparse.ArgumentParser) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tgdigest",
-        description="Download posts from Telegram channels and summarize them with a local LLM.",
+        description="Download posts from Telegram channels and 2ch boards; summarize them into "
+                    "Markdown digests with a local LLM.",
     )
     parser.add_argument("--version", action="version", version=f"tgdigest {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -63,12 +65,42 @@ def _build_parser() -> argparse.ArgumentParser:
              "topic (a bare token may be a subscribed topic alias on its own)",
     )
 
-    # Provider namespace: every command is Telegram-specific today, so they all live under
+    # Provider namespace: targeted telegram commands all live under
     # `tgdigest telegram ...`. The nested subparsers reuse dest="command" — argparse overwrites
     # the group name with the leaf command as parsing descends — while set_defaults(provider=...)
     # survives alongside it, so dispatch knows BOTH the provider and the leaf: future namespaces
     # (board ...) can never collide on shared leaf names. Bare `telegram` exits 2 with usage; the
-    # old bare top-level forms are gone — a clean cut, no deprecation shims.
+    # top level keeps --version plus the two global leaves inserted above.
+    # Global (cross-provider) commands: top-level leaves with NO target specifiers by design —
+    # `update` catches up everything stored, `summarize` digests everything stored over one period
+    # selection. They carry no provider stamp; the namespaces below do, and that difference is
+    # exactly how _run() routes them. Provider-specific targeted forms keep living in their
+    # namespaces — these two just span them.
+    sub.add_parser(
+        "update", parents=[cfg],
+        help="catch up EVERY stored subscription (telegram channels/topics + board series/watches) — "
+             "no targets, everything",
+    )
+    gsum = sub.add_parser(
+        "summarize", parents=[cfg],
+        help="write Markdown digests for EVERY stored scope of both providers over a selection of "
+             "days; each is caught up/synced from its provider before digesting. Time selectors "
+             "combine — each adds its days to the selection, overlaps dedupe; at least one is required",
+    )
+    _add_time_selectors(gsum)
+    gsum.add_argument(
+        "--merged", action="store_true",
+        help="write ONE rolling digest per scope as telegram_<scope>_merged.md / "
+             "board_<alias>_merged.md instead of one file per day (selection must be contiguous; "
+             "fixed names with no date — the headers show which window they cover, and -f refreshes "
+             "existing ones)",
+    )
+    gsum.add_argument(
+        "-f", "--force", action="store_true",
+        help="regenerate digests even when the output file already exists "
+             "(default: scopes whose digest file is present are skipped)",
+    )
+
     tg = sub.add_parser(
         "telegram",
         help="Telegram provider: login, subscribe, fetch, update, subscriptions, view, summarize",
@@ -146,7 +178,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_time_selectors(summarize)
     summarize.add_argument(
         "--merged", action="store_true",
-        help="write ONE rolling digest per scope as <scope>_merged.md instead of "
+        help="write ONE rolling digest per scope as telegram_<scope>_merged.md instead of "
              "one file per day (selection must be contiguous; fixed name with no date — the header "
              "shows which window it covers, and -f refreshes an existing one)",
     )
@@ -263,8 +295,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_time_selectors(bsum)
     bsum.add_argument(
         "--merged", action="store_true",
-        help="write ONE rolling digest per subscription as <alias>_merged.md instead of one file "
-             "per day (selection must be contiguous; fixed name with no date — the header shows "
+        help="write ONE rolling digest per subscription as board_<alias>_merged.md instead of one "
+             "file per day (selection must be contiguous; fixed name with no date — the header shows "
              "which window it covers, and -f refreshes an existing one)",
     )
     bsum.add_argument(
@@ -968,7 +1000,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     Every time selector contributes days to one union; by default each selected day gets its own
     digest (chronological), and `--merged` collapses a contiguous selection into ONE rolling digest
-    per scope under the fixed name `<scope>_merged.md` — one artifact with no date in its name,
+    per scope under the fixed name `telegram_<scope>_merged.md` — one artifact with no date in its name,
     governed by exactly the same skip-if-exists/`-f` contract as daily files. Which window it covers
     is stated in its header.
     A scope whose output file already exists is skipped outright for that period — no fetch, no LLM
@@ -1527,7 +1559,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     Board sibling of `_run_summarize` with the same contracts: every selector contributes days to one
     union; by default each selected day gets its own digest (chronological) under out/<label>/, and
-    `--merged` collapses a contiguous selection into ONE rolling `<alias>_merged.md` per subscription.
+    `--merged` collapses a contiguous selection into ONE rolling `board_<alias>_merged.md` per subscription.
     A scope whose output file already exists is skipped outright for that period — no sync, no LLM call —
     unless `-f` asks for regeneration (an existing digest is a user artifact). Unlike Telegram there are
     no topic slots and aliases never change after subscribe, so kind-addressed targets (`-m` series /
@@ -1631,6 +1663,89 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     return 1 if failures else 0
 
 
+# --- global (cross-provider) commands --------------------------------------------------
+
+def _run_global(settings: Settings, args: argparse.Namespace) -> int:
+    """Dispatch for the two top-level leaves — no provider stamp by construction."""
+    if args.command == "update":
+        return _global_update(settings)
+    if args.command == "summarize":
+        return _global_summarize(settings, args)
+    raise ConfigError(f"unknown global command {args.command!r}")  # argparse guards this; defensive only
+
+
+def _global_update(settings: Settings) -> int:
+    """Catch up EVERYTHING stored — telegram channels/topics plus board series/watches — in one pass.
+
+    No specifiers by design: the telegram phase is `_refresh_tasks(store, [])` default-all (enrolled
+    whole channels + each shell's individually-subscribed topics) with an uncapped catch-up; the
+    board phase syncs every stored subscription. The phases are INDEPENDENT — a total failure of one
+    prints an ERROR line and the other still runs (the same leniency `_run_summarize` already applies
+    to its fetch phase): `tgdigest update` always does as much as it can and reports the rest."""
+    with Store(settings.paths.db) as store:
+        tg_tasks, _unknown = _refresh_tasks(store, [])  # default-all; no specs => unknown is always []
+        bd_rows = list(store.list_board_channels())
+        if not tg_tasks and not bd_rows:
+            print(
+                "Nothing stored yet — nothing to update. Add subscriptions with:  "
+                "tgdigest telegram subscribe -c @username -a <alias>   or   "
+                "tgdigest board subscribe -m 's/GNULinux thread' -a <alias>",
+                flush=True,
+            )
+            return 0
+
+        errors = 0
+        tg_ok = 0
+        if tg_tasks:
+            print("Telegram:", flush=True)
+            try:
+                results, failures = asyncio.run(_fetch_phase(settings, store, tg_tasks, mode="catchup"))
+                tg_ok = len(results)
+                errors += failures
+            except Exception as exc:  # noqa: BLE001 — credentials/proxy down; the board phase still runs
+                print(
+                    f"ERROR catching up {len(tg_tasks)} telegram target(s): {exc} — check credentials/proxy",
+                    file=sys.stderr, flush=True,
+                )
+                errors += len(tg_tasks)  # nothing synced when the client itself never came up
+        bd_ok = 0
+        if bd_rows:
+            print("Board subscriptions:", flush=True)
+            synced: set[int] = set()
+            try:
+                synced = asyncio.run(_board_sync_phase(store, bd_rows))
+            except Exception as exc:  # noqa: BLE001 — mirror/client failure; the telegram results stand
+                print(
+                    f"ERROR updating {len(bd_rows)} subscription(s) from the board: {exc}",
+                    file=sys.stderr, flush=True,
+                )
+            bd_ok = len(synced)
+            errors += len(bd_rows) - bd_ok
+
+        print(
+            f"Done: telegram {tg_ok}/{len(tg_tasks)} target(s), "
+            f"board {bd_ok}/{len(bd_rows)} subscription(s) updated, {errors} error(s)."
+        )
+        return 1 if errors else 0
+
+
+def _global_summarize(settings: Settings, args: argparse.Namespace) -> int:
+    """Digest EVERYTHING stored — both providers — over one period selection.
+
+    The orchestrators are reused verbatim: this parser carries no target flags, so each takes its
+    default-all path (every stored telegram scope; every stored board subscription) with the usual
+    skip-gates, catch-up plans and leniency intact. `resolve_periods` reads the same dest names on
+    either surface, so a zero-selector or incomplete week/month is a clean exit-2 PeriodError before
+    any work (whichever orchestrator resolves first raises — both would). Exit 1 if either provider
+    had failures."""
+    with Store(settings.paths.db) as store:
+        print("Telegram:", flush=True)
+        rc_tg = _run_summarize(settings, store, args)
+        print("Board subscriptions:", flush=True)
+        rc_bd = _run_board_summarize(settings, store, args)
+    return 1 if (rc_tg or rc_bd) else 0
+
+
 def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
     # Provider dispatch: each namespace stamps its own `provider` via set_defaults while the leaf
@@ -1641,7 +1756,7 @@ def _run(args: argparse.Namespace) -> int:
         return _run_telegram(settings, args)
     if provider == "board":
         return _run_board(settings, args)
-    raise ConfigError(f"unknown provider {provider!r}")  # argparse guards this; defensive only
+    return _run_global(settings, args)  # top-level update/summarize — no provider stamp by construction
 
 
 def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
