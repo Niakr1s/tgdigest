@@ -18,10 +18,11 @@ import datetime as dt
 import json
 import os
 import re
+import sqlite3
 import sys
 from dataclasses import dataclass
 
-from .aliases import alias_suffix
+from .aliases import alias_suffix, username_alias
 from .config import ConfigError, Settings
 from .db import Store
 
@@ -406,10 +407,15 @@ async def _resolve_senders(client, store: Store, sender_ids) -> int:
     return store.cache_senders(rows) if rows else 0
 
 
-async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None) -> tuple[int, int, int, int]:
+async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: int | None, limit: int | None,
+                          reply_to: int | None = None) -> tuple[int, int, int, int]:
     """Pull messages via iter_messages, upsert them, stamp fetch time; forum posts get their
     topic stamped and every post its sender recorded. Returns (new_posts, topics_cached,
-    posts_stamped, senders_cached)."""
+    posts_stamped, senders_cached).
+
+    `reply_to` scopes the download to ONE forum topic (Telethon's own reply-to anchor — the same
+    id posts carry as thread_id); it is only passed when set, so whole-channel calls keep their
+    exact iter_messages kwargs shape."""
     items: list[tuple[int, str, str, str | None, int | None]] = []
     # Poster peer ids kept parallel to items rather than a 6th tuple slot, so the forum-stamping
     # code stays untouched; messages without a sender simply have no entry here.
@@ -418,7 +424,10 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     # 0 is its "no lower bound" sentinel (message ids start at 1). limit=None means
     # unlimited (RequestIter normalizes it to infinity), which we rely on for the
     # full-history import path.
-    async for msg in client.iter_messages(entity, min_id=min_id or 0, limit=limit):
+    kwargs: dict = {"min_id": min_id or 0, "limit": limit}
+    if reply_to is not None:
+        kwargs["reply_to"] = reply_to
+    async for msg in client.iter_messages(entity, **kwargs):
         if getattr(msg, "id", None) is None:  # defensive: skip non-message items
             continue
         mid = int(msg.id)
@@ -486,6 +495,117 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
 
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
     return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached)
+
+
+@dataclass
+class SubscribeResult:
+    tg_id: int
+    username: str | None
+    title: str | None
+    alias: str                  # the stored spec token (canonical username form or user-chosen)
+    topic_id: int | None = None  # set for topic subscriptions; None for whole-channel ones
+    new_posts: int = 0
+    forum_topics: int = 0       # topics cached during this run's import (0 for non-forums)
+    thread_stamped: int = 0     # posts mapped to a topic during this run
+
+
+def _import_limit(settings: Settings) -> int | None:
+    """The window depth a subscribe first-import uses: [digest].fetch_limit, 0 = unlimited.
+    The CLI may have overridden it via --limit (replace on the settings object)."""
+    limit = settings.digest.fetch_limit
+    return limit if limit > 0 else None
+
+
+async def subscribe_channel(client, store: Store, settings: Settings, spec: int | str, *, alias: str) -> SubscribeResult:
+    """Register a whole-channel subscription and run its first window import.
+
+    The caller (CLI) has already validated the token's shape and namespace collisions before any
+    network work; what remains enforced here is the username rule — a channel with a Telegram
+    username always carries its lowercased username as spec token, so `-a` must match it. Storage
+    happens only after resolution succeeds, and ANY import failure rolls the row back to its exact
+    pre-call state (a created row is removed; an existing shell/legacy row gets its previous
+    whole-channel enrollment and alias restored), keeping `subscribe` fully retryable — same
+    contract as board series subscribe. ConfigErrors (resolution failures) leave nothing stored by
+    construction: they raise before the first write.
+    """
+    entity = await resolve_channel(client, spec)
+    tg_id = int(entity.id)
+    username = getattr(entity, "username", None)
+    title = getattr(entity, "title", None)
+    canon = username_alias(username)
+    if canon and alias != canon:
+        raise ConfigError(
+            f"channel @{username} carries its username as spec token — subscribe with `-a {canon}` "
+            "(the canonical form is deterministic; a different token would only shadow it)"
+        )
+    prior_whole = store.channel_whole(tg_id)     # None: the row does not exist yet
+    prior_alias = store.channel_alias(tg_id)
+    assigned_new_alias = False
+    try:
+        store.add_channel(tg_id, username, title, whole=True)  # metadata upsert (never touches alias/whole of existing rows)
+        store.set_channel_whole(tg_id, True)                    # a topic-only shell enrolls into whole-channel scope here
+        want = canon or alias                   # canonical form wins for username'd channels; else the user's token
+        if prior_alias != want:
+            try:
+                store.set_channel_alias(tg_id, want)
+            except sqlite3.IntegrityError as exc:  # only reachable in legacy squat states — another row holds the string
+                raise ConfigError(
+                    f"alias {want!r} cannot be stored for @{username or tg_id} ({exc}) — the token is "
+                    "held by another entity; pick a different one"
+                ) from exc
+            assigned_new_alias = True
+        limit = _import_limit(settings)
+        new, topics_cached, stamped, _senders = await _download_newer(
+            client, entity, store, tg_id, min_id=None, limit=limit,
+        )
+    except Exception:
+        # Roll back to the exact pre-call state so a retry starts from scratch (rule-8 window semantics).
+        if prior_whole is None:
+            store.remove_channel(tg_id)  # row created by this call — cascade-safe
+        else:
+            store.set_channel_whole(tg_id, bool(prior_whole))
+            if assigned_new_alias:
+                store.set_channel_alias(tg_id, prior_alias)
+        raise
+    return SubscribeResult(tg_id=tg_id, username=username, title=title, alias=want, new_posts=new,
+                           forum_topics=topics_cached, thread_stamped=stamped)
+
+
+async def subscribe_topic(client, store: Store, settings: Settings, chan_spec: int | str, topic_id: int, *, alias: str) -> SubscribeResult:
+    """Subscribe ONE forum topic individually and import its first window.
+
+    When the parent channel is not stored yet, a metadata-only SHELL row is created (whole-channel
+    scope OFF — it contributes only this subscription until `subscribe -c` enrolls it whole). The
+    registration precedes the import so failure rollback is exact: the subscription row is removed,
+    and a shell created by this very call is removed with it (FK cascade), leaving nothing behind —
+    retryable by construction, like board watch adds. A topic that isn't a forum / doesn't exist
+    surfaces as the RPC error from the anchored download; everything rolls back."""
+    entity = await resolve_channel(client, chan_spec)
+    tg_id = int(entity.id)
+    username = getattr(entity, "username", None)
+    title = getattr(entity, "title", None)
+    if store.topic_sub(tg_id, topic_id) is not None:  # defensive; the CLI pre-checks for a zero-network report
+        raise ConfigError(f"topic #{topic_id} of this channel is already subscribed")
+    shell_created = store.channel_whole(tg_id) is None
+    try:
+        if shell_created:
+            store.add_channel(tg_id, username, title, whole=False)  # metadata-only shell
+        try:
+            store.add_topic_sub(tg_id, topic_id, alias)
+        except sqlite3.IntegrityError as exc:  # UNIQUE(alias)/PK backstop — CLI validation makes this a race, not the norm
+            raise ConfigError(f"topic subscription could not be stored ({exc})") from exc
+        limit = _import_limit(settings)
+        new, topics_cached, stamped, _senders = await _download_newer(
+            client, entity, store, tg_id, min_id=None, limit=limit, reply_to=topic_id,
+        )
+    except Exception:
+        if shell_created:
+            store.remove_channel(tg_id)  # cascade removes the subscription row just added
+        else:
+            store.remove_topic_sub(tg_id, topic_id)
+        raise
+    return SubscribeResult(tg_id=tg_id, username=username, title=title, alias=alias, topic_id=topic_id,
+                           new_posts=new, forum_topics=topics_cached, thread_stamped=stamped)
 
 
 async def _run_targets(client, store: Store, settings: Settings, specs: list[str] | None, worker, verb: str):

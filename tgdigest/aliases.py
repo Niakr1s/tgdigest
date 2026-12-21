@@ -21,10 +21,43 @@ from __future__ import annotations
 
 import re
 
+from .db import Store
+
 # The canonical alias shape: lowercase letters/digits/underscores, 2–40 chars. Underscores are
 # kept (Telegram usernames may contain them and `foo_bar` stays readable), everything else is
 # refused — no transliteration mangles, no punctuation surprises in filenames or specs.
 ALIAS_RE = re.compile(r"[a-z0-9_]{2,40}")
+
+
+def reserved_tokens(store: Store) -> dict[str, str]:
+    """Every token already spoken for in the Telegram namespace, mapped to a holder label.
+
+    The pool has three sources, all globally unique against each other (enforced at subscribe time —
+    no single index can span the tables):
+
+    - stored usernames — bare-token resolution checks ids and usernames BEFORE stored aliases, so a
+      token equal to some handle would be shadowed by it and must never be assigned;
+    - channel aliases (`channels.alias`);
+    - individually-subscribed topic aliases (`topic_subs.alias`) — the same pool as channels: one
+      token can never name both a channel and a topic.
+
+    Labels are human-readable diagnostics for collision errors ("already taken — it is ...").
+    """
+    reserved: dict[str, str] = {}
+    channels = store.list_channels()
+    for r in channels:
+        tg = int(r["tg_id"])
+        ident = f"@{r['username']}" if r["username"] else (r["title"] or f"id {tg}")
+        if r["username"]:
+            reserved.setdefault(str(r["username"]).lower(), f"the @username handle of @{r['username']}")
+        if r["alias"]:
+            reserved.setdefault(str(r["alias"]), f"the channel alias of {ident}")
+    by_tg = {int(r["tg_id"]): r for r in channels}
+    for s in store.list_topic_subs():
+        owner = by_tg.get(int(s["tg_id"]))
+        owner_label = (f"@{owner['username']}" if owner is not None and owner["username"] else f"id {int(s['tg_id'])}")
+        reserved.setdefault(str(s["alias"]), f"the topic subscription of {owner_label} #{int(s['topic_id'])}")
+    return reserved
 
 
 def valid_alias(candidate: object) -> bool:

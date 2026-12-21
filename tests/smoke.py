@@ -1008,8 +1008,10 @@ class FakeClient:
         self.messages = messages
         self.calls = []
 
-    def iter_messages(self, entity, min_id=None, limit=None):
-        self.calls.append({"min_id": min_id, "limit": limit})
+    def iter_messages(self, entity, min_id=None, limit=None, **extra):
+        # reply_to rides along only for topic-scoped imports; the recorded dict keeps its exact
+        # {min_id, limit} shape otherwise so earlier pins stay valid.
+        self.calls.append({"min_id": min_id, "limit": limit} | extra)
 
         async def gen():
             for m in self.messages:
@@ -1017,10 +1019,13 @@ class FakeClient:
 
         return gen()
 
+    async def disconnect(self):  # telegram lifecycle verb used by the CLI's subscribe phase
+        pass
 
-def make_fake_resolve(tg_id, username="modetest"):
+
+def make_fake_resolve(tg_id, username="modetest", title=None):
     async def fake_resolve(client, spec):
-        return SimpleNamespace(id=tg_id, username=username, title=None)
+        return SimpleNamespace(id=tg_id, username=username, title=title)
     return fake_resolve
 
 
@@ -2394,6 +2399,241 @@ if disp_start is not None:
 print("PASS alias-next-to-id stdout: stored aliases decorate fetch/update/view/topics/remove lines;"
       " downloads assign nothing (zero LLM calls, no `aliases filled` segment); @username surfaces unchanged")
 
+# ------------------------------------------------ telegram subscribe (manual aliases) ----
+# The phase-3 add path: one entity per invocation, user-chosen token validated against the whole
+# namespace pool BEFORE any network work, first window import with exact rollback on failure.
+# Re-registration of an enrolled entity is a report — zero network; at most it repairs a missing
+# canonical (username) token. Shared `store`, fresh 61xx ids so nothing collides with earlier pins.
+
+
+class FailClient(FakeClient):
+    """Stub whose stream dies after one message — exercises every rollback path."""
+
+    def iter_messages(self, entity, min_id=None, limit=None, **extra):
+        self.calls.append({"min_id": min_id, "limit": limit} | extra)
+
+        async def gen():
+            yield FakeMsg(1)
+            raise RuntimeError("network died mid-import")
+
+        return gen()
+
+
+def boom_start(*a, **kw):  # zero-network pin: any client creation from here is a test bug
+    raise AssertionError("subscribe validation/guards must not create a client")
+
+
+real_sub_resolve = fmod.resolve_channel
+real_sub_start = getattr(fmod, "start_client", None)
+
+# -- exactly one spec flag per invocation (runtime guard — argparse cannot enforce it) ----
+for argv in (["telegram", "subscribe"], ["telegram", "subscribe", "-c", "modetest", "-t", "5100/7"]):
+    err_g = io.StringIO()
+    with contextlib.redirect_stderr(err_g):
+        rc = cli_mod.main(argv + ["--config", "config.toml"])
+    assert rc == 2 and "exactly one spec flag" in err_g.getvalue(), (rc, err_g.getvalue())
+
+fmod.start_client = boom_start
+try:
+    # -- new channel without -a -> clean rc-2 naming the requirement ------------------------
+    err_na = io.StringIO()
+    with contextlib.redirect_stderr(err_na):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@brandnew"])
+    assert rc == 2 and "-a <alias>" in err_na.getvalue(), (rc, err_na.getvalue())
+
+    # -- invalid token shape + namespace-pool collisions: all rejected before any client ----
+    store.add_channel(6190, None, "Sub Taken Host")            # squatter holding the collision token
+    store.set_channel_alias(6190, "subtaken")
+    for bad in ("Bad!Name", "x", "a" * 41):
+        err_bs = io.StringIO()
+        with contextlib.redirect_stderr(err_bs):
+            rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@brandnew", "-a", bad])
+        assert rc == 2 and "invalid alias" in err_bs.getvalue(), (rc, bad, err_bs.getvalue())
+    err_c1 = io.StringIO()
+    with contextlib.redirect_stderr(err_c1):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@brandnew", "-a", "subtaken"])
+    assert rc == 2 and "already taken" in err_c1.getvalue(), (rc, err_c1.getvalue())
+    err_c2 = io.StringIO()
+    with contextlib.redirect_stderr(err_c2):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@brandnew", "-a", "modetest"])
+    assert rc == 2 and "@username handle" in err_c2.getvalue(), (rc, err_c2.getvalue())
+
+    # -- topic spec needs a NUMERIC id; alias tokens are assigned here, never parsed --------
+    err_tid = io.StringIO()
+    with contextlib.redirect_stderr(err_tid):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", "@brandnew/feedalias", "-a", "subtopic1"])
+    assert rc == 2 and "NUMERIC topic id" in err_tid.getvalue(), (rc, err_tid.getvalue())
+
+except AssertionError:
+    fmod.resolve_channel = real_sub_resolve
+    if real_sub_start is not None:
+        fmod.start_client = real_sub_start
+    raise
+
+# -- successful fresh-channel add: enrolled row, stored token, first window import ----------
+TG_SUB = 6101
+fmod.resolve_channel = make_fake_resolve(TG_SUB, username=None, title="Sub Test")
+fc_sub = FakeClient([FakeMsg(21), FakeMsg(22)])
+
+
+async def fake_start_fc(*a, **kw):
+    return fc_sub
+
+
+fmod.start_client = fake_start_fc
+try:
+    out_s = io.StringIO()
+    with contextlib.redirect_stdout(out_s):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@subtestnew", "-a", "subnews", "--limit", "5"])
+    assert rc == 0, (rc, out_s.getvalue())
+    assert "alias subnews" in out_s.getvalue() and "+2 new post(s)" in out_s.getvalue(), out_s.getvalue()
+    assert store.channel_whole(TG_SUB) == 1 and store.channel_alias(TG_SUB) == "subnews"
+    assert fc_sub.calls == [{"min_id": 0, "limit": 5}], f"first window must honour --limit: {fc_sub.calls}"
+    assert store.max_message_id(TG_SUB) == 22
+
+    # -- re-registration is a report: zero network (boom start), also via either spec form ----
+    fmod.start_client = boom_start
+    out_r1 = io.StringIO()
+    with contextlib.redirect_stdout(out_r1):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "subnews"])  # alias spec resolves
+    assert rc == 0 and "already subscribed as subnews" in out_r1.getvalue(), (rc, out_r1.getvalue())
+    out_r2 = io.StringIO()
+    with contextlib.redirect_stdout(out_r2):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(TG_SUB)])  # numeric id too
+    assert rc == 0 and "already subscribed as subnews" in out_r2.getvalue(), (rc, out_r2.getvalue())
+
+    # -- an unresolvable handle for a username-less row is NOT the entity: it stays a clean ----
+    # new-channel request demanding -a (never silently matched to a stored channel)
+    err_orph = io.StringIO()
+    with contextlib.redirect_stderr(err_orph):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@subtestnew"])
+    assert rc == 2 and "-a <alias>" in err_orph.getvalue(), (rc, err_orph.getvalue())
+
+    # -- stored entity + different -a -> clean rc-2 naming the stored token ------------------
+    err_mis = io.StringIO()
+    with contextlib.redirect_stderr(err_mis):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "subnews", "-a", "othertok"])
+    assert rc == 2 and "already subscribed as 'subnews'" in err_mis.getvalue(), (rc, err_mis.getvalue())
+
+    # -- username'd add: canonical token wins; matching -a accepted --------------------------
+    TG_SUBU = 6102
+    fake_resolve_u = make_fake_resolve(TG_SUBU, username="LiveUser", title=None)
+    fmod.resolve_channel = fake_resolve_u
+    fc_live = FakeClient([FakeMsg(31)])
+
+    async def fake_start_live(*a, **kw):
+        return fc_live
+
+    fmod.start_client = fake_start_live  # disarm boom: resolution legitimately needs a client here
+
+    # the canonical-form rule is enforced in the fetch layer after resolution: a mismatching -a
+    # stays a clean rc-2 (ConfigError propagates through main) and stores NOTHING
+    err_canon = io.StringIO()
+    with contextlib.redirect_stderr(err_canon):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@liveuserish", "-a", "wrongtok"])
+    assert rc == 2 and "`-a liveuser`" in err_canon.getvalue(), (rc, err_canon.getvalue())
+    assert not any(r["tg_id"] == TG_SUBU for r in store.list_channels()), "failed canonical check must store nothing"
+
+    out_l = io.StringIO()
+    with contextlib.redirect_stdout(out_l):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@liveuserish", "-a", "liveuser"])
+    assert rc == 0 and store.channel_alias(TG_SUBU) == "liveuser", (rc, out_l.getvalue(), store.channel_alias(TG_SUBU))
+    # whole-scope row without a stored token: subscribe assigns one (legacy rows can look like this)
+    store.add_channel(6103, None, "Repair Me")
+    fmod.resolve_channel = make_fake_resolve(6103, username=None, title="Repair Me")
+    fc_rep = FakeClient([])
+
+    async def fake_start_rep(*a, **kw):
+        return fc_rep
+
+    fmod.start_client = fake_start_rep
+    out_rp = io.StringIO()
+    with contextlib.redirect_stdout(out_rp):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(6103), "-a", "repairme"])
+    assert rc == 0 and store.channel_alias(6103) == "repairme" and store.channel_whole(6103) == 1
+
+    # -- topic subscription on a fresh parent: metadata-only shell + anchored import ---------
+    TG_SUBT = 6104
+    fmod.resolve_channel = make_fake_resolve(TG_SUBT, username=None, title="Sub Test Forum")
+    fc_top = FakeClient([FakeMsg(41), FakeMsg(42)])
+
+    async def fake_start_top(*a, **kw):
+        return fc_top
+
+    fmod.start_client = fake_start_top
+    out_t = io.StringIO()
+    with contextlib.redirect_stdout(out_t):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", f"{TG_SUBT}/71", "-a", "subtopicone"])
+    assert rc == 0, (rc, out_t.getvalue())
+    assert "topic #71" in out_t.getvalue() and "+2 new post(s)" in out_t.getvalue(), out_t.getvalue()
+    assert store.channel_whole(TG_SUBT) == 0, "a topic add must leave the parent as a whole-scope-OFF shell"
+    sub = store.topic_sub(TG_SUBT, 71)
+    assert sub is not None and str(sub["alias"]) == "subtopicone", sub
+    assert fc_top.calls == [{"min_id": 0, "limit": 50, "reply_to": 71}], f"anchored import kwargs: {fc_top.calls}"
+
+    # -- topic re-subscribe reports its token (zero network); mismatched -a is rc-2 ----------
+    fmod.start_client = boom_start
+    out_t2 = io.StringIO()
+    with contextlib.redirect_stdout(out_t2):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", f"{TG_SUBT}/71"])
+    assert rc == 0 and "already subscribed as subtopicone" in out_t2.getvalue(), (rc, out_t2.getvalue())
+    err_t3 = io.StringIO()
+    with contextlib.redirect_stderr(err_t3):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", f"{TG_SUBT}/71", "-a", "othername"])
+    assert rc == 2 and "already subscribed as 'subtopicone'" in err_t3.getvalue(), (rc, err_t3.getvalue())
+
+    # -- rollback: failed whole-channel import leaves no row ---------------------------------
+    TG_ROLL = 6105
+
+    async def fake_start_roll(*a, **kw):
+        return FailClient([])
+
+    fmod.resolve_channel = make_fake_resolve(TG_ROLL, username=None, title="Rollback Test")
+    fmod.start_client = fake_start_roll
+    err_rb = io.StringIO()
+    with contextlib.redirect_stderr(err_rb):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(TG_ROLL), "-a", "rollchan"])
+    assert rc == 1 and "nothing was stored" in err_rb.getvalue(), (rc, err_rb.getvalue())
+    assert not any(r["tg_id"] == TG_ROLL for r in store.list_channels()), "failed import must roll the row back"
+
+    # -- rollback: failed topic import on a FRESH parent removes the shell entirely ----------
+    TG_ROLT = 6106
+
+    async def fake_start_rolt(*a, **kw):
+        return FailClient([])
+
+    fmod.resolve_channel = make_fake_resolve(TG_ROLT, username=None, title="Rollback Forum")
+    fmod.start_client = fake_start_rolt
+    err_rt = io.StringIO()
+    with contextlib.redirect_stderr(err_rt):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", f"{TG_ROLT}/9", "-a", "rolltopic"])
+    assert rc == 1 and "nothing was stored" in err_rt.getvalue(), (rc, err_rt.getvalue())
+    assert not any(r["tg_id"] == TG_ROLT for r in store.list_channels()), "shell must vanish with the failed subscription"
+    assert store.topic_sub(TG_ROLT, 9) is None
+
+    # -- rollback on an EXISTING parent keeps the channel but drops only the subscription ----
+    fmod.resolve_channel = make_fake_resolve(TG_SUBT, username=None, title="Sub Test Forum")
+    err_rex = io.StringIO()
+    with contextlib.redirect_stderr(err_rex):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-t", f"{TG_SUBT}/72", "-a", "rolltopic2"])
+    assert rc == 1 and store.topic_sub(TG_SUBT, 72) is None, (rc, err_rex.getvalue())
+    assert any(r["tg_id"] == TG_SUBT for r in store.list_channels()), "existing parent must survive a failed topic add"
+
+finally:
+    fmod.resolve_channel = real_sub_resolve
+    if real_sub_start is not None:
+        fmod.start_client = real_sub_start
+
+# -- aliases listing shows the new channel + subscription rows -------------------------------
+out_al = io.StringIO()
+with contextlib.redirect_stdout(out_al):
+    rc = cli_mod.main(["telegram", "aliases", "--config", "config.toml"])
+assert rc == 0 and "subnews" in out_al.getvalue(), (rc, out_al.getvalue())
+assert "subtopicone" in out_al.getvalue() and "#71" in out_al.getvalue(), out_al.getvalue()
+
+print("PASS telegram subscribe: one-entity guard, pool/shape validation before any network, canonical username rule,"
+      " first-window import kwargs (incl. reply_to anchor), shell creation for topic adds, exact rollback on failure,"
+      " zero-network re-registration reports + canonical repair")
 # --------------------------------------------------- 2ch board storage ----
 # Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —
 # the api2ch fetch layer lands on top in a later commit. Isolated scratch DBs keep every count exact,

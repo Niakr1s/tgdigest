@@ -11,7 +11,7 @@ import os
 import sys
 
 from . import __version__
-from .aliases import alias_suffix
+from .aliases import alias_suffix, reserved_tokens, username_alias, valid_alias
 from .config import ConfigError, Settings, load_settings
 from .db import Store
 from .boards import parse_board_spec, parse_watch_spec, thread_url, validate_board_code
@@ -72,7 +72,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # old bare top-level forms are gone — a clean cut, no deprecation shims.
     tg = sub.add_parser(
         "telegram",
-        help="Telegram provider: login, fetch, update, topics, view, summarize, aliases, channels",
+        help="Telegram provider: login, subscribe, fetch, update, topics, view, summarize, aliases, channels",
     )
     tg.set_defaults(provider="telegram")
     tg_sub = tg.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -91,6 +91,35 @@ def _build_parser() -> argparse.ArgumentParser:
         "update", parents=[common],
         help="catch-up: download every post missing since each stored channel's last sync — uncapped. "
              "Channels not in the database fail with a hint (use `telegram fetch -c` to import them first)",
+    )
+
+    subsc = tg_sub.add_parser(
+        "subscribe", parents=[cfg],
+        help="register one entity under a user-chosen alias and import its first window — exactly "
+              "one spec flag per invocation: `-c CHANNEL` (whole channel) or `-t CHANNEL/TOPIC_ID` "
+              "(one forum topic). Aliases are never generated; re-registering an enrolled entity just "
+              "reports its stored token",
+    )
+    subsc.add_argument(
+        "-c", "--channel", metavar="SPEC", dest="chan_spec",
+        help="whole-channel spec (@username, t.me link, numeric id or stored alias); also enrolls "
+              "topic-only shells created by `-t` and assigns tokens to legacy rows without one",
+    )
+    subsc.add_argument(
+        "-t", "--topic", metavar="CHANNEL/TOPIC_ID", dest="topic_spec",
+        help="subscribe one forum topic individually (NUMERIC topic id required — list them with "
+              "`telegram topics -c CHANNEL`); a parent channel that isn't stored yet becomes a "
+              "metadata-only shell, enrolled whole later by `subscribe -c`",
+    )
+    subsc.add_argument(
+        "-a", "--alias", metavar="ALIAS", dest="alias",
+        help="spec token [a-z0-9_], 2–40 chars — required for any entity without a stored alias and "
+              "unique across the whole telegram namespace (channels AND subscribed topics share one "
+              "pool); username'd channels must use their lowercased username",
+    )
+    subsc.add_argument(
+        "--limit", type=int, metavar="N",
+        help="first window import depth for this subscription (overrides [digest].fetch_limit; 0 = unlimited)",
     )
 
     topics = tg_sub.add_parser(
@@ -429,6 +458,173 @@ def _print_alias_listing(store: Store, rows: list, scoped: set[int] | None = Non
 
     if missing:
         print(f"\n{missing} channel(s) without an alias yet — assign one with `tgdigest telegram subscribe -c <spec> -a <alias>`.")
+
+
+def _check_alias_token(alias: str, reserved: dict[str, str], what: str) -> None:
+    """Shape + telegram-namespace-pool validation for a user-chosen token — clean rc-2 on any problem.
+
+    The pool (aliases.reserved_tokens) holds stored usernames, channel aliases and subscribed-topic
+    aliases; every one of them shadows or collides with a bare token in resolution, so none may be
+    reused. Called BEFORE any network work, keeping subscribe's validate-all-first contract."""
+    if not valid_alias(alias):
+        raise ConfigError(
+            f"invalid alias {alias!r} for {what} — aliases are [a-z0-9_], 2–40 chars "
+            "(lowercase letters, digits and underscores)"
+        )
+    holder = reserved.get(alias.lower())
+    if holder:
+        raise ConfigError(f"alias {alias!r} is already taken in the telegram namespace — it is {holder}")
+
+
+def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -> int:
+    """`subscribe`: register one entity with a user-chosen alias and import its first window.
+
+    Exactly one spec flag per invocation (argparse cannot enforce exclusivity of two optionals — the
+    runtime guard mirrors board subscribe's). Everything the database already knows is validated
+    BEFORE any network work: token shape, namespace collisions, and the username-canonical rule for
+    stored rows. Re-registering an enrolled entity is a pure report — zero network, zero writes.
+    State-changing runs roll their storage back exactly on import failure (fetch.subscribe_* keeps
+    the pre-call state), so subscribe stays retryable; the first window obeys rule 8's semantics
+    (--limit or [digest].fetch_limit)."""
+    chan_raw = getattr(args, "chan_spec", None)
+    topic_raw = getattr(args, "topic_spec", None)
+    if bool(chan_raw) == bool(topic_raw):
+        raise ConfigError(
+            "subscribe needs exactly one spec flag: `-c CHANNEL` for a whole channel or "
+            "`-t CHANNEL/TOPIC_ID` for one forum topic (one entity per invocation)"
+        )
+    settings = _with_limit(settings, getattr(args, "limit", None))  # validates --limit >= 0; None keeps [digest].fetch_limit
+    alias_raw = str(getattr(args, "alias") or "").strip()
+    if chan_raw is not None:
+        return _subscribe_channel_cli(settings, store, str(chan_raw), alias_raw)
+    return _subscribe_topic_cli(settings, store, str(topic_raw), alias_raw)
+
+
+def _subscribe_channel_cli(settings: Settings, store: Store, raw_chan: str, alias_raw: str) -> int:
+    """Whole-channel add/re-enroll path. Stored rows short-circuit to a report when already enrolled;
+    everything else assigns/repairs the token and runs the first window import (with rollback)."""
+    spec = normalize_channel_spec(raw_chan)  # ConfigError on garbage specs — exit 2, zero network
+    by_id, by_user, by_alias = _snapshot(store)
+    row = _resolve_row(spec, by_id, by_user, by_alias)
+
+    if row is not None:
+        tg_id = int(row["tg_id"])
+        label = f"@{row['username']}" if row["username"] else (row["title"] or f"id {tg_id}")
+        canon = username_alias(row["username"])
+        want = canon or (str(row["alias"]) if row["alias"] else None)  # canonical form wins; else the stored token
+        enrolled = bool(want) and bool(row["whole_channel"])
+        if alias_raw:
+            if not valid_alias(alias_raw):
+                raise ConfigError(f"invalid alias {alias_raw!r} — aliases are [a-z0-9_], 2–40 chars")
+            if want and alias_raw != want:
+                hint = f" (its canonical token is the lowercased @{row['username']})" if canon else ""
+                raise ConfigError(
+                    f"channel {label} is already subscribed as {want!r}{hint} — `-a` must match it, or be omitted"
+                )
+        if enrolled:
+            # Re-registration report — zero network. The one allowed write is a repair of a missing
+            # stored token (rule 15: username == alias wins; legacy rows may lack the column value).
+            if row["alias"] != want:
+                store.set_channel_alias(tg_id, want)
+            print(f"  {label}: already subscribed as {want}")
+            return 0
+        # State-changing path: token assignment and/or whole-channel enrollment (+ first window import).
+        if not alias_raw:
+            if canon:
+                raise ConfigError(
+                    f"channel @{row['username']}'s spec token is its username — subscribe with `-a {canon}` "
+                    "(the canonical form is deterministic; a different token would only shadow it)"
+                )
+            raise ConfigError(
+                f"channel {label} has no spec token yet — pass `-a <alias>` ([a-z0-9_], 2–40 chars) to subscribe it"
+            )
+        if want is None:  # username-less row: the fresh token must clear the whole namespace pool
+            _check_alias_token(alias_raw, reserved_tokens(store), f"channel {label}")
+        # Hand Telethon something resolvable live — never an alias string (database-side surface only).
+        return _run_subscribe_async(settings, store, chan_spec=(row["username"] or tg_id),
+                                    alias=(canon or alias_raw), what=label)
+
+    # Brand-new channel: nothing stored yet; validate the token shape + pool collisions up front.
+    if not alias_raw:
+        raise ConfigError(
+            "subscribing a new channel needs `-a <alias>` ([a-z0-9_], 2–40 chars) — aliases are "
+            "user-chosen and never generated"
+        )
+    _check_alias_token(alias_raw, reserved_tokens(store), f"new channel {str(raw_chan).strip()!r}")
+    return _run_subscribe_async(settings, store, chan_spec=spec, alias=alias_raw, what=str(raw_chan).strip())
+
+
+def _subscribe_topic_cli(settings: Settings, store: Store, raw_topic: str, alias_raw: str) -> int:
+    """Single-topic add path. Numeric ids only (the alias is assigned here with `-a`, never parsed);
+    an existing subscription reports its token with zero network; otherwise the parent may become a
+    metadata-only shell before the anchored first import."""
+    chan_part, tslot = parse_channel_topic(raw_topic)  # ConfigError on garbage — exit 2; URL non-collision preserved
+    if not isinstance(tslot, int):
+        raise ConfigError(
+            f"topic subscription needs a NUMERIC topic id — {raw_topic!r} doesn't carry one. "
+            "List a group's topics with `tgdigest telegram topics -c CHANNEL`; the spec alias is "
+            "assigned here with `-a`, never parsed from the target"
+        )
+    spec = normalize_channel_spec(chan_part)
+    by_id, by_user, by_alias = _snapshot(store)
+    row = _resolve_row(spec, by_id, by_user, by_alias)
+    tg_id = int(row["tg_id"]) if row is not None else None
+    what = f"topic #{tslot} of {str(raw_topic).strip()}"
+
+    existing = store.topic_sub(tg_id, tslot) if tg_id is not None else None
+    if existing is not None:  # idempotent re-subscribe — stored token reported, zero network, zero writes
+        want = str(existing["alias"])
+        if alias_raw and alias_raw != want:
+            raise ConfigError(f"topic #{tslot} is already subscribed as {want!r} — `-a` must match it, or be omitted")
+        print(f"  topic #{tslot}: already subscribed as {want}")
+        return 0
+
+    if not alias_raw:
+        raise ConfigError(
+            "subscribing a forum topic needs `-a <alias>` ([a-z0-9_], 2–40 chars) — aliases are "
+            "user-chosen and never generated"
+        )
+    _check_alias_token(alias_raw, reserved_tokens(store), what)
+    # Stored parent → its username/peer id (aliases are database-side only); new parent → probe the raw spec.
+    live = (row["username"] or tg_id) if row is not None else spec
+    return _run_subscribe_async(settings, store, chan_spec=live, alias=alias_raw, topic_id=tslot, what=what)
+
+
+def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | str, alias: str,
+                         topic_id: int | None = None, what: str) -> int:
+    """Client lifecycle for `subscribe` lives here (same pattern as board subscribe). Storage and the
+    first window import run inside fetch.subscribe_*; an import failure has already rolled back to the
+    exact pre-call state there, so it surfaces as ERROR + exit 1 while ConfigErrors stay clean rc-2."""
+    from .fetch import start_client, subscribe_channel, subscribe_topic
+
+    async def run():
+        client = await start_client(settings)
+        try:
+            if topic_id is None:
+                return await subscribe_channel(client, store, settings, chan_spec, alias=alias)
+            return await subscribe_topic(client, store, settings, chan_spec, topic_id, alias=alias)
+        finally:
+            await client.disconnect()
+
+    print(f"Subscribing {what} ...", flush=True)
+    try:
+        res = asyncio.run(run())
+    except ConfigError:
+        raise  # resolution/canonical-form failures stay clean rc-2 errors — nothing was stored by construction
+    except Exception as exc:  # noqa: BLE001 — network/import failure; rollback already happened inside fetch.subscribe_*
+        print(f"ERROR subscribing {what}: {exc} — nothing was stored; fix the problem and re-run",
+              file=sys.stderr, flush=True)
+        return 1
+
+    name = f"@{res.username}" if res.username else (res.title or f"id {res.tg_id}")
+    if res.topic_id is not None:
+        line = f"  topic #{res.topic_id} of {name}: alias {res.alias}, +{res.new_posts} new post(s)"
+    else:
+        line = f"  {name}: alias {res.alias}, +{res.new_posts} new post(s)"
+    if res.forum_topics or res.thread_stamped:
+        line += f" · forum: {res.forum_topics} topic(s), {res.thread_stamped} post(s) stamped"
+    print(line, flush=True)
+    return 0
 
 
 def _with_limit(settings: Settings, limit: int | None) -> Settings:
@@ -1460,6 +1656,9 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
             _, failures = asyncio.run(_fetch_phase(settings, store, specs, mode="catchup"))
             print(f"Done: {failures} error(s).")
             return 1 if failures else 0
+
+        if args.command == "subscribe":
+            return _cmd_subscribe(settings, store, args)
 
         # summarize (default command path)
         return _run_summarize(settings, store, args)
