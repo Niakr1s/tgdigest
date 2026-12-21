@@ -35,7 +35,7 @@ def _add_time_selectors(p: argparse.ArgumentParser) -> None:
     p.add_argument("--day", metavar="YYYY-MM-DD", help="add one specific day, e.g. 2026-12-18")
     p.add_argument(
         "--last-days", type=int, metavar="N",
-        help=f"add the last N complete days (yesterday back to today-N; 1–{LAST_DAYS_CAP})",
+        help=f"add the last N complete days, ending yesterday (1–{LAST_DAYS_CAP})",
     )
     p.add_argument("--from", dest="range_from", metavar="YYYY-MM-DD", help="range start (pair with --to)")
     p.add_argument("--to", dest="range_to", metavar="YYYY-MM-DD", help="range end, inclusive (pair with --from)")
@@ -52,10 +52,28 @@ def _build_parser() -> argparse.ArgumentParser:
                     "Markdown digests with a local LLM.",
     )
     parser.add_argument("--version", action="version", version=f"tgdigest {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    # --config is accepted HERE too (before the command); argparse's shared-namespace semantics give
+    # the precedence for free — a leaf parses last, so its own --config wins when both are given.
+    parser.add_argument(
+        "--config", metavar="PATH",
+        help="config file path — same flag lives on every command; here it applies to whichever runs "
+             "(a command's own --config wins over this one). Discovery otherwise: $TGDIGEST_CONFIG, "
+             "then ./config.toml, then ~/.config/tgdigest/config.toml",
+    )
+    # required=False so a BARE invocation reaches main() with args.command None and prints the
+    # namespace help with rc 0 (exploration-friendly); invalid choices still die in argparse, exit 2.
+    sub = parser.add_subparsers(dest="command", required=False)
 
     cfg = argparse.ArgumentParser(add_help=False)
-    cfg.add_argument("--config", metavar="PATH", help="config file path (default: ./config.toml or ~/.config/tgdigest/config.toml)")
+    # SUPPRESS is load-bearing here, not cosmetic: a leaf default of None would CLOBBER a top-level
+    # --config (the subparser's namespace wins the merge for every dest it defines). Suppressed means
+    # "only present when the flag was actually given", so precedence falls out exactly right:
+    # leaf value > top-level value > $TGDIGEST_CONFIG > ./config.toml > XDG default.
+    cfg.add_argument(
+        "--config", metavar="PATH", default=argparse.SUPPRESS,
+        help="config file path (discovery order: this flag, then $TGDIGEST_CONFIG, then ./config.toml, "
+             "then ~/.config/tgdigest/config.toml)",
+    )
 
     common = argparse.ArgumentParser(add_help=False, parents=[cfg])
     common.add_argument(
@@ -69,8 +87,9 @@ def _build_parser() -> argparse.ArgumentParser:
     # `tgdigest telegram ...`. The nested subparsers reuse dest="command" — argparse overwrites
     # the group name with the leaf command as parsing descends — while set_defaults(provider=...)
     # survives alongside it, so dispatch knows BOTH the provider and the leaf: future namespaces
-    # (board ...) can never collide on shared leaf names. Bare `telegram` exits 2 with usage; the
-    # top level keeps --version plus the two global leaves inserted above.
+    # (board ...) can never collide on shared leaf names. A bare `telegram` prints this namespace's
+    # help and exits 0 (main() intercepts the missing leaf command); the top level keeps --version,
+    # its own --config plus the global leaves inserted above.
     # Global (cross-provider) commands: top-level leaves with NO target specifiers by design —
     # `update` catches up everything stored, `summarize` digests everything stored over one period
     # selection, `subscriptions` lists everything stored read-only. Removal stays in the provider
@@ -118,7 +137,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Telegram provider: login, subscribe, fetch, update, subscriptions, view, summarize",
     )
     tg.set_defaults(provider="telegram")
-    tg_sub = tg.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    tg_sub = tg.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
 
     tg_sub.add_parser("login", parents=[cfg], help="create or refresh the Telegram session")
 
@@ -214,6 +233,11 @@ def _build_parser() -> argparse.ArgumentParser:
              "topic-only shell left with no subscriptions is removed too. All specs are validated "
              "first: one unknown spec removes nothing at all",
     )
+    tsub.add_argument(
+        "--dry-run", action="store_true",
+        help="with --remove: report what WOULD be deleted without deleting anything (the same atomic "
+             "validation runs first; storage stays untouched)",
+    )
 
     # Board provider namespace (2ch thread series via api2ch) — same dest="command" reuse and
     # set_defaults(provider=...) stamping as telegram, so leaf names can never collide across providers.
@@ -222,7 +246,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="2ch boards provider: subscribe to numbered-thread series and keep them current",
     )
     bd.set_defaults(provider="board")
-    bd_sub = bd.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    bd_sub = bd.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
 
     bsub = bd_sub.add_parser(
         "subscribe", parents=[cfg],
@@ -345,7 +369,14 @@ def _build_parser() -> argparse.ArgumentParser:
              "are validated first — an unknown spec removes nothing at all. Written digests in out/ "
              "are user artifacts and are never touched",
     )
-    return parser
+    bus.add_argument(
+        "--dry-run", action="store_true",
+        help="with --remove: report what WOULD be deleted without deleting anything (the same atomic "
+             "validation runs first; subscription, posts and thread rows stay untouched)",
+    )
+    # Namespace parsers travel with the top one so main() can print THEIR help for bare namespace
+    # invocations (`tgdigest telegram` / `tgdigest board`) — nothing else constructs this tree.
+    return parser, {"telegram": tg, "board": bd}
 
 
 def _fmt_ts(value: str | None) -> str:
@@ -385,7 +416,7 @@ def _tg_token(row) -> str:
     return str(row["alias"]) if row["alias"] else (f"@{row['username']}" if row["username"] else f"tg{row['tg_id']}")
 
 
-def _remove_tg_subs(store: Store, specs: list[str]) -> None:
+def _remove_tg_subs(store: Store, specs: list[str], *, dry_run: bool = False) -> None:
     """Delete subscriptions — whole channels and individually-subscribed topics alike.
 
     Every spec is validated before a single row is touched (one unknown → nothing removed at all), so
@@ -393,7 +424,8 @@ def _remove_tg_subs(store: Store, specs: list[str]) -> None:
     `CHANNEL/TOPIC_ID`, `CHANNEL/TOPIC_ALIAS` or a bare subscribed topic's own alias removes just that
     one subscription — its posts stay stored under the parent. Topic-only shells exist only while their
     topics are subscribed: the last removal of a shell's subscriptions sweeps the shell away too (its
-    history cascades with it) and says so explicitly."""
+    history cascades with it) and says so explicitly. `dry_run` performs the identical validation, then
+    reports each planned action prefixed 'Would remove' — nothing is deleted."""
     by_id, by_user, by_alias = _snapshot(store)
     channels: dict[int, object] = {}         # tg_id -> row; whole-channel targets dedupe across spec forms
     topics: set[tuple[int, int]] = set()     # (tg_id, topic_id); subscription-only targets dedupe likewise
@@ -462,26 +494,35 @@ def _remove_tg_subs(store: Store, specs: list[str]) -> None:
     for tg_id in sorted(channels):               # whole-channel removal cascades posts/topics/subscriptions (FK ON DELETE CASCADE)
         row = channels[tg_id]
         label = f"@{row['username']}" if row["username"] else f"tg{tg_id}{alias_suffix(row['alias'])}"
-        store.remove_channel(tg_id)
-        print(f"Removed {label} ({row['post_count']} post(s))")
+        if not dry_run:
+            store.remove_channel(tg_id)
+        verb = "Would remove" if dry_run else "Removed"
+        print(f"{verb} {label} ({row['post_count']} post(s))")
 
     for tg_id, topic_id in sorted(topics):
         sub = store.topic_sub(tg_id, topic_id)   # validation proved it exists; the re-read feeds the report line
         parent = channels_map.get(tg_id)
         plabel = _tg_token(parent) if parent is not None else f"tg{tg_id}"
         alias = str(sub["alias"])
-        store.remove_topic_sub(tg_id, topic_id)
+        verb = "Would remove" if dry_run else "Removed"
+        if not dry_run:
+            store.remove_topic_sub(tg_id, topic_id)
         gone.add((tg_id, topic_id))
         shell_leftover = (parent is not None and not int(parent["whole_channel"])
                           and not any(t2 == tg_id for t2, _ in subs_before - gone))
         if shell_leftover:
-            store.remove_channel(tg_id)          # the shell existed only for its subscriptions — none left
-            print(f"Removed subscription {alias} ({plabel}/{topic_id})")
-            print(f"  topic-only shell {plabel} had no subscriptions left — removed too (cascade; "
+            if not dry_run:
+                store.remove_channel(tg_id)      # the shell existed only for its subscriptions — none left
+            print(f"{verb} subscription {alias} ({plabel}/{topic_id})")
+            tail = "would be removed too" if dry_run else "removed too"
+            print(f"  topic-only shell {plabel} had no subscriptions left — {tail} (cascade; "
                   f"written digests in out/ are untouched)")
         else:
             n = store.topic_post_counts(tg_id).get(topic_id, 0)
-            print(f"Removed subscription {alias} ({plabel}/{topic_id}) — its {n} post(s) stay stored under {plabel}")
+            print(f"{verb} subscription {alias} ({plabel}/{topic_id}) — its {n} post(s) stay stored under {plabel}")
+
+    if dry_run:
+        print("Dry run — nothing removed")
 
 
 def _ellipsis(text: str, width: int = 48) -> str:
@@ -492,7 +533,9 @@ def _ellipsis(text: str, width: int = 48) -> str:
     return text if len(text) <= width else text[:width - 1] + "…"
 
 
-def _cmd_subscriptions(settings: Settings, remove_specs: list[str] | None = None) -> int:
+def _cmd_subscriptions(
+    settings: Settings, remove_specs: list[str] | None = None, *, dry_run: bool = False
+) -> int:
     """Subscription inventory in the shape of `board subscriptions`, plus atomic removal (`--remove`).
 
     Pure DB — never fetches. One header row per scope, alias-sorted: enrolled whole channels, and each
@@ -501,9 +544,12 @@ def _cmd_subscriptions(settings: Settings, remove_specs: list[str] | None = None
     hidden. Unsubscribed topics of an enrolled forum group nest under it as indented lines: their ids come
     from the fetch-time enumeration cache (every forum download refreshes titles via _stamp_threads)
     unioned with thread stamps on stored posts, so closed/vanished topics stay targetable too."""
+    if dry_run and not remove_specs:
+        raise ConfigError("--dry-run needs at least one --remove SPEC — nothing to preview")
+
     with Store(settings.paths.db) as store:
         if remove_specs:
-            _remove_tg_subs(store, remove_specs)
+            _remove_tg_subs(store, remove_specs, dry_run=dry_run)
 
         channels = {int(r["tg_id"]): r for r in store.list_channels()}
         subscribed_by_parent: dict[int, set[int]] = {}
@@ -1416,7 +1462,8 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
 
 
 def _cmd_board_subscriptions(
-    settings: Settings, remove_specs: list[str] | None = None, show_all: bool = False
+    settings: Settings, remove_specs: list[str] | None = None, show_all: bool = False,
+    *, dry_run: bool = False,
 ) -> int:
     """Subscription inventory with per-thread detail, plus atomic removal.
 
@@ -1429,7 +1476,11 @@ def _cmd_board_subscriptions(
     alias (assigned at subscribe time, never NULL), so there is no fill-hint footer here. `--remove`
     validates ALL specs before deleting anything — one unknown spec removes nothing at all — and
     relies on the FK cascade for posts AND thread rows; written digests in out/ are user artifacts
-    and are never touched (rule 12)."""
+    and are never touched (rule 12). `--dry-run` runs the identical validation, then reports each
+    planned removal prefixed 'Would remove' — subscription, posts and thread rows all stay put."""
+    if dry_run and not remove_specs:
+        raise ConfigError("--dry-run needs at least one --remove SPEC — nothing to preview")
+
     def spec(r) -> str:
         return _board_spec_cell(r)   # kind-aware cell — watch rows carry the [watch] marker here too
 
@@ -1457,12 +1508,17 @@ def _cmd_board_subscriptions(
                     "(see `tgdigest board subscriptions` for what is stored)"
                 )
             for cid, row in targets.items():
-                store.remove_board_channel(cid)  # posts + thread rows cascade (FK ON DELETE CASCADE)
+                if not dry_run:
+                    store.remove_board_channel(cid)  # posts + thread rows cascade (FK ON DELETE CASCADE)
+                verb = "Would remove" if dry_run else "Removed"   # kind-aware identity — watch rows carry [watch] like every other surface
                 print(
-                    f"Removed {row['board']}/{row['subject_filter']} (alias {row['alias']}) "
+                    f"{verb} {spec(row)} (alias {row['alias']}) "
                     f"— {row['post_count']} post(s)"
                 )
-            rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
+            if dry_run:
+                print("Dry run — nothing removed")
+            else:
+                rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
 
         if not rows:
             print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -m 's/GNULinux thread' -a <alias>")
@@ -1826,7 +1882,9 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
     if args.command == "subscriptions":
         # opens its own Store (like board subscriptions — remove+list share one connection there too)
-        return _cmd_subscriptions(settings, getattr(args, "remove", None))
+        return _cmd_subscriptions(
+            settings, getattr(args, "remove", None), dry_run=getattr(args, "dry_run", False)
+        )
 
     if args.command == "login":
         asyncio.run(_login_async(settings))
@@ -1943,7 +2001,10 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
 
     if cmd == "subscriptions":
         # opens its own Store (like its telegram sibling — remove+list share one connection)
-        return _cmd_board_subscriptions(settings, getattr(args, "remove", None), show_all=getattr(args, "show_all", False))
+        return _cmd_board_subscriptions(
+            settings, getattr(args, "remove", None), show_all=getattr(args, "show_all", False),
+            dry_run=getattr(args, "dry_run", False),
+        )
 
     if cmd == "view":
         # argparse can't require at least one of two optional flags — mirror subscribe's guard (rule 10).
@@ -2131,7 +2192,13 @@ def _silence_broken_pipe() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    parser, namespaces = _build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "command", None) is None:
+        # Bare invocation (`tgdigest`, `tgdigest telegram`, `tgdigest board`): print that namespace's
+        # help with rc 0 — the provider stamp picks the right parser; no command means nothing to run.
+        namespaces.get(getattr(args, "provider", None), parser).print_help()
+        return 0
     try:
         rc = _run(args)
     except (ConfigError, ConnectionFailedError, PeriodError) as exc:

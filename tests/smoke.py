@@ -3427,14 +3427,15 @@ out_dir = "boards_out"
 credentials = "boards_creds.toml"    # absent — the board provider has no credentials; pinned so discovery stays honest
 """)
 
-# argparse guards: bare namespace invocations still exit 2 (COMMAND required). `channels` is in the list
-# because that leaf was REPLACED by `subscriptions` — argparse rejects it as an invalid choice, exit 2.
+# argparse guards: a BARE `tgdigest board` now prints the namespace help with rc 0 (the ergonomics
+# contract — pinned end-to-end in the CLI-ergonomics section below); what must still die in argparse
+# are invalid CHOICES. `channels` was REPLACED by `subscriptions`, so argparse rejects it, exit 2;
 # `aliases` was REMOVED outright — its info lives in `board subscriptions`. view's old `-c` requirement
 # is GONE with the kind-addressed restructure: -m/-s are two optional flags argparse can't jointly
-# require, so bare `board view` now parses and dies in the RUNTIME guard below (ConfigError → rc 2)
+# require, so bare `board view` parses and dies in the RUNTIME guard below (ConfigError → rc 2)
 # instead of in the parser. summarize still isn't pinned here (zero-selector rejection + real runs are
 # pinned end-to-end further down).
-for _argv in (["board"], ["board", "channels"], ["board", "aliases"]):
+for _argv in (["board", "channels"], ["board", "aliases"]):
     try:
         with contextlib.redirect_stderr(io.StringIO()):   # usage noise captured, same as the legacy-form pins above
             cli_mod.main(_argv)
@@ -4483,6 +4484,116 @@ store.remove_channel(TG_PT)
 store.remove_channel(TG_FO)
 print("PASS listing prettification: ellipsis on truncated table titles; nested forum-topic rows sort"
       " actionable-first (post counts desc, empties by id)")
+
+# --- CLI ergonomics pins: bare-invocation help, top-level --config precedence, --dry-run removals ----
+# A) Bare invocations print their namespace's help with rc 0 (exploration-friendly); invalid choices
+#    still die in argparse — the guard-loop entries above already pin that shape for specifiers.
+for argv_bare, needle_bare in (([], "usage: tgdigest"), (["telegram"], "login"), (["board"], "subscribe")):
+    out_bare, err_bare = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_bare), contextlib.redirect_stderr(err_bare):
+        rc_bare = cli_mod.main(argv_bare)
+    assert rc_bare == 0 and needle_bare in out_bare.getvalue() and err_bare.getvalue() == "", \
+        (argv_bare, rc_bare, out_bare.getvalue()[:200])
+try:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        cli_mod.main(["telegramm"])   # a typo is still an invalid choice — help-printing never softens argparse errors
+    raise AssertionError("invalid choice must stay rc 2")
+except SystemExit as exc:
+    assert exc.code == 2, exc.code
+
+# B) Help wording pins: --last-days reads "ending yesterday"; --config documents the discovery order.
+out_help = io.StringIO()
+try:
+    with contextlib.redirect_stdout(out_help):
+        cli_mod.main(["telegram", "summarize", "--help"])
+except SystemExit as exc:
+    assert exc.code == 0, exc.code
+h_txt = out_help.getvalue()
+assert "ending yesterday" in h_txt and "$TGDIGEST_CONFIG" in h_txt, h_txt
+
+# C) Top-level --config applies to whichever command runs; a leaf's own --config WINS over it — the
+#    top path here points at the EMPTY store, the leaf at the global one: opposite results prove precedence.
+out_tc = io.StringIO()
+with contextlib.redirect_stdout(out_tc):
+    rc_tc = cli_mod.main(["--config", "emptycfg.toml", "subscriptions"])
+assert rc_tc == 0 and "No subscriptions stored yet" in out_tc.getvalue(), out_tc.getvalue()
+out_ov = io.StringIO()
+with contextlib.redirect_stdout(out_ov):
+    rc_ov = cli_mod.main(["--config", "emptycfg.toml", "subscriptions", "--config", "globalcfg.toml"])
+assert rc_ov == 0 and "gchan" in out_ov.getvalue(), f"leaf --config must win: {out_ov.getvalue()[:200]}"
+
+# D) --dry-run on both removal surfaces: identical atomic validation, 'Would remove' reports, storage untouched.
+Path("drycfg.toml").write_text("""\
+[paths]
+db = "dry_cli.db"
+session = "dry_cli.session"
+out_dir = "dry_out"
+credentials = "dry_creds.toml"    # absent — removal is pure DB
+""")
+dstore = Store("dry_cli.db")
+TG_D1 = 7401
+dstore.add_channel(TG_D1, None, "Dry Run Chan")
+dstore.set_channel_alias(TG_D1, "drychan")
+assert dstore.insert_posts(TG_D1, [(1, "2026-12-20T10:00:00+00:00", "x", None)]) == 1
+bd_did = dstore.add_board_subscription("s", "Dry thread", "dryseries")
+dstore.adopt_board_thread(bd_did, 5001, "Dry thread", "2026-12-20T10:00:00+00:00")
+assert dstore.add_board_posts(bd_did, [(5001, 11, "2026-12-20T10:00:00+00:00", "post one", None)]) == 1
+dstore.add_board_subscription("s", "7402", "drywatch", thread_num=7402)
+
+# telegram preview: whole-channel report + summary line; every stored row/post must survive the dry run
+out_dryt, err_dryt = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_dryt), contextlib.redirect_stderr(err_dryt):
+    rc_dryt = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml",
+                            "--remove", "drychan", "--dry-run"])
+dt_txt = out_dryt.getvalue()
+assert rc_dryt == 0 and err_dryt.getvalue() == "", (rc_dryt, dt_txt[:300])
+assert "Would remove tg7401 (drychan) (1 post(s))" in dt_txt and "Dry run — nothing removed" in dt_txt, dt_txt
+rows_t = {int(r["tg_id"]): r for r in dstore.list_channels()}
+assert TG_D1 in rows_t and int(rows_t[TG_D1]["post_count"]) == 1, f"dry run must delete nothing: {rows_t}"
+
+# guards: --dry-run without --remove is a clean rc-2; unknown specs stay atomic IN DRY MODE too (both sides)
+err_g = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g):
+    rc_g1 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--dry-run"])
+assert rc_g1 == 2 and "--remove" in err_g.getvalue(), (rc_g1, err_g.getvalue())
+err_u = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_u):
+    rc_u = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml", "--remove", "nope", "--dry-run"])
+assert rc_u == 2 and "nothing removed" in err_u.getvalue(), (rc_u, err_u.getvalue())
+err_u2 = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_u2):
+    rc_u2 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--remove", "ghostchan9", "--dry-run"])
+assert rc_u2 == 2 and "nothing removed" in err_u2.getvalue(), (rc_u2, err_u2.getvalue())
+
+# board preview: kind-aware removal identities — the watch line carries [watch] exactly like listings/views;
+# subscription row, posts AND lifecycle rows all survive a two-spec dry run
+out_dryb, err_dryb = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_dryb), contextlib.redirect_stderr(err_dryb):
+    rc_dryb = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml",
+                            "--remove", "dryseries", "--remove", "drywatch", "--dry-run"])
+db_txt = out_dryb.getvalue()
+assert rc_dryb == 0 and err_dryb.getvalue() == "", (rc_dryb, db_txt[:300])
+assert "Would remove s/Dry thread (alias dryseries) — 1 post(s)" in db_txt, db_txt
+assert "Would remove s/7402 [watch] (alias drywatch)" in db_txt and "[inactive]" not in db_txt, db_txt
+assert "Dry run — nothing removed" in db_txt, db_txt
+assert len(dstore.board_posts(bd_did)) == 1 and len(dstore.list_board_threads(bd_did)) == 1, \
+    f"dry run must cascade nothing: {db_txt[:200]}"
+assert dstore.find_board_channel("s", "7402") is not None   # the watch sentinel still resolves
+
+# real removals right after previews work unchanged — same kind-aware lines in REAL mode, honest cascades
+out_rm1 = io.StringIO()
+with contextlib.redirect_stdout(out_rm1):
+    rc_rm1 = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml", "--remove", "dryseries"])
+assert rc_rm1 == 0 and "Removed s/Dry thread (alias dryseries) — 1 post(s)" in out_rm1.getvalue(), out_rm1.getvalue()
+assert dstore.board_posts(bd_did) == [], "posts must really cascade after the real removal"
+out_rm2 = io.StringIO()
+with contextlib.redirect_stdout(out_rm2):
+    rc_rm2 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--remove", "drychan"])
+assert rc_rm2 == 0 and "Removed tg7401 (drychan) (1 post(s))" in out_rm2.getvalue(), out_rm2.getvalue()
+dstore.close()
+print("PASS CLI ergonomics: bare invocations print namespace help (rc 0) while invalid choices stay rc 2;"
+      " --config accepted top-level with leaf precedence and documented discovery order; --dry-run previews"
+      " both removal surfaces atomically ('Would remove' lines, kind-aware watch identities, storage untouched)")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")
