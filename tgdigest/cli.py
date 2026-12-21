@@ -13,7 +13,7 @@ import sys
 from collections.abc import Callable
 
 from . import __version__
-from .aliases import alias_suffix, reserved_tokens, username_alias, valid_alias
+from .aliases import alias_username_clash, reserved_tokens, valid_alias
 from .config import ConfigError, Settings, load_settings
 from .db import Store
 from .boards import BOARD_PROVIDERS, DEFAULT_BOARD_PROVIDER, parse_board_spec, parse_watch_spec, thread_url, validate_board_code
@@ -79,9 +79,9 @@ def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False, parents=[cfg])
     common.add_argument(
         "-c", "--channel", action="append", metavar="SPEC",
-        help="target channel (@username, t.me link, numeric id or stored alias), repeatable; "
-             "default: every stored scope. CHANNEL/TOPIC_ID / CHANNEL/TOPIC_ALIAS scopes one forum "
-             "topic (a bare token may be a subscribed topic alias on its own)",
+        help="target channel (numeric id, stored alias, @username or t.me link — usernames need the "
+             "@ prefix), repeatable; default: every stored scope. CHANNEL/TOPIC_ID / CHANNEL/TOPIC_ALIAS "
+             "scopes one forum topic (a bare token may be a subscribed topic alias on its own)",
     )
 
     # Provider namespace: targeted telegram commands all live under
@@ -160,14 +160,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "subscribe", parents=[cfg],
         help="register one entity under a user-chosen alias and import its first window — exactly "
               "one spec flag per invocation: `-c CHANNEL` (whole channel) or `-t CHANNEL/TOPIC_ID` "
-              "(one forum topic). Aliases are never auto-generated, but `-a` is optional: username'd "
-              "channels adopt their canonical lowercased username; everything else prompts on stdin. "
+              "(one forum topic). Aliases are never generated or adopted; `-a` is optional on paper — "
+              "omitting it prompts on stdin. A channel's token must differ from its own @username. "
               "Re-registering an enrolled entity just reports its stored token",
     )
     subsc.add_argument(
         "-c", "--channel", metavar="SPEC", dest="chan_spec",
-        help="whole-channel spec (@username, t.me link, numeric id or stored alias); also enrolls "
-              "topic-only shells created by `-t` and assigns tokens to legacy rows without one",
+        help="whole-channel spec (numeric id, stored alias, @username or t.me link — usernames need "
+             "the @ prefix); also enrolls topic-only shells created by `-t` and assigns tokens to "
+             "legacy rows without one",
     )
     subsc.add_argument(
         "-t", "--topic", metavar="CHANNEL/TOPIC_ID", dest="topic_spec",
@@ -178,9 +179,8 @@ def _build_parser() -> argparse.ArgumentParser:
     subsc.add_argument(
         "-a", "--alias", metavar="ALIAS", dest="alias",
         help="spec token [a-z0-9_], 2–40 chars, unique across the whole telegram namespace (channels "
-              "AND subscribed topics share one pool) — optional: omitting it makes username'd channels "
-              "adopt their canonical form and everything else prompt on stdin; a username'd channel's "
-              "token must be its lowercased username",
+              "AND subscribed topics share one pool) — optional on paper: omitting it prompts on stdin; "
+              "for a channel the token must differ from its own @username",
     )
     subsc.add_argument(
         "--limit", type=int, metavar="N",
@@ -194,8 +194,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     view.add_argument(
         "-c", "--channel", action="append", required=True, metavar="SPEC",
-        help="channel to view (@username, t.me link, numeric id, stored alias, or CHANNEL/TOPIC_ID "
-             "/CHANNEL/TOPIC_ALIAS for one forum topic), repeatable; at least one required",
+        help="channel to view (numeric id, stored alias, @username or t.me link — usernames need the "
+             "@ prefix; CHANNEL/TOPIC_ID /CHANNEL/TOPIC_ALIAS scope one forum topic), repeatable; "
+             "at least one required",
     )
     view.add_argument(
         "-M", "--markdown", action="store_true",
@@ -426,8 +427,9 @@ def _print_period_opener(periods) -> None:
 
 def _tg_token(row) -> str:
     """Typeable spec token of a stored channel row — the same fallback chain every surface uses:
-    the stored alias when there is one (username'd channels always carry their lowercased username,
-    rule 15), else @username / tg<id>. Topic-only shells use it too: hidden as scopes, still parents."""
+    the user-chosen alias when there is one (since v0.39 it IS the handle; only rows predating
+    mandatory tokens may lack it), else @username / tg<id>. Topic-only shells use it too: hidden as
+    scopes, still parents."""
     return str(row["alias"]) if row["alias"] else (f"@{row['username']}" if row["username"] else f"tg{row['tg_id']}")
 
 
@@ -508,7 +510,7 @@ def _remove_tg_subs(store: Store, specs: list[str], *, dry_run: bool = False) ->
 
     for tg_id in sorted(channels):               # whole-channel removal cascades posts/topics/subscriptions (FK ON DELETE CASCADE)
         row = channels[tg_id]
-        label = f"@{row['username']}" if row["username"] else f"tg{tg_id}{alias_suffix(row['alias'])}"
+        label = _tg_token(row)                   # the token IS the handle since v0.39 (alias > @username > tg<id>)
         if not dry_run:
             store.remove_channel(tg_id)
         verb = "Would remove" if dry_run else "Removed"
@@ -631,17 +633,23 @@ def _cmd_subscriptions(
     return 0
 
 
-def _check_alias_token(alias: str, reserved: dict[str, str], what: str) -> None:
+def _check_alias_token(alias: str, reserved: dict[str, str], what: str, *, username: str | None = None) -> None:
     """Shape + telegram-namespace-pool validation for a user-chosen token — clean rc-2 on any problem.
 
-    The pool (aliases.reserved_tokens) holds stored usernames, channel aliases and subscribed-topic
-    aliases; every one of them shadows or collides with a bare token in resolution, so none may be
-    reused. Called BEFORE any network work, keeping subscribe's validate-all-first contract."""
+    Order matters since v0.39: shape first, then the channel's OWN @username (a dedicated clash error —
+    `aliases.alias_username_clash` — because the rule is about this entity's handle, not pool ownership),
+    then the pool (aliases.reserved_tokens), which holds stored usernames, channel aliases and
+    subscribed-topic aliases; every one of them shadows or collides with a bare token in resolution, so
+    none may be reused. `username` is passed when the entity being registered is known live or stored —
+    the prompt loops reject equality inside their loop rather than accepting-then-failing. Called BEFORE
+    any network work wherever possible, keeping subscribe's validate-all-first contract."""
     if not valid_alias(alias):
         raise ConfigError(
             f"invalid alias {alias!r} for {what} — aliases are [a-z0-9_], 2–40 chars "
             "(lowercase letters, digits and underscores)"
         )
+    if username is not None and alias.lower() == str(username).lower():
+        raise ConfigError(alias_username_clash(alias, str(username)))
     holder = reserved.get(alias.lower())
     if holder:
         raise ConfigError(f"alias {alias!r} is already taken in the telegram namespace — it is {holder}")
@@ -650,10 +658,11 @@ def _check_alias_token(alias: str, reserved: dict[str, str], what: str) -> None:
 def _prompt_alias(what: str, check: Callable[[str], None]) -> str:
     """Ask stdin for a user-chosen spec token (rule 15's interactive path) and return it.
 
-    Loops until the input passes `check` — shape + namespace validation, which names a taken token's
-    holder in its error; every rejection is printed on stderr and re-asks. EOF/Ctrl-C degrades
-    honestly to a clean rc-2 ("pass `-a <alias>` explicitly"), so scripts and cron never hang on an
-    unanswered prompt; piped input works like any stdin reader (no TTY gate)."""
+    Loops until the input passes `check` — shape, username-clash (when the entity's own @username is
+    known) and namespace-pool validation, each rejection naming its holder in its error; every rejection
+    is printed on stderr and re-asks. EOF/Ctrl-C degrades honestly to a clean rc-2 ("pass `-a <alias>`
+    explicitly"), so scripts and cron never hang on an unanswered prompt; piped input works like any
+    stdin reader (no TTY gate)."""
     while True:
         try:
             raw = input(f"no spec token for {what} — enter one ([a-z0-9_], 2–40 chars): ").strip()
@@ -671,14 +680,15 @@ def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -
     """`subscribe`: register one entity under a user-chosen alias and import its first window.
 
     Exactly one spec flag per invocation (argparse cannot enforce exclusivity of two optionals — the
-    runtime guard mirrors board subscribe's). `-a` is optional: username'd channels adopt their
-    deterministic canonical token, everything else prompts on stdin (`_prompt_alias`) before any
-    network work; explicit tokens are unchanged. Everything the database already knows is validated
-    BEFORE any network work: token shape, namespace collisions, and the username-canonical rule for
-    stored rows. Re-registering an enrolled entity is a pure report — zero network, zero writes.
-    State-changing runs roll their storage back exactly on import failure (fetch.subscribe_* keeps
-    the pre-call state), so subscribe stays retryable; the first window obeys rule 8's semantics
-    (--limit or [digest].fetch_limit)."""
+    runtime guard mirrors board subscribe's). `-a` is optional on paper since v0.39: omitting it prompts
+    on stdin (`_prompt_alias`) before any network work for channels, and nothing is ever generated or
+    adopted — a channel's token must DIFFER from its own @username, enforced locally at zero network for
+    stored rows and post-resolution inside fetch.subscribe_channel for brand-new ones. Everything the
+    database already knows is validated BEFORE any network work: token shape, namespace collisions and
+    self-equality against the row's username. Re-registering an enrolled entity is a pure report — zero
+    network, zero writes (the old canonical-token repair died with adoption). State-changing runs roll
+    their storage back exactly on import failure (fetch.subscribe_* keeps the pre-call state), so
+    subscribe stays retryable; the first window obeys rule 8's semantics (--limit or [digest].fetch_limit)."""
     chan_raw = getattr(args, "chan_spec", None)
     topic_raw = getattr(args, "topic_spec", None)
     if bool(chan_raw) == bool(topic_raw):
@@ -695,66 +705,73 @@ def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -
 
 def _subscribe_channel_cli(settings: Settings, store: Store, raw_chan: str, alias_raw: str) -> int:
     """Whole-channel add/re-enroll path. Stored rows short-circuit to a report when already enrolled;
-    everything else assigns/repairs the token and runs the first window import (with rollback). An
-    omitted `-a` adopts a username'd row's canonical form or prompts before network work; brand-new
-    channels defer the decision to fetch.subscribe_channel, right after live resolution."""
-    spec = normalize_channel_spec(raw_chan)  # ConfigError on garbage specs — exit 2, zero network
+    everything else assigns the token and runs the first window import (with rollback). `-a` is never
+    adopted or generated since v0.39: an omitted one prompts on stdin before any network work, and a
+    token equal to the channel's own @username is refused — locally at zero network for stored rows,
+    post-resolution inside fetch.subscribe_channel for brand-new ones (whose username-ness is only known
+    live). Grandfathered legacy rows keep whatever token they carry; re-enrolling under it assigns
+    nothing new and stays silent."""
+    spec = normalize_channel_spec(raw_chan)  # ConfigError on garbage specs — exit 2, zero network; @name/t.me links mark the username space
     by_id, by_user, by_alias = _snapshot(store)
-    row = _resolve_row(spec, by_id, by_user, by_alias)
+    row = _resolve_row(spec, by_id, by_user, by_alias)   # a bare token equal to a stored @username raises here (rc-2, names both forms)
 
     if row is not None:
         tg_id = int(row["tg_id"])
+        uname_l = str(row["username"]).lower() if row["username"] else None
         label = f"@{row['username']}" if row["username"] else (row["title"] or f"id {tg_id}")
-        canon = username_alias(row["username"])
-        want = canon or (str(row["alias"]) if row["alias"] else None)  # canonical form wins; else the stored token
-        enrolled = bool(want) and bool(row["whole_channel"])
-        if alias_raw:
+        stored = str(row["alias"]) if row["alias"] else None
+        enrolled = bool(stored) and bool(row["whole_channel"])
+        if stored and alias_raw == stored:
+            # Under the row's own already-stored token — nothing new is assigned, so the clash rule
+            # (which binds NEW assignments) stays silent; grandfathered rows land here by design.
+            if enrolled:
+                print(f"  {label}: already subscribed as {stored}")   # re-registration report — zero network, zero writes
+                return 0
+        elif alias_raw:
             if not valid_alias(alias_raw):
                 raise ConfigError(f"invalid alias {alias_raw!r} — aliases are [a-z0-9_], 2–40 chars")
-            if want and alias_raw != want:
-                hint = f" (its canonical token is the lowercased @{row['username']})" if canon else ""
+            if uname_l and alias_raw.lower() == uname_l:
+                raise ConfigError(alias_username_clash(alias_raw, str(row["username"])))
+            if stored:
+                # An explicit token differing from the stored one — there is no rename surface.
                 raise ConfigError(
-                    f"channel {label} is already subscribed as {want!r}{hint} — `-a` must match it, or be omitted"
+                    f"channel {label} is already subscribed as {stored!r} — `-a` must match it, or be omitted"
                 )
-        if enrolled:
-            # Re-registration report — zero network. The one allowed write is a repair of a missing
-            # stored token (rule 15: username == alias wins; legacy rows may lack the column value).
-            if row["alias"] != want:
-                store.set_channel_alias(tg_id, want)
-            print(f"  {label}: already subscribed as {want}")
+        elif enrolled:
+            # Omitted -a on an enrolled row: pure report — no prompt, no repair write (canonical adoption died in v0.39).
+            print(f"  {label}: already subscribed as {stored}")
             return 0
+
         # State-changing path: token assignment and/or whole-channel enrollment (+ first window import).
         if not alias_raw:
-            if canon:
-                # Deterministic adoption — a username'd channel's spec token IS its lowercased username (rule 15).
-                alias_raw = canon
-                print(f"channel @{row['username']} carries its username as spec token — adopting `{canon}`", flush=True)
-            elif want is None:
-                # Nothing stored under and nothing derivable: ask before any network work (interactive path).
+            if stored is None:
+                # Nothing stored under and nothing derivable: ask before any network work (rule 15's
+                # interactive path); the loop rejects tokens equal to this row's own @username inside itself.
                 alias_raw = _prompt_alias(
-                    f"channel {label}", lambda a: _check_alias_token(a, reserved_tokens(store), f"channel {label}")
+                    f"channel {label}",
+                    lambda a: _check_alias_token(a, reserved_tokens(store), f"channel {label}", username=uname_l),
                 )
-            else:
-                # Rare legacy state — an anonymous row already carrying its own token: enroll under it as-is.
-                alias_raw = str(row["alias"])
-        if want is None:  # fresh user-chosen token must clear the whole namespace pool (adoption never needs this)
-            _check_alias_token(alias_raw, reserved_tokens(store), f"channel {label}")
+            # else: rare legacy state — enroll whole under the row's own existing token as-is.
+        elif stored is None:
+            # Fresh user-chosen token on a row without one must clear the whole namespace pool.
+            _check_alias_token(alias_raw, reserved_tokens(store), f"channel {label}", username=uname_l)
         # Hand Telethon something resolvable live — never an alias string (database-side surface only).
         return _run_subscribe_async(settings, store, chan_spec=(row["username"] or tg_id),
-                                    alias=(canon or alias_raw), what=label)
+                                    alias=(alias_raw or stored), what=label)
 
     # Brand-new channel: nothing stored yet. An explicit -a is shape+pool validated up front (zero network);
-    # an omitted one defers to fetch.subscribe_channel — username-ness is only known after live resolution,
-    # where the token is canonically adopted or chosen via the stdin prompt callback. A garbage spec dies as a
-    # clean ConfigError during resolution, before ever reaching the prompt.
+    # the username-clash rule can only be enforced post-resolution — fetch.subscribe_channel refuses equal
+    # tokens there before any write (clean rc-2, nothing stored by construction). An omitted one defers to
+    # that same point: the prompt callback receives the resolved @username so its loop rejects equality too.
     raw_label = str(raw_chan).strip()
     if alias_raw:
         _check_alias_token(alias_raw, reserved_tokens(store), f"new channel {raw_label!r}")
         prompt = None
     else:
-        def prompt() -> str:
+        def prompt(username) -> str:
             return _prompt_alias(f"new channel {raw_label!r}",
-                                 lambda a: _check_alias_token(a, reserved_tokens(store), f"new channel {raw_label!r}"))
+                                 lambda a: _check_alias_token(a, reserved_tokens(store),
+                                                              f"new channel {raw_label!r}", username=username))
 
     return _run_subscribe_async(settings, store, chan_spec=spec, alias=alias_raw or None, what=raw_label,
                                 alias_prompt=prompt)
@@ -797,12 +814,13 @@ def _subscribe_topic_cli(settings: Settings, store: Store, raw_topic: str, alias
 
 def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | str, alias: str | None,
                          what: str, topic_id: int | None = None,
-                         alias_prompt: Callable[[], str] | None = None) -> int:
+                         alias_prompt: Callable[[str | None], str] | None = None) -> int:
     """Client lifecycle for `subscribe` lives here (same pattern as board subscribe). Storage and the
-    first window import run inside fetch.subscribe_*; an omitted channel alias is decided there — canonical
-    adoption or the `alias_prompt` callback (interactive stdin), invoked exactly post-resolution. An import
-    failure has already rolled back to the exact pre-call state there, so it surfaces as ERROR + exit 1 while
-    ConfigErrors stay clean rc-2."""
+    first window import run inside fetch.subscribe_*; a channel's token decision happens there — right
+    after live resolution, where its username is first known — via the `alias_prompt(username)` callback
+    (the interactive stdin prompt), which must return a token differing from that @username. An import
+    failure has already rolled back to the exact pre-call state there, so it surfaces as ERROR + exit 1
+    while ConfigErrors stay clean rc-2."""
     from .fetch import start_client, subscribe_channel, subscribe_topic
 
     async def run():
@@ -819,7 +837,7 @@ def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | s
     try:
         res = asyncio.run(run())
     except ConfigError:
-        raise  # resolution/canonical-form failures stay clean rc-2 errors — nothing was stored by construction
+        raise  # resolution/username-clash failures stay clean rc-2 errors — nothing was stored by construction
     except Exception as exc:  # noqa: BLE001 — network/import failure; rollback already happened inside fetch.subscribe_*
         print(f"ERROR subscribing {what}: {exc} — nothing was stored; fix the problem and re-run",
               file=sys.stderr, flush=True)
@@ -853,8 +871,8 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     like `update` and `subscriptions --remove`. Specs may carry a `/TOPIC_ID` or `/TOPIC_ALIAS`
     suffix to scope the view to one forum topic; targets dedupe on (channel, resolved topic id).
     Media-only posts are skipped (stored but never shown, like in digests) and counted in the
-    header so nothing hides silently. Channel specs additionally accept stored aliases (rule 15),
-    resolved after username/numeric forms — every existing spec form keeps working unchanged.
+    header so nothing hides silently. Channel specs resolve numeric ids first, then stored aliases;
+    @username addressing requires its prefix since v0.39 (rule 15), and headers lead with the alias when one exists.
 
     Plain mode shares digest formatting ([#id | author | local timestamp] — author omitted on
     legacy NULL-sender rows, blank line between posts). Markdown mode adds structure for
@@ -917,12 +935,13 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         )
 
     for (tg_id, tid), row in targets.items():
-        # Header label priority @username > stored alias > bare tg<id>: when an alias exists it IS the
-        # human handle (-c addresses it directly), so it leads alone instead of decorating a numeric id.
-        if row["username"]:
-            label = f"@{row['username']}"
-        elif row["alias"]:
+        # Header label priority stored alias > @username > bare tg<id>: since v0.39 the user-chosen
+        # token IS the handle (-c addresses it directly), so when an alias exists it leads alone —
+        # @username is only the legacy fallback for rows predating mandatory tokens.
+        if row["alias"]:
             label = str(row["alias"])
+        elif row["username"]:
+            label = f"@{row['username']}"
         else:
             label = f"tg{tg_id}"
         title = f" ({row['title']})" if row["title"] else ""
@@ -1019,22 +1038,36 @@ def _snapshot(store: Store) -> tuple[dict[int, object], dict[str, object], dict[
 
 
 def _resolve_row(spec, by_id: dict, by_user: dict, by_alias: dict):
-    """Find a stored channel row for a normalized spec (username str or numeric id).
+    """Find a stored channel row for a normalized spec.
 
-    Resolution order keeps every existing form bit-for-bit — int specs match peer ids, string
-    specs match usernames first — and adds the alias map as the final fallback, so `-c <alias>`
-    works wherever `@username` does. Aliases are stored lowercase; specs are lowercased here too.
-    """
+    Resolution is @-gated since v0.39 (rule 15): int specs match peer ids; an @-prefixed string (what
+    normalize_channel_spec produces for `@name` and t.me links alike) matches stored usernames ONLY —
+    the username space carries its own addressing prefix, so aliases never answer it. A bare token
+    resolves numeric id first, then alias; a bare token equal to some stored channel's @username is a
+    clean ConfigError naming both forms rather than a silent resolution (usernames are specs only with
+    their prefix now). Rows grandfathered under the old canonical regime keep resolving through their
+    stored token — by_alias is checked before that error, and a legacy row's alias IS its username.
+    Specs are lowercased here; aliases are stored lowercase."""
     if isinstance(spec, int):
         return by_id.get(spec)
-    s = str(spec).strip().lstrip("@").lower()
-    if s in by_user:
-        return by_user[s]
-    if s.isdigit():
-        row = by_id.get(int(s))
-        if row is not None:
-            return row
-    return by_alias.get(s)
+    s = str(spec).strip()
+    if s.startswith("@"):
+        return by_user.get(s[1:].lower())   # username space — no alias fallback by design
+    bare = s.lower()
+    row = None
+    if bare.isdigit():
+        row = by_id.get(int(bare))
+    if row is not None:
+        return row
+    row = by_alias.get(bare)
+    if row is not None:
+        return row                          # grandfathered rows resolve here (their token predates the clash rule)
+    if bare in by_user:
+        raise ConfigError(
+            f"{bare!r} is a stored channel's @username — usernames are specs only with the @ prefix "
+            f"(use `-c @{by_user[bare]['username']}`); bare tokens resolve numeric ids and aliases only"
+        )
+    return None
 
 
 def _topic_anchor(store: Store, tg_id: int, alias: str, by_id: dict) -> tuple[int | None, str | None]:

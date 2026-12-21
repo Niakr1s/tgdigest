@@ -1,21 +1,24 @@
 """Spec alias tokens: shape validation and shared stdout decoration.
 
 Aliases are short, lowercase, human-friendly names for `-c` specs — [a-z0-9_], 2–40 chars —
-accepted everywhere a username or id is (and forum topics as `<channel>/<topic>` composites).
-Since v0.31 they are ALWAYS either user-chosen or deterministically adopted — never generated. The
-rules live in AGENTS.md rule 15:
+accepted everywhere a username or id is (and forum topics as `<channel>/<topic>` composites). The
+rules live in AGENTS.md rule 15; since v0.39 they have exactly TWO assignment sources and nothing
+else:
 
-- A channel with a Telegram username always carries its lowercased username as alias — that form is
-  authoritative and deterministic, so omitting `-a` adopts it silently; an explicit `-a` must match.
-- Everything else takes the token the user supplies at subscribe time — via `-a`, or (since v0.38)
-  typed into a stdin prompt when `-a` is omitted. The Telegram pool (channel aliases ∪
-  individually-subscribed topic aliases) is globally unique, enforced in code at add time (no index
-  can span two tables); the board namespace is separate — the same token may exist on both providers
-  without collision.
+- the explicit `-a` flag at subscribe time, or — when it's omitted — a token typed into the stdin
+  prompt (`cli._prompt_alias`, whose loops reject shape/collision problems naming their holder);
+- never generated and never adopted: a channel's token must DIFFER from its own @username. Usernames
+  keep their `@name` addressing space (specs only with the prefix), aliases are separate user-chosen
+  handles, and rows that predate the mandatory regime simply keep whatever token they carry.
 
-What remains here is deliberately small: the canonical shape check (`valid_alias`), the username →
-alias sanitization used when a channel row already carries its handle, and `alias_suffix`, the one
-stdout decoration every surface shares so numeric ids read as `id <n> (<alias>)`.
+The Telegram pool (channel aliases ∪ individually-subscribed topic aliases ∪ stored usernames) is
+globally unique, enforced in code at add time (no index can span two tables); the board namespace is
+separate — the same token may exist on both providers without collision.
+
+What remains here is deliberately small: the canonical shape check (`valid_alias`), the pool map
+(`reserved_tokens`), `alias_username_clash` — the one dedicated error text for tokens equal to their
+own channel's @username, shared by every enforcing surface — and `alias_suffix`, the stdout decoration
+that lets numeric ids read as `id <n> (<alias>)`.
 """
 
 from __future__ import annotations
@@ -36,9 +39,10 @@ def reserved_tokens(store: Store) -> dict[str, str]:
     The pool has three sources, all globally unique against each other (enforced at subscribe time —
     no single index can span the tables):
 
-    - stored usernames — bare-token resolution checks ids and usernames BEFORE stored aliases, so a
-      token equal to some handle would be shadowed by it and must never be assigned;
-    - channel aliases (`channels.alias`);
+    - stored usernames — `@name` is its own addressing space (usernames are specs only with the @
+      prefix since v0.39), so a token equal to some handle must never be assigned: it would blur the
+      two spaces and shadow bare-token lookups of grandfathered rows;
+    - channel aliases (`channels.alias`) — every typeable handle in resolution;
     - individually-subscribed topic aliases (`topic_subs.alias`) — the same pool as channels: one
       token can never name both a channel and a topic.
 
@@ -66,24 +70,23 @@ def valid_alias(candidate: object) -> bool:
     return isinstance(candidate, str) and ALIAS_RE.fullmatch(candidate) is not None
 
 
+def alias_username_clash(alias: str, username: str) -> str:
+    """Dedicated error text for a token equal to its own channel's @username (rule 15 since v0.39).
+
+    Deliberately NOT the generic pool-holder wording from `reserved_tokens`: this clash is about the
+    token's relationship to THIS channel's handle, so every enforcing surface — the CLI's local stored-row
+    checks and fetch.subscribe_channel's post-resolution backstop — renders it through this one builder.
+    Usernames stay reachable as specs only with their @ prefix; a bare user-chosen token must be something
+    else entirely."""
+    return (f"alias {alias!r} must differ from the channel's @{username} — usernames are addressed "
+            f"with the @ prefix (`-c @{username}`); pick a different user-chosen token")
+
+
 def alias_suffix(alias: str | None) -> str:
     """Shared stdout decoration: the stored alias in parens (` (name)`), empty when there is none.
 
     Every human-facing surface appends this after a numeric id so `id 1335406616 (socks_factory)`
-    reads without a DB lookup; username'd channels keep their bare `@username` form (the alias IS
-    the username — rule 15), so no suffix is ever built for them here.
-    """
+    reads without a DB lookup; since v0.39 handles ARE aliases everywhere, the parens form only
+    decorates bare numeric ids — @username survives solely as the legacy fallback for rows that
+    predate mandatory user-chosen tokens."""
     return f" ({alias})" if alias else ""
-
-
-def username_alias(username: str | None) -> str | None:
-    """The deterministic alias a channel with this username should carry — the lowercase username.
-
-    Usernames are Telegram-constrained to letters/digits/underscores (case-insensitive), so the
-    sanitized form differs from the stored handle only by case. Anything unexpected is refused
-    rather than mangled: the entity simply stays without an alias.
-    """
-    if not username:
-        return None
-    candidate = str(username).strip().lower()
-    return candidate if ALIAS_RE.fullmatch(candidate) else None

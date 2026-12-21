@@ -489,12 +489,13 @@ print("PASS post truncation knob (0 = off, >0 = truncate)")
 # ------------------------------------------------- channel spec parsing -----
 from tgdigest.fetch import normalize_channel_spec  # noqa: E402
 
-assert normalize_channel_spec("@durov") == "durov"
-assert normalize_channel_spec("https://t.me/durov/123") == "durov"
-assert normalize_channel_spec("tgchannel") == "tgchannel"
+assert normalize_channel_spec("@durov") == "@durov", "v0.39: usernames keep their @ marker (the username space)"
+assert normalize_channel_spec("https://t.me/durov/123") == "@durov", "t.me links name the handle — same space, legacy path-stripping intact"
+assert normalize_channel_spec("tgchannel") == "tgchannel", "bare tokens stay bare (they resolve ids/aliases only)"
+assert normalize_channel_spec("@durov") == "@durov" and normalize_channel_spec(normalize_channel_spec("@durov")) == "@durov", "idempotent"
 assert normalize_channel_spec("123456") == 123456
 assert normalize_channel_spec(123456) == 123456, "normalization must be idempotent (int passthrough)"
-print("PASS channel spec normalization (incl. numeric + idempotency)")
+print("PASS channel spec normalization (@-gated usernames + t.me links, numeric ids, idempotency)")
 
 # --------------------------------------------------------------- proxy -------
 assert parse_proxy("") is None
@@ -757,7 +758,7 @@ try:
     cli_mod._fetch_phase = spy_success
     out_bufA = io.StringIO()
     with contextlib.redirect_stdout(out_bufA):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "@freshchan"])
     stdout_a = out_bufA.getvalue()
     assert rc == 0, f"expected exit 0 for fresh channel, got {rc}"
     assert fetch_calls[-1] == ["freshchan"], f"summarize must catch up even freshly fetched channels: {fetch_calls}"
@@ -772,7 +773,7 @@ try:
     cli_mod._fetch_phase = spy_ok
     err_buf = io.StringIO()
     with contextlib.redirect_stderr(err_buf):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "stalechan"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "@stalechan"])
     assert fetch_calls[-1] == ["stalechan"], f"channel must be caught up first: {fetch_calls}"
     assert rc == 1, f"expected exit 1 for unrefreshable channel, got {rc}"
     assert not (settings.paths.out_dir / ylab / f"telegram_stalechan_{ylab}.md").exists(), "no output when refresh failed"
@@ -785,7 +786,7 @@ try:
     cli_mod._fetch_phase = spy_raises
     err_bufC = io.StringIO()
     with contextlib.redirect_stderr(err_bufC):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan2"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "@freshchan2"])
     assert rc == 1, f"expected exit 1 when the refresh dies, got {rc}"
     assert not (settings.paths.out_dir / ylab / f"telegram_freshchan2_{ylab}.md").exists(), \
         "stored posts must NOT be digested while their catch-up failed"
@@ -803,7 +804,7 @@ try:
     # E) -f re-run regenerates an existing digest (overwrite; different model output) — default runs skip it
     cli_mod._fetch_phase = spy_success
     dg._chat = lambda s, sys_p, user_c: "CLI digest body (again)."
-    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "-f"])
+    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "@freshchan", "-f"])
     assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"-f run must catch up first: {fetch_calls}"
     assert "CLI digest body (again)." in f3.read_text(), "digest regenerated on -f re-run"
 
@@ -830,7 +831,7 @@ try:
     body3 = f3.read_text()
     out_bufG = io.StringIO()
     with contextlib.redirect_stdout(out_bufG):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "@freshchan"])
     stdout_g = out_bufG.getvalue()
     assert rc == 0, f"skip run must exit 0: {stdout_g}"
     assert len(fetch_calls) == n_before_g, \
@@ -840,7 +841,7 @@ try:
 
     # H) -f regenerates an existing digest: catch-up runs, model output replaces the file
     dg._chat = lambda s, sys_p, user_c: "CLI digest body (forced)."
-    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "-f"])
+    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "@freshchan", "-f"])
     assert rc == 0 and fetch_calls[-1] == ["freshchan"], f"-f must catch up + regenerate: {fetch_calls}"
     assert "CLI digest body (forced)." in f3.read_text(), "-f must overwrite the existing digest"
 
@@ -848,7 +849,7 @@ try:
     dg._chat = lambda s, sys_p, user_c: "CLI digest body (mixed)."
     out_bufI = io.StringIO(); err_bufI = io.StringIO()
     with contextlib.redirect_stdout(out_bufI), contextlib.redirect_stderr(err_bufI):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "freshchan", "-c", "skipmix"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "-c", "@freshchan", "-c", "@skipmix"])
     stdout_i = out_bufI.getvalue()
     assert rc == 0, f"mixed skip/digest run must exit 0: {stdout_i}{err_bufI.getvalue()}"
     assert fetch_calls[-1] == ["skipmix"], f"only digested targets catch up: {fetch_calls}"
@@ -873,7 +874,7 @@ try:
     n_before_j = len(fetch_calls)
     out_bufJ = io.StringIO()
     with contextlib.redirect_stdout(out_bufJ):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--last-days", "2", "-c", "multichan"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--last-days", "2", "-c", "@multichan"])
     stdout_j = out_bufJ.getvalue()
     assert rc == 0 and "Periods: 2 selected day(s)" in stdout_j, f"multi-day opener missing:\n{stdout_j!r}"
     assert fetch_calls[-1] == ["multichan"] and len(fetch_calls) == n_before_j + 1, \
@@ -887,7 +888,7 @@ try:
     n_after_j = len(fetch_calls)
     out_bufJ2 = io.StringIO()
     with contextlib.redirect_stdout(out_bufJ2):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--last-days", "2", "-c", "multichan"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--last-days", "2", "-c", "@multichan"])
     stdout_j2 = out_bufJ2.getvalue()
     assert rc == 0 and len(fetch_calls) == n_after_j, \
         f"backfill re-run over existing files must be network-free: {fetch_calls[n_after_j:]}"
@@ -899,7 +900,7 @@ try:
     out_bufK = io.StringIO()
     with contextlib.redirect_stdout(out_bufK):
         rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
-                           "--to", yday.isoformat(), "--merged", "-c", "multichan"])
+                           "--to", yday.isoformat(), "--merged", "-c", "@multichan"])
     stdout_k = out_bufK.getvalue()
     assert rc == 0 and fetch_calls[-1] == ["multichan"], f"merged run must catch up once: {fetch_calls}"
     fm = settings.paths.out_dir / "telegram_multichan_merged.md"
@@ -921,7 +922,7 @@ try:
     out_bufK2 = io.StringIO()
     with contextlib.redirect_stdout(out_bufK2):
         rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
-                           "--to", yday.isoformat(), "--merged", "-c", "multichan"])
+                           "--to", yday.isoformat(), "--merged", "-c", "@multichan"])
     stdout_k2 = out_bufK2.getvalue()
     assert rc == 0 and len(fetch_calls) == n_before_k2, \
         f"existing _merged.md must not trigger the fetch phase: {fetch_calls[n_before_k2:]}"
@@ -932,7 +933,7 @@ try:
     # K3) -f refreshes the rolling artifact: catch-up runs and model output replaces it
     dg._chat = lambda s, sys_p, user_c: "CLI digest body (merged forced)."
     rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
-                       "--to", yday.isoformat(), "--merged", "-c", "multichan", "-f"])
+                       "--to", yday.isoformat(), "--merged", "-c", "@multichan", "-f"])
     assert rc == 0 and fetch_calls[-1] == ["multichan"], f"-f merged run must catch up: {fetch_calls}"
     assert "CLI digest body (merged forced)." in fm.read_text(), "-f must overwrite the rolling _merged.md"
 
@@ -964,7 +965,7 @@ store.insert_posts(TG6, [(5, p_yest_real.start_utc.isoformat(), "doomed post", N
 # atomicity: unknown spec mixed with a valid one -> exit 2, NOTHING removed
 err_buf3 = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf3):
-    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "removable", "--remove", "nosuchchan"])
+    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "@removable", "--remove", "nosuchchan"])
 assert rc == 2, f"expected exit 2 for unknown removal spec, got {rc}"
 assert "nothing removed" in err_buf3.getvalue(), err_buf3.getvalue()
 assert any(r["tg_id"] == TG6 for r in store.list_channels()), "valid channel must survive when another spec fails"
@@ -1084,10 +1085,10 @@ try:
     real_phase2 = cli_mod._fetch_phase
     cli_mod._fetch_phase = spy_mode
     with contextlib.redirect_stdout(io.StringIO()):
-        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "modetest"])
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "@modetest"])
     assert rc == 0 and modes[-1] == "catchup", f"update must use catch-up mode: {modes}"
     with contextlib.redirect_stdout(io.StringIO()):
-        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", "modetest"])
+        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", "@modetest"])
     assert rc == 0 and modes[-1] == "window", f"fetch must use window mode: {modes}"
 
     # update with an unknown explicit spec -> validated before any network work, exit 2
@@ -1099,7 +1100,7 @@ try:
     # negative --limit -> clean ConfigError, exit 2
     err_buf5 = io.StringIO()
     with contextlib.redirect_stderr(err_buf5):
-        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", "modetest", "--limit=-1"])
+        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", "@modetest", "--limit=-1"])
     assert rc == 2 and "--limit" in err_buf5.getvalue(), (rc, err_buf5.getvalue())
 finally:
     fmod.resolve_channel = real_resolve
@@ -1211,7 +1212,7 @@ store.add_channel(1010, "emptychan", None)
 
 out_buf6 = io.StringIO()
 with contextlib.redirect_stdout(out_buf6):
-    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "titledchan"])
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@titledchan"])
 assert rc == 0, f"expected exit 0, got {rc}"
 s_view = out_buf6.getvalue()
 assert "@titledchan (Titled Channel) — 2 post(s), oldest first · 1 media-only skipped" in s_view, s_view
@@ -1232,7 +1233,7 @@ assert "@modetest — 8 post(s)" in s_view2, s_view2
 err_buf6 = io.StringIO()
 out_buf8 = io.StringIO()
 with contextlib.redirect_stdout(out_buf8), contextlib.redirect_stderr(err_buf6):
-    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "titledchan", "-c", "nosuchchan"])
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@titledchan", "-c", "nosuchchan"])
 assert rc == 2, f"expected exit 2 for unknown view spec, got {rc}"
 assert "not in the database" in err_buf6.getvalue(), err_buf6.getvalue()
 assert out_buf8.getvalue() == "", "failed validation must not print any posts"
@@ -1240,7 +1241,7 @@ assert out_buf8.getvalue() == "", "failed validation must not print any posts"
 # empty stored channel -> friendly note, exit 0
 out_buf9 = io.StringIO()
 with contextlib.redirect_stdout(out_buf9):
-    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "emptychan"])
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@emptychan"])
 assert rc == 0 and "@emptychan — no posts stored" in out_buf9.getvalue(), out_buf9.getvalue()
 
 # missing -c -> argparse usage error, exit 2
@@ -1256,7 +1257,7 @@ store.add_channel(TG12, "allmedia", None)
 store.insert_posts(TG12, [(1, iso_a, "", None), (2, iso_a, "   ", None)])
 out_buf10 = io.StringIO()
 with contextlib.redirect_stdout(out_buf10):
-    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "allmedia"])
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@allmedia"])
 assert rc == 0 and "@allmedia — no text posts stored (2 media-only)" in out_buf10.getvalue(), out_buf10.getvalue()
 
 # markdown mode: H1 header + bare `### <id>` headings with italic timestamp lines
@@ -1264,7 +1265,7 @@ assert rc == 0 and "@allmedia — no text posts stored (2 media-only)" in out_bu
 # (headings delimit posts), verbatim unescaped passthrough
 out_md = io.StringIO()
 with contextlib.redirect_stdout(out_md):
-    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "titledchan"])
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "@titledchan"])
 s_md = out_md.getvalue()
 assert rc == 0, f"expected exit 0, got {rc}"
 assert s_md.startswith("# @titledchan (Titled Channel) — 2 post(s), oldest first · 1 media-only skipped"), s_md
@@ -1286,13 +1287,13 @@ store.insert_posts(TG_COLL, [(1, iso_a, raw_body, None)])
 
 out_cp = io.StringIO()
 with contextlib.redirect_stdout(out_cp):
-    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "collapsechan"])
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@collapsechan"])
 assert rc == 0 and flat_body in out_cp.getvalue(), out_cp.getvalue()
 assert "**Recipe.**\n\n" not in out_cp.getvalue(), f"plain view must collapse interior blank lines: {out_cp.getvalue()!r}"
 
 out_cm = io.StringIO()
 with contextlib.redirect_stdout(out_cm):
-    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "collapsechan"])
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "@collapsechan"])
 assert rc == 0 and flat_body in out_cm.getvalue(), out_cm.getvalue()
 assert "**Recipe.**\n\n" not in out_cm.getvalue(), f"-M view must collapse interior blank lines: {out_cm.getvalue()!r}"
 
@@ -1331,7 +1332,7 @@ store.insert_posts(
     [(i, iso_a, f"post {i} " + "y" * 1000, None) for i in range(1, 301)],
 )
 cmd = (
-    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view --config config.toml -c bigchan | head -1; "
+    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view --config config.toml -c @bigchan | head -1; "
     "exit ${PIPESTATUS[0]}"
 )
 p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
@@ -1347,7 +1348,7 @@ TG15 = 1015
 store.add_channel(TG15, "tinychan", None)
 store.insert_posts(TG15, [(i, iso_a, f"tiny {i}", None) for i in range(1, 4)])
 cmd_small = (
-    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view --config config.toml -c tinychan | head -1; "
+    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view --config config.toml -c @tinychan | head -1; "
     "exit ${PIPESTATUS[0]}"
 )
 p_small = subprocess.run(["bash", "-c", cmd_small], capture_output=True, text=True)
@@ -1620,7 +1621,7 @@ try:
     # -- view scoping: one topic, two topics in one run, unknown topic id fallback, whole channel
     out_tv = io.StringIO()
     with contextlib.redirect_stdout(out_tv):
-        rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", f"forumgroup/{TA}"])
+        rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", f"@forumgroup/{TA}"])
     assert rc == 0
     sv = out_tv.getvalue()
     assert "@forumgroup (Forum Group) · topic Alpha topic — 3 post(s), oldest first · 1 media-only skipped" in sv, sv
@@ -1632,14 +1633,14 @@ try:
     out_tv2 = io.StringIO()
     with contextlib.redirect_stdout(out_tv2):
         rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", str(TG_FORUM) + "/" + str(TB),
-                           "-c", f"forumgroup/999"])
+                           "-c", f"@forumgroup/999"])
     sv2 = out_tv2.getvalue()
     assert rc == 0 and "@forumgroup (Forum Group) · topic Beta topic — 1 post(s)" in sv2, sv2
     assert "· topic #999 — no posts stored" in sv2, f"unknown topic id falls back to '#id': {sv2}"
 
     out_tv3 = io.StringIO()
     with contextlib.redirect_stdout(out_tv3):
-        rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "forumgroup"])
+        rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@forumgroup"])
     sv3 = out_tv3.getvalue()
     assert rc == 0 and "@forumgroup (Forum Group) — 6 post(s), oldest first · 1 media-only skipped" in sv3, sv3
     assert "delta general" in sv3 and "orphan reply" in sv3, "NULL-thread bucket shows only whole-channel"
@@ -1651,7 +1652,7 @@ try:
 
     out_tm = io.StringIO()
     with contextlib.redirect_stdout(out_tm):
-        rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "forumgroup"])
+        rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "@forumgroup"])
     smv = out_tm.getvalue()
     assert rc == 0 and "## Topic: No topic" in smv, smv
     assert smv.index("## Topic: Alpha topic (#501)") < smv.index("## Topic: Beta topic (#502)"), \
@@ -1677,7 +1678,7 @@ try:
     out_sh = io.StringIO()
     with contextlib.redirect_stdout(out_sh):
         # -f: the direct-call fixtures above already wrote this scope's file; without it the run skips
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "forumgroup", "-f"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "@forumgroup", "-f"])
     assert rc == 0 and fetch_calls[-1] == ["forumgroup"], f"catch-up must run before digesting: {fetch_calls}"
     sh = out_sh.getvalue()
     assert "is a forum" not in sh and "note:" not in sh, f"per-topic hint is gone (digest is grouped now): {sh}"
@@ -1688,7 +1689,7 @@ try:
     out_sh2 = io.StringIO()
     with contextlib.redirect_stdout(out_sh2):
         # -f: same reason - pb/pb2 above already wrote the topic-scoped file
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", f"forumgroup/{TA}", "-f"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", f"@forumgroup/{TA}", "-f"])
     assert rc == 0 and fetch_calls[-1] == [("forumgroup", TA)], \
         f"explicit topic composite must anchor its catch-up to that ONE topic: {fetch_calls}"
     assert "--- Topic:" not in caps[-1], "topic-scoped CLI run stays flat, no sections"
@@ -1713,7 +1714,7 @@ try:
     ac1 = make_anchor_client([ForumMsg(301, "alpha new", rep=100)])
     out_a1 = io.StringIO()
     with contextlib.redirect_stdout(out_a1):
-        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"forumgroup/{TA}"])
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"@forumgroup/{TA}"])
     assert rc == 0 and ac1.calls == [{"min_id": 300, "limit": None, "reply_to": TA}], (rc, ac1.calls)
     sa1 = out_a1.getvalue()
     assert "Updating @forumgroup/501 ..." in sa1 and "@forumgroup/501: +1 new post(s)" in sa1, sa1
@@ -1727,7 +1728,7 @@ try:
     # composite window fetch anchors reply_to with min_id=0 — a fresh newest-N inside that topic only
     ac3 = make_anchor_client([])
     with contextlib.redirect_stdout(io.StringIO()):
-        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", f"forumgroup/{TB}"])
+        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", f"@forumgroup/{TB}"])
     assert rc == 0 and ac3.calls == [{"min_id": 0, "limit": settings.digest.fetch_limit, "reply_to": TB}], (rc, ac3.calls)
 
     # broken/foreign slots fail with rc-2 BEFORE any network work — a counting factory must stay untouched
@@ -1741,13 +1742,13 @@ try:
 
     err_ba = io.StringIO()
     with contextlib.redirect_stderr(err_ba):
-        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "forumgroup/zzz_missing"])
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "@forumgroup/zzz_missing"])
     assert rc == 2 and "no individually-subscribed topic" in err_ba.getvalue() and not boom, (rc, err_ba.getvalue())
 
     # an alias owned by ANOTHER channel -> clean rc-2 naming the owner
     err_bo = io.StringIO()
     with contextlib.redirect_stderr(err_bo):
-        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "plainchan/betatopic"])
+        rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "@plainchan/betatopic"])
     assert rc == 2 and "@forumgroup" in err_bo.getvalue() and not boom, (rc, err_bo.getvalue())
 
     # unknown channel part of a composite -> aggregated rc-2; composites get NO bare-topic fallback
@@ -2055,7 +2056,7 @@ print("PASS digest prompt/posts-tail author segments (stamped + unknown + legacy
 # -- view output (plain + markdown) -----------------------------------------------------
 out_view = io.StringIO()
 with contextlib.redirect_stdout(out_view):
-    rc_v = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "sendertest"])
+    rc_v = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@sendertest"])
 assert rc_v == 0
 v_txt = out_view.getvalue()
 assert "[#1 | unknown(3199) | 2026-12-15 13:00]" in v_txt, v_txt
@@ -2064,7 +2065,7 @@ assert "[#5 | 2026-12-15 15:00]" in v_txt and "[#5 | unknown" not in v_txt, "leg
 
 out_vm = io.StringIO()
 with contextlib.redirect_stdout(out_vm):
-    rc_vm = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "sendertest"])
+    rc_vm = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "@sendertest"])
 assert rc_vm == 0
 vm_txt = out_vm.getvalue()
 assert "### 2\n\n*Ivan Petrov(3102) · 2026-12-15 14:00*\n" in vm_txt, vm_txt
@@ -2264,7 +2265,7 @@ try:
     # ...and the CLI renders it end-to-end: view + digest prompt/tail use the stored channel identity
     out_bc = io.StringIO()
     with contextlib.redirect_stdout(out_bc):
-        rc_bc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "bcasttest"])
+        rc_bc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@bcasttest"])
     assert rc_bc == 0 and "[#50 | bcasttest(3205) |" in out_bc.getvalue(), out_bc.getvalue()
 
     def sender_chat_bcast(s, system_prompt, user_content):
@@ -2304,14 +2305,14 @@ try:
 
     out_rp = io.StringIO()
     with contextlib.redirect_stdout(out_rp):
-        rc_rp = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "replychan"])
+        rc_rp = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@replychan"])
     rp_txt = out_rp.getvalue()
     assert "[#71 | Bob Builder(3111) → #70 |" in rp_txt, rp_txt
     assert "#72 | alice(3110) → #999 |" in rp_txt, "plain view keeps orphan targets bare"
 
     out_rm = io.StringIO()
     with contextlib.redirect_stdout(out_rm):
-        rc_rm = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "replychan"])
+        rc_rm = cli_mod.main(["telegram", "view", "--config", "config.toml", "-M", "-c", "@replychan"])
     rm_txt = out_rm.getvalue()
     assert "*Bob Builder(3111) → [#70](#70) ·" in rm_txt, f"-M shows real replies as anchor links: {rm_txt}"
     assert "*alice(3110) → [#999](#999) ·" in rm_txt and "→ #70 ·" not in rm_txt and "→ #999 ·" not in rm_txt, \
@@ -2362,16 +2363,19 @@ print("PASS sender migration on legacy database (ALTER adds posts.sender_id)")
 # ------------------------------------------------------------------- aliases ----
 from tgdigest import aliases as amod  # noqa: E402
 
-# -- charset & username->alias pins --------------------------------------------------
+# -- charset & own-username-clash pins --------------------------------------------------
 assert amod.valid_alias("subs") and amod.valid_alias("a_b_12") and amod.valid_alias("x" * 40)
 assert not amod.valid_alias("x"), "aliases need at least 2 chars"
 assert not amod.valid_alias("x" * 41), "the 40-char cap is strict"
 assert not amod.valid_alias("Subs") and not amod.valid_alias("foo bar") and not amod.valid_alias("foo-bar")
 assert not amod.valid_alias(None) and not amod.valid_alias(5) and not amod.valid_alias("")
-assert amod.username_alias("News_Ru") == "news_ru", "usernames are case-insensitive; aliases stay lowercase"
-assert amod.username_alias(None) is None and amod.username_alias("") is None
-assert amod.username_alias("bad-name") is None, "unexpected shapes are refused, never mangled"
-print("PASS alias charset: [a-z0-9_] 2–40 enforced; username->alias sanitization refuses garbage")
+# the ONE dedicated clash message (v0.39): a token equal to its own channel's @username is refused by
+# every enforcing surface through this single builder — never the generic pool-holder wording
+assert amod.alias_username_clash("news_ru", "News_Ru") == (
+    "alias 'news_ru' must differ from the channel's @News_Ru — usernames are addressed with the "
+    "@ prefix (`-c @News_Ru`); pick a different user-chosen token"
+), "clash message is one shared pure-string builder; nothing is generated or adopted anymore"
+print("PASS alias charset: [a-z0-9_] 2–40 enforced; own-username clash has its one dedicated message")
 
 # -- manual-alias regime: legacy migration wipe + topic_subs store -------------------------
 legacy_a = Path("legacy_aliases.db")
@@ -2436,11 +2440,20 @@ print("PASS manual-alias migration: generated aliases wiped, username-derived ke
 TG_DUP_U, TG_DUP_A = 5101, 5102
 store.add_channel(TG_DUP_U, "dupname", "Dup Owner")
 store.add_channel(TG_DUP_A, None, "Squatter Group")
-store.set_channel_alias(TG_DUP_A, "dupname")  # legacy squat state — resolution must still prefer the username side
+store.set_channel_alias(TG_DUP_A, "dupname")  # legacy squat state — the token predates mandatory user-chosen ones
 by_id, by_user, by_alias = cli_mod._snapshot(store)
-assert int(cli_mod._resolve_row("dupname", by_id, by_user, by_alias)["tg_id"]) == TG_DUP_U, "username specs beat alias fallback"
+assert int(cli_mod._resolve_row("@dupname", by_id, by_user, by_alias)["tg_id"]) == TG_DUP_U, \
+    "the @username space reaches the owner only — aliases never answer a prefixed spec"
+assert int(cli_mod._resolve_row("dupname", by_id, by_user, by_alias)["tg_id"]) == TG_DUP_A, \
+    "bare tokens resolve their holder: by_alias wins before any clash error (grandfather mechanics)"
 assert int(cli_mod._resolve_row(str(TG_DUP_A), by_id, by_user, by_alias)["tg_id"]) == TG_DUP_A, "numeric specs keep working bit-for-bit"
 assert cli_mod._resolve_row("nosuchthing", by_id, by_user, by_alias) is None
+# a bare token equal to some stored channel's @username (with no alias squatting it) is refused naming both forms
+try:
+    cli_mod._resolve_row("modetest", by_id, by_user, by_alias)
+    raise AssertionError("a bare username spec must be refused")
+except ConfigError as exc:
+    assert "-c @modetest" in str(exc), exc
 
 # -- fetch never assigns aliases and never touches the LLM (the fill hook is gone) -------
 real_chat_man = dg._chat
@@ -2592,8 +2605,9 @@ disp_start = getattr(fmod, "start_client", None)
 dg._chat = man_boom  # re-arm the boom stub: any LLM call from a download must blow up loudly
 man_calls.clear()
 
-# stored username-less channel with a manually-assigned alias: BOTH fetch and update lines carry it;
-# nothing is ever assigned or announced by the download itself (no `· aliases filled:` segment exists anymore)
+# stored username-less channel with a user-chosen token: numeric openers keep their `id <n> (alias)`
+# decoration while result lines LEAD with the bare token — since v0.39 the alias IS the handle.
+# Nothing is ever assigned or announced by the download itself (no `· aliases filled:` segment exists anymore)
 TG_ID = 5150
 store.add_channel(TG_ID, None, "Nameless Group")
 store.set_channel_alias(TG_ID, "nameless_group")
@@ -2603,12 +2617,12 @@ with contextlib.redirect_stdout(out_df):
     res_disp, fails_disp = asyncio.run(fmod.fetch_all(ForumClient([ForumMsg(1, "hello")]), store, settings, [str(TG_ID)]))
 d_txt = out_df.getvalue()
 assert fails_disp == 0 and len(man_calls) == 0, (fails_disp, man_calls, d_txt)
-assert f"Fetching id {TG_ID} (nameless_group) ..." in d_txt and f"id {TG_ID} (nameless_group): +1 new post(s)" in d_txt, d_txt
+assert f"Fetching id {TG_ID} (nameless_group) ..." in d_txt and "nameless_group: +1 new post(s)" in d_txt, d_txt
 out_du = io.StringIO()
 with contextlib.redirect_stdout(out_du):
     res_dup, fails_dup = asyncio.run(fmod.update_all(ForumClient([ForumMsg(2, "again")]), store, settings, [str(TG_ID)]))
 u_txt = out_du.getvalue()
-assert f"Updating id {TG_ID} (nameless_group) ..." in u_txt and f"id {TG_ID} (nameless_group): +1 new post(s)" in u_txt, u_txt
+assert f"Updating id {TG_ID} (nameless_group) ..." in u_txt and "nameless_group: +1 new post(s)" in u_txt, u_txt
 assert "aliases filled" not in u_txt + d_txt
 
 # @username surfaces stay bit-for-bit: no parens even when the channel has no stored alias —
@@ -2649,20 +2663,21 @@ store.remove_channel(TG_TF)   # cascade the fixture sub away; later listings see
 out_dr = io.StringIO()
 with contextlib.redirect_stdout(out_dr):
     rc_dr = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", str(TG_ID)])
-assert rc_dr == 0 and f"Removed tg{TG_ID} (nameless_group)" in out_dr.getvalue(), out_dr.getvalue()
+assert rc_dr == 0 and "Removed nameless_group (" in out_dr.getvalue(), out_dr.getvalue()
 
 fmod.resolve_channel = disp_resolve
 dg._chat = real_chat_man
 if disp_start is not None:
     fmod.start_client = disp_start
-print("PASS alias surface: stored aliases decorate fetch/update/remove lines and lead view headers;"
+print("PASS alias surface: stored aliases lead fetch/update result lines, removal confirmations and view headers;"
       " downloads assign nothing (zero LLM calls, no `aliases filled` segment); @username surfaces unchanged")
 
 # ------------------------------------------------ telegram subscribe (manual aliases) ----
 # The phase-3 add path: one entity per invocation, user-chosen token validated against the whole
 # namespace pool BEFORE any network work, first window import with exact rollback on failure.
-# Re-registration of an enrolled entity is a report — zero network; at most it repairs a missing
-# canonical (username) token. Shared `store`, fresh 61xx ids so nothing collides with earlier pins.
+# Re-registration of an enrolled entity is a pure report — zero network, zero writes; tokens are never
+# generated or adopted and must DIFFER from the channel's own @username (v0.39). Shared `store`, fresh
+# 61xx ids so nothing collides with earlier pins.
 
 
 class FailClient(FakeClient):
@@ -2797,7 +2812,8 @@ try:
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "subnews", "-a", "othertok"])
     assert rc == 2 and "already subscribed as 'subnews'" in err_mis.getvalue(), (rc, err_mis.getvalue())
 
-    # -- username'd add: canonical token wins; matching -a accepted --------------------------
+    # -- username'd add with an explicit -a DIFFERING from its @username: accepted — mandatory user-chosen ----
+    # tokens must differ from the handle, and nothing is derived anywhere anymore (canonical adoption died in v0.39) ---
     TG_SUBU = 6102
     fake_resolve_u = make_fake_resolve(TG_SUBU, username="LiveUser", title=None)
     fmod.resolve_channel = fake_resolve_u
@@ -2808,16 +2824,39 @@ try:
 
     fmod.start_client = fake_start_live  # disarm boom: resolution legitimately needs a client here
 
-    # the canonical-form rule is enforced in the fetch layer after resolution: a mismatching -a
-    # stays a clean rc-2 (ConfigError propagates through main) and stores NOTHING
-    err_canon = io.StringIO()
-    with contextlib.redirect_stderr(err_canon):
-        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@liveuserish", "-a", "wrongtok"])
-    assert rc == 2 and "`-a liveuser`" in err_canon.getvalue(), (rc, err_canon.getvalue())
-    assert not any(r["tg_id"] == TG_SUBU for r in store.list_channels()), "failed canonical check must store nothing"
+    out_l = io.StringIO()
+    with contextlib.redirect_stdout(out_l):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@liveuserish", "-a", "livefan"])
+    assert rc == 0 and store.channel_alias(TG_SUBU) == "livefan" and store.channel_whole(TG_SUBU) == 1, \
+        (rc, out_l.getvalue(), store.channel_alias(TG_SUBU))
+    assert "alias livefan" in out_l.getvalue(), out_l.getvalue()
 
-    # -- silent canonical adoption: a brand-new username'd channel with NO -a adopts its lowercased ----
-    # username right after live resolution — deterministic rule, never generated (the v0.38 fix path) ---
+    # -- the stored token IS the view handle now: a row carrying BOTH username and alias leads with it ----
+    out_lv = io.StringIO()
+    with contextlib.redirect_stdout(out_lv):
+        rc_lv = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "livefan"])
+    assert rc_lv == 0 and out_lv.getvalue().startswith("livefan"), out_lv.getvalue()
+    assert "@LiveUser" not in out_lv.getvalue(), "the user-chosen token leads; @username is only a fallback label"
+
+    # -- explicit -a equal to the channel's OWN @username on a brand-new row: refused post-resolution (where ----
+    # its username-ness is first known), clean rc-2, NOTHING stored by construction ------------------------------
+    TG_SUBE = 6109
+    fmod.resolve_channel = make_fake_resolve(TG_SUBE, username="ClashUser", title=None)
+    err_clash = io.StringIO()
+    with contextlib.redirect_stderr(err_clash):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@clashuserish", "-a", "clashuser"])
+    assert rc == 2 and "must differ from the channel's @ClashUser" in err_clash.getvalue(), (rc, err_clash.getvalue())
+    assert not any(r["tg_id"] == TG_SUBE for r in store.list_channels()), "a clashed token must store nothing"
+
+    # -- the same equality on a STORED row is caught locally at zero network (boom stays armed) ------------------
+    fmod.start_client = boom_start
+    err_clash2 = io.StringIO()
+    with contextlib.redirect_stderr(err_clash2):
+        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "livefan", "-a", "liveuser"])
+    assert rc == 2 and "must differ from the channel's @LiveUser" in err_clash2.getvalue(), (rc, err_clash2.getvalue())
+    assert store.channel_alias(TG_SUBU) == "livefan", "the refused assignment must not touch the row"
+
+    # -- omitted -a on a brand-new username'd channel: the PROMPT loop rejects equality inside itself -------------
     TG_SUBN = 6107
     fmod.resolve_channel = make_fake_resolve(TG_SUBN, username="AdoptedUser", title=None)
     fc_ad = FakeClient([FakeMsg(51)])
@@ -2826,19 +2865,15 @@ try:
         return fc_ad
 
     fmod.start_client = fake_start_adopt
+    _stdin_responses[:] = ["adopteduser", "pickme"]   # equal to the @username -> re-asked -> accepted
+    err_ad = io.StringIO()
     out_ad = io.StringIO()
-    with contextlib.redirect_stdout(out_ad):
+    with contextlib.redirect_stdout(out_ad), contextlib.redirect_stderr(err_ad):
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@adoptish"])
-    assert rc == 0, (rc, out_ad.getvalue())
-    assert store.channel_alias(TG_SUBN) == "adopteduser" and store.channel_whole(TG_SUBN) == 1
-    assert "adopting `adopteduser`" in out_ad.getvalue() and "alias adopteduser" in out_ad.getvalue(), out_ad.getvalue()
-    fmod.resolve_channel = fake_resolve_u   # hand BOTH stubs back to the pins below
-    fmod.start_client = fake_start_live
-
-    out_l = io.StringIO()
-    with contextlib.redirect_stdout(out_l):
-        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@liveuserish", "-a", "liveuser"])
-    assert rc == 0 and store.channel_alias(TG_SUBU) == "liveuser", (rc, out_l.getvalue(), store.channel_alias(TG_SUBU))
+    assert rc == 0, (rc, out_ad.getvalue(), err_ad.getvalue())
+    assert store.channel_alias(TG_SUBN) == "pickme" and store.channel_whole(TG_SUBN) == 1
+    assert "must differ from the channel's @AdoptedUser" in err_ad.getvalue(), err_ad.getvalue()
+    assert err_ad.getvalue().count("try again") == 1, err_ad.getvalue()   # exactly one re-ask narrated
     # whole-scope row without a stored token: subscribe assigns one (legacy rows can look like this)
     store.add_channel(6103, None, "Repair Me")
     fmod.resolve_channel = make_fake_resolve(6103, username=None, title="Repair Me")
@@ -2962,11 +2997,12 @@ with contextlib.redirect_stdout(out_al):
 assert rc == 0 and "subnews" in out_al.getvalue(), (rc, out_al.getvalue())
 assert "subtopicone" in out_al.getvalue() and "#71" in out_al.getvalue(), out_al.getvalue()
 
-print("PASS telegram subscribe: one-entity guard, pool/shape validation before any network, canonical username rule,"
-      " optional -a (silent canonical adoption post-resolution for username'd channels; stdin prompt loops that"
-      " re-ask on shape/collision naming the holder; EOF degrades to rc-2 with zero writes), first-window import"
-      " kwargs (incl. reply_to anchor), shell creation for topic adds, exact rollback on failure,"
-      " zero-network re-registration reports + canonical repair")
+print("PASS telegram subscribe: one-entity guard, pool/shape validation before any network, mandatory-token rule"
+      " (a token must DIFFER from the channel's own @username — locally for stored rows, post-resolution inside"
+      " fetch.subscribe_channel for brand-new ones), optional -a (stdin prompt loops that re-ask on"
+      " shape/own-username/collision problems naming the holder; EOF degrades to rc-2 with zero writes),"
+      " first-window import kwargs (incl. reply_to anchor), shell creation for topic adds, exact rollback on"
+      " failure, zero-network pure-report re-registration")
 # --------------------------------------------------- 2ch board storage ----
 # Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —
 # the api2ch fetch layer lands on top in a later commit. Isolated scratch DBs keep every count exact,
@@ -4781,7 +4817,7 @@ with contextlib.redirect_stdout(out_dryt), contextlib.redirect_stderr(err_dryt):
                             "--remove", "drychan", "--dry-run"])
 dt_txt = out_dryt.getvalue()
 assert rc_dryt == 0 and err_dryt.getvalue() == "", (rc_dryt, dt_txt[:300])
-assert "Would remove tg7401 (drychan) (1 post(s))" in dt_txt and "Dry run — nothing removed" in dt_txt, dt_txt
+assert "Would remove drychan (1 post(s))" in dt_txt and "Dry run — nothing removed" in dt_txt, dt_txt
 rows_t = {int(r["tg_id"]): r for r in dstore.list_channels()}
 assert TG_D1 in rows_t and int(rows_t[TG_D1]["post_count"]) == 1, f"dry run must delete nothing: {rows_t}"
 
@@ -4823,7 +4859,7 @@ assert dstore.board_posts(bd_did) == [], "posts must really cascade after the re
 out_rm2 = io.StringIO()
 with contextlib.redirect_stdout(out_rm2):
     rc_rm2 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--remove", "drychan"])
-assert rc_rm2 == 0 and "Removed tg7401 (drychan) (1 post(s))" in out_rm2.getvalue(), out_rm2.getvalue()
+assert rc_rm2 == 0 and "Removed drychan (1 post(s))" in out_rm2.getvalue(), out_rm2.getvalue()
 dstore.close()
 
 # E) Board provider flag `-p/--provider`: namespace-validated against boards.BOARD_PROVIDERS — the
