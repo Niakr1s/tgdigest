@@ -627,6 +627,17 @@ try:
         assert s_env_wins.telegram.api_id == 999 and s_env_wins.telegram.api_hash == "from-file"
         os.environ.pop("TGDIGEST_API_ID")
 
+        # v0.46: the remaining per-field overrides behave identically — all surface in `tgdigest -h`'s env section
+        os.environ["TGDIGEST_API_HASH"] = "env-hash"
+        os.environ["TGDIGEST_LLM_BASE_URL"] = "http://env-win:1234"
+        os.environ["TGDIGEST_MODEL"] = "env-model"
+        s_env_rest = load_settings("config.toml")
+        assert s_env_rest.telegram.api_hash == "env-hash", "API_HASH env must beat the credentials file"
+        assert s_env_rest.llm.base_url == "http://env-win:1234", "LLM_BASE_URL env must beat [llm].base_url"
+        assert s_env_rest.llm.model == "env-model", "MODEL env must beat [llm].model"
+        for _k in ("TGDIGEST_API_HASH", "TGDIGEST_LLM_BASE_URL", "TGDIGEST_MODEL"):
+            os.environ.pop(_k)
+
         # [telegram].api_id left in the config file → migration error, never a silent fallback
         dep = _cases / "deprecated"
         dep.mkdir(exist_ok=True)
@@ -667,7 +678,7 @@ try:
         assert asyncio.run(create_client(s_sess)) is not None
         assert sess_p.stat().st_mode & 0o777 == 0o600, oct(sess_p.stat().st_mode & 0o777)
 
-        print("PASS config discovery + credentials layout (XDG defaults, precedence, hardening)")
+        print("PASS config discovery + credentials layout (XDG defaults, per-field env precedence — API_ID/HASH/LLM_BASE_URL/MODEL, hardening)")
     finally:
         os.chdir(_cwd_now)
         for _k, _v in _del_env.items():
@@ -5244,6 +5255,19 @@ for _usage_p in (p_alias, *ns_alias.values()):
     _u = _usage_p.format_usage()
     assert "COMMAND" in _u and "{" not in _u, _u
 
+# A3) v0.46 env surface: top-level help renders EVERY TGDIGEST_* override from the single cli._ENV_VARS
+#     table, and a source-scanning drift guard keeps future vars honest — any variable mentioned anywhere in
+#     library code must have exactly one table entry (and every entry must be real). Forget an entry => fails.
+assert "environment variables" in top_txt, top_txt[:300]
+for _name, _desc in cli_mod._ENV_VARS:
+    assert f"  {_name}" in top_txt and _desc in top_txt, (_name, top_txt)
+_env_src = set()
+for _src_p in sorted(Path(cli_mod.__file__).parent.glob("*.py")):
+    _env_src |= set(_re_alias.findall(r"\bTGDIGEST_[A-Z_]+\b", _src_p.read_text()))
+_table_names = {n for n, _ in cli_mod._ENV_VARS}
+assert _env_src == _table_names, \
+    f"env-var drift: undocumented={_env_src - _table_names}, stale-docs={_table_names - _env_src}"
+
 # B) Help wording pins: --last-days reads "ending yesterday"; --config documents the discovery order.
 out_help = io.StringIO()
 try:
@@ -5360,7 +5384,9 @@ except SystemExit as exc:
 print("PASS CLI ergonomics: bare invocations print namespace help (rc 0) while invalid choices stay rc 2;"
       " --config accepted top-level with leaf precedence and documented discovery order; --dry-run previews"
       " both removal surfaces atomically ('Would remove' lines, kind-aware watch identities, storage untouched);"
-      " board -p/--provider is namespace-validated — explicit 2ch byte-identical to the default, unregistered sources rc 2")
+      " board -p/--provider is namespace-validated — explicit 2ch byte-identical to the default, unregistered sources rc 2;"
+      " top-level help carries the env-var reference (every TGDIGEST_* override rendered from one table) with a"
+      " source-scanning drift guard keeping future vars honest")
 
 store.close()
 print("ALL SMOKE TESTS PASSED")

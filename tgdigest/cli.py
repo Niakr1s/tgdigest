@@ -33,6 +33,27 @@ from .periods import LAST_DAYS_CAP, PeriodError, resolve_periods
 # before dispatch: comparisons only ever know one spelling.
 _LEGACY_COMMANDS = {"subscribe": "sub", "subscriptions": "subs"}
 
+# v0.46: every TGDIGEST_* environment override gets EXACTLY ONE entry here, rendered into the top-level
+# help's epilog (`tgdigest -h`). The smoke suite scans library sources for TGDIGEST_* literals and fails on
+# drift — a new env var without an entry (or a stale one) cannot ship silently. Keep descriptions terse:
+# name what config key it beats and any special value semantics inline; precedence is always env > file.
+_ENV_VARS: tuple[tuple[str, str], ...] = (
+    ("TGDIGEST_CONFIG", "config file path — beats ./config.toml and the XDG default"),
+    ("TGDIGEST_FETCH_LIMIT", "window depth for telegram sub/fetch + update's bootstrap; overrides [digest].fetch_limit; 0 = unlimited"),
+    ("TGDIGEST_PROXY", "proxy override for Telegram traffic only — never routed through the LLM server"),
+    ("TGDIGEST_API_ID", "telegram api_id (integer) — overrides the credentials file"),
+    ("TGDIGEST_API_HASH", "telegram api_hash — overrides the credentials file"),
+    ("TGDIGEST_LLM_BASE_URL", "llm server URL — overrides [llm].base_url"),
+    ("TGDIGEST_MODEL", "model name — overrides [llm].model"),
+)
+
+
+def _env_epilog() -> str:
+    """Render the env-var reference for the top-level help (the raw formatter keeps the columns)."""
+    width = max(len(name) for name, _ in _ENV_VARS) + 2
+    rows = "\n".join(f"  {name:<{width}}{desc}" for name, desc in _ENV_VARS)
+    return "environment variables (each overrides its config key for one run):\n" + rows
+
 
 def _add_time_selectors(p: argparse.ArgumentParser) -> None:
     """The shared time-selector surface of every `summarize` leaf (telegram + boards).
@@ -60,6 +81,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="tgdigest",
         description="Download posts from Telegram channels and 2ch boards; summarize them into "
                     "Markdown digests with a local LLM.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,   # the epilog's aligned columns stay aligned
+        epilog=_env_epilog(),
     )
     parser.add_argument("--version", action="version", version=f"tgdigest {__version__}")
     # --config is accepted HERE too (before the command); argparse's shared-namespace semantics give
