@@ -18,7 +18,6 @@ spec scopes a refresh to that ONE forum topic via Telethon's reply_to anchor:
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import re
 import sqlite3
@@ -45,34 +44,27 @@ class FetchResult:
 
 _URL_PREFIXES = ("http://", "https://")
 
-# Topic slot of a `CHANNEL/...` spec: numeric topic id, or an alias token ([a-z0-9_], the same
-# charset aliases are validated with). Anything else is garbage → clean ConfigError.
-_TOPIC_SLOT_RE = re.compile(r"[a-z0-9_]{2,40}")
 
-
-def parse_channel_topic(spec: str) -> tuple[int | str, int | str | None]:
+def parse_channel_topic(spec: str) -> tuple[int | str, int | None]:
     """Split a view/summarize target into (channel_spec, topic_slot).
 
-    Accepts every plain channel form plus `CHANNEL/TOPIC` for forum groups with topics
-    ("subchats"), e.g. `2068969949/10942` or `socksfactory/subscriptions`: the slot is either a
-    numeric topic id (returned as int, unchanged behavior) or an alias token (returned as the
-    lowercase string; callers resolve it to its numeric anchor via the topic_subs store, where
-    `Store.topic_sub_by_alias` finds it — globally unique within the Telegram namespace).
-    t.me links keep their legacy path-stripping behavior — topics are never taken from URLs, so
-    there is no collision with message links. Other garbage in the slot is a clean error.
+    Accepts every plain channel form plus `CHANNEL/TOPIC_ID` for forum groups with topics
+    ("subchats"), e.g. `2068969949/10942`: the slot is a NUMERIC topic id only (returned as int;
+    individually-subscribed topic aliases died with v0.40's topic subscriptions). t.me links keep
+    their legacy path-stripping behavior — topics are never taken from URLs, so there is no
+    collision with message links. Anything else in the slot is a clean error.
     """
     s = str(spec).strip()
     if not s.lower().startswith(_URL_PREFIXES) and "/" in s:
         chan_part, _, topic_part = s.partition("/")
-        tp = topic_part.strip().lower()
-        if not chan_part or (not topic_part.isdigit() and not _TOPIC_SLOT_RE.fullmatch(tp)):
+        tp = topic_part.strip()
+        if not chan_part or not tp.isdigit():
             raise ConfigError(
-                f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID or "
-                f"CHANNEL/TOPIC_ALIAS, where the topic part is a numeric id or an alias of "
-                f"[a-z0-9_] (2–40 chars); `tgdigest telegram subscriptions` lists a stored group's "
-                f"cached topics with their ids"
+                f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID where the topic "
+                f"part is a NUMERIC id; `tgdigest telegram subscriptions` lists a stored group's "
+                f"topics with their ids and enabled/disabled state"
             )
-        return chan_part, int(topic_part) if topic_part.isdigit() else tp
+        return chan_part, int(tp)
     return s, None
 
 
@@ -136,13 +128,6 @@ def _iso_utc(value: dt.datetime | None) -> str:
 def _message_text(msg) -> str:
     # Telethon's .text covers both plain messages and media captions.
     return getattr(msg, "text", None) or ""
-
-
-def _raw_json(msg) -> str | None:
-    try:
-        return json.dumps(msg.to_dict(), default=str, ensure_ascii=False)
-    except Exception:  # noqa: BLE001 — raw payload is best-effort
-        return None
 
 
 class ConnectionFailedError(Exception):
@@ -294,35 +279,15 @@ async def cache_forum_topics(client, entity, store: Store) -> list | None:
     return topics
 
 
-async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[tuple]) -> tuple[int, int]:
-    """Attribute forum-topic membership to the posts just downloaded. No-op for non-forums.
+def _resolve_thread_stamps(store: Store, tg_id: int, items: list[tuple], topic_ids: set[int]) -> list[tuple]:
+    """Pure local reply-chain walk over one batch: [(mid, reply_to, thread_id | None)] per item.
 
-    Resolution is local: a post's thread follows its reply chain up until an ancestor points at
-    a topic id (every message in a topic chains there — verified against live data). Chain links
-    come from this batch first, then from stored rows (reply_to_msg_id/thread_id columns), so
-    incremental catch-ups resolve across runs too. Unresolvable posts stay NULL — the "no topic"
-    bucket that only whole-channel digests include. Returns (topics_cached, posts_stamped).
-    """
-    if not getattr(entity, "forum", False):
-        # Reply links are generic Telegram metadata: record them on every channel (view/summarizer
-        # render `author → #target` for replies). Thread attribution stays forum-only — passing
-        # thread=None is COALESCE-additive, so non-forum posts never gain a topic membership and
-        # the returned stamp count keeps its "posts mapped to a topic" meaning (always 0 here).
-        store.record_thread_info(tg_id, [(int(mid), rep, None) for mid, _d, _t, _r, rep in items])
-        return 0, 0
-
-    topics = await cache_forum_topics(client, entity, store)
-    if topics is None:
-        print(
-            f"warning: id {tg_id} looks like a forum but its topics could not be listed — "
-            f"posts stored without thread stamps",
-            file=sys.stderr,
-        )
-        return 0, 0
-
-    topic_ids = {int(t.id) for t in topics}
-
-    batch_replies = {int(mid): rep for mid, _date, _text, _raw, rep in items if rep is not None}
+    A post's thread follows its reply chain up until an ancestor points at a topic id (every message
+    in a topic chains there — verified against live data). Chain links come from this batch first,
+    then from stored rows (reply_to_msg_id/thread_id columns via `post_links`), so incremental
+    catch-ups resolve across runs too. Unresolvable posts get NULL — the "no topic" bucket that only
+    whole-channel digests include, and never a candidate for disabled-topic filtering."""
+    batch_replies = {int(mid): rep for mid, _date, _text, rep in items if rep is not None}
     # Cross-run fallback: chain links this run did not download itself. Queried lazily (and
     # memoized) so arbitrarily deep chains resolve with as few round-trips to SQLite as possible.
     links: dict[int, tuple[int | None, int | None]] = {}
@@ -364,7 +329,38 @@ async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[t
         memo[reply_to] = result
         return result
 
-    stamps = [(int(mid), rep, thread_of(rep)) for mid, _d, _t, _r, rep in items]
+    return [(int(mid), rep, thread_of(rep)) for mid, _d, _t, rep in items]
+
+
+async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[tuple], *,
+                         topics: list | None = None) -> tuple[int, int]:
+    """Attribute forum-topic membership to the posts just downloaded. No-op for non-forums.
+
+    Uses `_resolve_thread_stamps` — the same resolution the disabled-topic filter runs BEFORE insert;
+    see that helper for the chain-walk contract. `topics` reuses an enumeration the caller already
+    made (the filter resolves one per batch whenever anything is disabled), so a run never pays for
+    two listings; None — the hot path with nothing disabled — enumerates here as before. Returns
+    (topics_cached, posts_stamped).
+    """
+    if not getattr(entity, "forum", False):
+        # Reply links are generic Telegram metadata: record them on every channel (view/summarizer
+        # render `author → #target` for replies). Thread attribution stays forum-only — passing
+        # thread=None is COALESCE-additive, so non-forum posts never gain a topic membership and
+        # the returned stamp count keeps its "posts mapped to a topic" meaning (always 0 here).
+        store.record_thread_info(tg_id, [(int(mid), rep, None) for mid, _d, _t, rep in items])
+        return 0, 0
+
+    if topics is None:
+        topics = await cache_forum_topics(client, entity, store)
+        if topics is None:
+            print(
+                f"warning: id {tg_id} looks like a forum but its topics could not be listed — "
+                f"posts stored without thread stamps",
+                file=sys.stderr,
+            )
+            return 0, 0
+
+    stamps = _resolve_thread_stamps(store, tg_id, items, {int(t.id) for t in topics})
     stamped = store.record_thread_info(tg_id, stamps)
     return len(topics), stamped
 
@@ -374,17 +370,20 @@ async def _resolve_senders(client, store: Store, sender_ids, evidence=None) -> i
 
     Only ids missing from the users cache are queried (GetUsers takes <=200 peers per call), so
     repeat fetches of a group cost zero extra RPCs. Cached rows are never refreshed — accepted
-    staleness keeps attribution cheap forever. Two best-effort layers keep one bad id from
-    poisoning a batch:
+    staleness keeps attribution cheap forever. The caller passes USER-peer ids only: channel/chat-form
+    sender ids arrive in negative external form and are filtered out before this runs — querying them
+    would fail structurally on every fetch and warn forever. Two best-effort layers keep one bad id
+    from poisoning a batch:
 
     A) element isolation — Telethon resolves every id locally BEFORE the RPC goes out, so a single
        structurally dead id aborts its whole chunk; a failing chunk is retried per element instead,
-       healthy siblings still cache and only true failures stay unresolved.
-    B) post_author seeding — ids GetUsers cannot reach but whose messages carry Telegram's own
-       display-name snapshot (raw_json `post_author`, mined fresh or from stored rows by the caller)
-       are seeded from that evidence rather than left rendering unknown(<id>); RPC identities always
-       win and seeds never touch cached rows. Snapshot staleness is accepted, same philosophy as
-       cached renames/deletions.
+       healthy siblings still cache and only true failures stay unresolved. Structural cast errors
+       (TypeError/ValueError from a malformed id) are terminal silent skips — they can never succeed
+       on retry, so they warn nowhere.
+    B) post_author seeding — ids GetUsers cannot reach but whose fresh download carries Telegram's own
+       display-name snapshot (`post_author`) are seeded from that evidence rather than left rendering
+       unknown(<id>); RPC identities always win and seeds never touch cached rows. Snapshot staleness
+       is accepted, same philosophy as cached renames/deletions.
 
     Warnings name only ids left with neither a resolution nor metadata; everything else retries on
     later fetches per rule 14's cache-once contract."""
@@ -423,6 +422,8 @@ async def _resolve_senders(client, store: Store, sender_ids, evidence=None) -> i
         try:
             absorb(await client(GetUsersRequest(id=[sid])))
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, (TypeError, ValueError)):
+                continue   # structural cast failure — terminal silent skip, never a warn-retry loop
             stuck.append((sid, str(exc)))
 
     if evidence:   # B: metadata seeds for anything still uncached — RPC identities (resolved) win above
@@ -448,13 +449,22 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
 
     `reply_to` scopes the download to ONE forum topic (Telethon's own reply-to anchor — the same
     id posts carry as thread_id); it is only passed when set, so whole-channel calls keep their
-    exact iter_messages kwargs shape."""
-    items: list[tuple[int, str, str, str | None, int | None]] = []
-    # Poster peer ids kept parallel to items rather than a 6th tuple slot, so the forum-stamping
-    # code stays untouched; messages without a sender simply have no entry here.
+    exact iter_messages kwargs shape.
+
+    v0.40 never-store filter: when the channel has DISABLED topics, thread attribution resolves per
+    batch BEFORE insert and items stamped into a disabled topic are skipped entirely — they never
+    reach SQLite, so view/digest cannot see them by construction. Unresolvable chains (and failed
+    listings) default to stored/enabled — no silent data loss; with nothing disabled this whole
+    branch is skipped and the hot path stays exactly as before."""
+    raw_items: list[tuple[int, str, str, int | None]] = []   # (mid, date_iso, text, reply_to)
+    # Poster peer ids kept parallel to items rather than a 5th tuple slot; messages without a sender
+    # simply have no entry here. Normalized internal form for stamping — the RAW sign is recorded
+    # alongside because it classifies: negative (external -100…/chat) senders are channel/chat peers
+    # and must never be queried as user ids.
     sender_of: dict[int, int] = {}
-    # Rule 14 B evidence: post_author display-name snapshots keyed by normalized sender id — this
-    # download's fresh captures first, stored-row backfill below heals older unresolved senders.
+    nonuser_senders: set[int] = set()                        # normalized ids that arrived in external form
+    # post_author display-name snapshots keyed by normalized sender id — fresh captures of THIS
+    # download only (the stored-row raw_json backfill died with the column in v0.40).
     evidence: dict[int, str] = {}
     # Telethon compares message ids against min_id locally and does NOT accept None;
     # 0 is its "no lower bound" sentinel (message ids start at 1). limit=None means
@@ -467,41 +477,52 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
         if getattr(msg, "id", None) is None:  # defensive: skip non-message items
             continue
         mid = int(msg.id)
-        items.append((
+        raw_items.append((
             mid,
             _iso_utc(getattr(msg, "date", None)),
             _message_text(msg),
-            _raw_json(msg),
             getattr(msg, "reply_to_msg_id", None) or None,  # forum reply-chain link (or general chat: NULL)
         ))
         sid = getattr(msg, "sender_id", None) or None  # 0/absent → no attribution possible
         if sid is not None:
             pid = _sender_peer_id(int(sid))
             sender_of[mid] = pid
-            pa = getattr(msg, "post_author", None)   # Telethon's own display name for signed channel posts
+            if int(sid) < 0:
+                nonuser_senders.add(pid)   # channel/chat-form peer — stamped, never queried as a user
+            pa = getattr(msg, "post_author", None)   # Telethon's own display name for signed posts
             if pa and pid != tg_id:   # the host chat renders from channels anyway — never seed it into users
                 evidence[pid] = str(pa)
 
-    items.sort(key=lambda t: t[0])
-    new = store.insert_posts(tg_id, [(mid, date_iso, text, raw) for mid, date_iso, text, raw, _rep in items]) if items else 0
-    topics_cached, stamped = await _stamp_threads(client, entity, store, tg_id, items) if items else (0, 0)
-    # Rule 14 B backfill: heal stored-but-uncached senders from their raw_json post_author metadata —
-    # ANY later fetch of the channel qualifies, no window big enough to re-download them required.
-    # Self-emptying (Store.sender_evidence excludes cached ids); fresh captures win over old snapshots.
-    for sid, name in store.sender_evidence(tg_id).items():
-        if sid != tg_id:
-            evidence.setdefault(sid, name)
+    raw_items.sort(key=lambda t: t[0])
+
+    # Never-store filter (see docstring). One enumeration serves both this pass and _stamp_threads.
+    disabled = store.disabled_topic_ids(tg_id) if raw_items else set()
+    topics_enum: list | None = None
+    kept_mids = {it[0] for it in raw_items}
+    if disabled and getattr(entity, "forum", False):
+        topics_enum = await cache_forum_topics(client, entity, store)   # None ⇒ listing failed — keep everything
+        if topics_enum is not None:
+            stamps = _resolve_thread_stamps(store, tg_id, raw_items, {int(t.id) for t in topics_enum})
+            kept_mids = {it[0] for it, (_m, _r, th) in zip(raw_items, stamps) if th is None or th not in disabled}
+
+    items = [it for it in raw_items if it[0] in kept_mids]
+    new = store.insert_posts(tg_id, [(mid, date_iso, text) for mid, date_iso, text, _rep in items]) if items else 0
+    topics_cached, stamped = (await _stamp_threads(client, entity, store, tg_id, items, topics=topics_enum)) \
+        if items else (len(topics_enum or []), 0)
+
     senders_cached = 0
-    if sender_of or evidence:
-        # Stamp every downloaded message — including rows stored by earlier runs (heals NULL
-        # senders on window re-fetch) — then resolve names only for ids never seen before.
-        if sender_of:
-            store.record_senders(tg_id, list(sender_of.items()))
-        # The host chat's own id is excluded: broadcast-channel posts (and anonymous-admin forum
-        # posts) are authored by the channel itself. GetUsers cannot fetch channel peers at all,
-        # and its identity already lives in the channels table — renderers inject it from there.
-        senders_cached = await _resolve_senders(
-            client, store, (set(sender_of.values()) | set(evidence)) - {tg_id}, evidence)
+    live_senders = {mid: pid for mid, pid in sender_of.items() if mid in kept_mids}
+    if live_senders:
+        # Stamp every stored message — including rows written by earlier runs (heals NULL senders on
+        # window re-fetch) — then resolve names only for ids never seen before.
+        store.record_senders(tg_id, list(live_senders.items()))
+        # GetUsers reaches USER peers only: channel/chat-form sender ids are stamped above but never
+        # queried (asking fails structurally forever and warns forever), and the host chat's own id
+        # is excluded too — broadcast posts are authored by the channel itself, whose identity lives
+        # in the channels table. post_author seeds still cover everyone else evidence knows about.
+        candidates = ((set(live_senders.values()) - nonuser_senders) | (set(evidence) - nonuser_senders)) - {tg_id}
+        if candidates or evidence:
+            senders_cached = await _resolve_senders(client, store, candidates, evidence)
     # Record fetch time even when nothing new arrived — summarize() uses this to
     # decide whether a channel's data can be trusted for a past period.
     store.touch_fetched(tg_id, _iso_utc(dt.datetime.now(dt.timezone.utc)))
@@ -567,10 +588,10 @@ class SubscribeResult:
     username: str | None
     title: str | None
     alias: str                  # the stored spec token — always user-chosen (never generated or adopted, rule 15)
-    topic_id: int | None = None  # set for topic subscriptions; None for whole-channel ones
     new_posts: int = 0
     forum_topics: int = 0       # topics cached during this run's import (0 for non-forums)
     thread_stamped: int = 0     # posts mapped to a topic during this run
+    disabled_topics: int = 0    # topics the user disabled at registration — their posts were never imported
 
 
 def _import_limit(settings: Settings) -> int | None:
@@ -582,7 +603,8 @@ def _import_limit(settings: Settings) -> int | None:
 
 async def subscribe_channel(client, store: Store, settings: Settings, spec: int | str, *,
                             alias: str | None = None,
-                            alias_prompt: Callable[[str | None], str] | None = None) -> SubscribeResult:
+                            alias_prompt: Callable[[str | None], str] | None = None,
+                            disable_prompt: Callable[[list], set[int]] | None = None) -> SubscribeResult:
     """Register a whole-channel subscription and run its first window import.
 
     An explicit `alias` has already been validated by the caller for shape + namespace pool before any
@@ -593,11 +615,21 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     supplied, `alias_prompt` — called with the resolved username so the caller can reject equality
     inside its loop, e.g. the CLI's interactive stdin prompt — supplies a user-chosen token at exactly
     that moment; with neither decider this raises cleanly: nothing is ever generated or adopted.
-    Storage happens only after the decision, and ANY import failure rolls the row back to its exact
-    pre-call state (a created row is removed; an existing shell/legacy row gets its previous
-    whole-channel enrollment and alias restored), keeping `subscribe` fully retryable — same contract
-    as board series subscribe. ConfigErrors (resolution failures, username clashes, missing decision
-    inputs) raise before the first write: nothing stored by construction."""
+
+    v0.40 topic scoping happens HERE, at registration time and BEFORE any write: on a forum channel
+    its topics are listed live (raw enumeration — nothing cached yet) and `disable_prompt` decides
+    which ones stay out of scope; the chosen ids are stored as disabled_topics rows next to the
+    enrollment, so the download filter below never stores their posts at all. A garbage answer raises
+    ConfigError before the first write (retryable with zero residue); a listing failure simply skips
+    the prompt — every topic starts enabled and import-time stamping warns honestly if topics still
+    cannot be listed. Non-forum channels skip both.
+
+    Storage happens only after the decisions, and ANY import failure rolls the row back to its exact
+    pre-call state (a created row is removed — cascading any disabled-topic rows with it; an existing
+    legacy row gets its previous whole-channel enrollment, alias and disable list restored), keeping
+    `subscribe` fully retryable — same contract as board series subscribe. ConfigErrors (resolution
+    failures, username clashes, missing decision inputs) raise before the first write: nothing stored
+    by construction."""
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
     username = getattr(entity, "username", None)
@@ -618,10 +650,18 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
                 "(user-chosen, [a-z0-9_], 2–40 chars; it must differ from the channel's @username)"
             )
         alias = str(alias_prompt(username))
+    disabled_ids: list[int] = []
+    if disable_prompt is not None and getattr(entity, "forum", False):
+        topics = await enumerate_forum_topics(client, entity)   # raw listing — no cache writes before enrollment
+        if topics:
+            picked = {int(t) for t in (disable_prompt(topics) or ())}
+            known = {int(t.id) for t in topics}
+            disabled_ids = sorted(picked & known)   # unknown ids simply cannot name a real topic
+    prior_disabled = store.disabled_topic_ids(tg_id) if disable_prompt is not None else set()
     assigned_new_alias = False
     try:
         store.add_channel(tg_id, username, title, whole=True)  # metadata upsert (never touches alias/whole of existing rows)
-        store.set_channel_whole(tg_id, True)                    # a topic-only shell enrolls into whole-channel scope here
+        store.set_channel_whole(tg_id, True)                    # legacy rows re-enroll into whole-channel scope here
         want = alias                                            # the user's token — nothing is adopted or generated
         if prior_alias != want:
             try:
@@ -632,6 +672,7 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
                     "held by another entity; pick a different one"
                 ) from exc
             assigned_new_alias = True
+        store.set_disabled_topics(tg_id, disabled_ids)          # absence of a row means ENABLED (atomic replace)
         limit = _import_limit(settings)
         new, topics_cached, stamped, _senders = await _download_newer(
             client, entity, store, tg_id, min_id=None, limit=limit,
@@ -639,51 +680,15 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     except Exception:
         # Roll back to the exact pre-call state so a retry starts from scratch (rule-8 window semantics).
         if prior_whole is None:
-            store.remove_channel(tg_id)  # row created by this call — cascade-safe
+            store.remove_channel(tg_id)  # row created by this call — cascade-safe (posts/topics/disabled_topics with it)
         else:
             store.set_channel_whole(tg_id, bool(prior_whole))
             if assigned_new_alias:
                 store.set_channel_alias(tg_id, prior_alias)
+            store.set_disabled_topics(tg_id, sorted(prior_disabled))
         raise
     return SubscribeResult(tg_id=tg_id, username=username, title=title, alias=want, new_posts=new,
-                           forum_topics=topics_cached, thread_stamped=stamped)
-
-
-async def subscribe_topic(client, store: Store, settings: Settings, chan_spec: int | str, topic_id: int, *, alias: str) -> SubscribeResult:
-    """Subscribe ONE forum topic individually and import its first window.
-
-    When the parent channel is not stored yet, a metadata-only SHELL row is created (whole-channel
-    scope OFF — it contributes only this subscription until `subscribe -c` enrolls it whole). The
-    registration precedes the import so failure rollback is exact: the subscription row is removed,
-    and a shell created by this very call is removed with it (FK cascade), leaving nothing behind —
-    retryable by construction, like board watch adds. A topic that isn't a forum / doesn't exist
-    surfaces as the RPC error from the anchored download; everything rolls back."""
-    entity = await resolve_channel(client, chan_spec)
-    tg_id = int(entity.id)
-    username = getattr(entity, "username", None)
-    title = getattr(entity, "title", None)
-    if store.topic_sub(tg_id, topic_id) is not None:  # defensive; the CLI pre-checks for a zero-network report
-        raise ConfigError(f"topic #{topic_id} of this channel is already subscribed")
-    shell_created = store.channel_whole(tg_id) is None
-    try:
-        if shell_created:
-            store.add_channel(tg_id, username, title, whole=False)  # metadata-only shell
-        try:
-            store.add_topic_sub(tg_id, topic_id, alias)
-        except sqlite3.IntegrityError as exc:  # UNIQUE(alias)/PK backstop — CLI validation makes this a race, not the norm
-            raise ConfigError(f"topic subscription could not be stored ({exc})") from exc
-        limit = _import_limit(settings)
-        new, topics_cached, stamped, _senders = await _download_newer(
-            client, entity, store, tg_id, min_id=None, limit=limit, reply_to=topic_id,
-        )
-    except Exception:
-        if shell_created:
-            store.remove_channel(tg_id)  # cascade removes the subscription row just added
-        else:
-            store.remove_topic_sub(tg_id, topic_id)
-        raise
-    return SubscribeResult(tg_id=tg_id, username=username, title=title, alias=alias, topic_id=topic_id,
-                           new_posts=new, forum_topics=topics_cached, thread_stamped=stamped)
+                           forum_topics=topics_cached, thread_stamped=stamped, disabled_topics=len(disabled_ids))
 
 
 async def _run_targets(client, store: Store, settings: Settings, tasks, worker, verb: str):

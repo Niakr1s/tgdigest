@@ -424,9 +424,9 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
     collide in the shared out/ tree. All parts resolve from DB state at call time:
 
     - channel part: the stored alias when present, else bare username / `tg<id>` fallback;
-    - topic part: an individually-subscribed forum topic (a row in topic_subs) writes under its
-      OWN name — `telegram_<topic_alias>_<period>.md`, no infix at all. Any other
-      topic scope keeps the `_t<topic_id>` infix so two topics of one channel never collide.
+    - topic part: a forum-topic scope keeps the `_t<topic_id>` infix so two topics of one channel
+      never collide (individually-subscribed topic aliases died with v0.40 — every topic digest is
+      anchored to its channel).
 
     Daily digests live in a per-period subdirectory of out/ — `out/<period.label>/<name>.md`;
     split-mode labels are plain dates, so that reads as one folder per day. Filenames keep the
@@ -440,11 +440,7 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
     base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
     suffix = "merged" if merged else period.label
     if thread_id is not None:
-        sub = store.topic_sub(tg_id, thread_id)
-        if sub is not None:  # subscribed topic: its own alias IS the filename token
-            name = f"telegram_{sub['alias']}_{suffix}.md"
-        else:
-            name = f"telegram_{base}_t{thread_id}_{suffix}.md"
+        name = f"telegram_{base}_t{thread_id}_{suffix}.md"
     else:
         name = f"telegram_{base}_{suffix}.md"
     directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
@@ -466,15 +462,12 @@ def summarize_channel(
     """Write a Markdown digest of one channel's posts within `period`.
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
-    "general" posts stay out). If the topic is individually subscribed (a topic_subs row), its
-    file carries the topic alias as its OWN name — `telegram_<topic_alias>_<period>.md`; otherwise the
-    channel-anchored `_t<topic_id>` infix keeps two topics of one channel from colliding. Message
-    ids are unique group-wide, so bare citation refs (`(#123)`) locate entries inside topic
-    digests too.
+    "general" posts stay out); its file carries the channel-anchored `_t<topic_id>` infix so two
+    topics of one channel never collide. Message ids are unique group-wide, so bare citation refs
+    (`(#123)`) locate entries inside topic digests too.
 
     The file name follows the alias contract under the `telegram_` provider prefix:
-    `telegram_<channel_alias>_<period>.md` (or the subscribed
-    topic's own `telegram_<topic_alias>_<period>.md`), where the channel part falls back to bare
+    `telegram_<channel_alias>_<period>.md`, where the channel part falls back to bare
     username/tg<id> when it has no stored alias — resolved from DB state at write time.
 
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt

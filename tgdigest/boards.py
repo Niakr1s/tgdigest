@@ -34,7 +34,6 @@ the anonymous read API, so `login` has no board counterpart.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import re
 import sqlite3
 import sys
@@ -198,25 +197,21 @@ def _summary_meta(summary) -> tuple[str, str]:
     return subject, created
 
 
-def _post_items(posts, expected_owner: int) -> list[tuple[int, int, str, str, str | None]]:
+def _post_items(posts, expected_owner: int) -> list[tuple[int, int, str, str]]:
     """Shape api2ch Post objects into board_posts insert tuples for ONE numbered thread.
 
     Attribution is uniform across both fetch paths: a post contributes only when its parent_id —
     the owning thread number (opener: its own num; reply: the root it belongs to) — equals
     `expected_owner`, so full-thread fetches and after-polls that leaked beyond their scope store
     exactly the queried thread's posts. text is the plain body ('' for file-only posts: stored and
-    counted, never prompted — rule 7's board analog); raw_json keeps a best-effort model dump like
-    Telegram's _raw_json (None when serialization fails).
+    counted, never prompted — rule 7's board analog). The raw payload column died with v0.40 — it
+    duplicated what these structured columns already keep.
     """
-    items: list[tuple[int, int, str, str, str | None]] = []
+    items: list[tuple[int, int, str, str]] = []
     for p in posts or []:
         if int(p.parent_id) != expected_owner:  # defensive attribution; foreign/stray posts skipped
             continue
-        try:
-            raw = json.dumps(p.model_dump(mode="json"), default=str, ensure_ascii=False)
-        except Exception:  # noqa: BLE001 — raw payload is best-effort
-            raw = None
-        items.append((expected_owner, int(p.num), _iso_utc(p.timestamp), p.body_text or "", raw))
+        items.append((expected_owner, int(p.num), _iso_utc(p.timestamp), p.body_text or ""))
     return items
 
 
