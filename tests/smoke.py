@@ -1084,20 +1084,38 @@ try:
         assert "telegram fetch -c" in str(exc), str(exc)
     assert not any(r["tg_id"] == TG8 for r in store.list_channels()), "failed update must not add a channel row"
 
-    # stored-but-POSTLESS channel (the manifest-import case): full uncapped backfill from the empty bookmark,
-    # NOT an error — boards' watermark-less top-up parity (v0.43.1). 4 messages > fetch_limit of 3 proves no cap.
+    # stored-but-POSTLESS channel (the manifest-import case): WINDOW bootstrap — newest fetch_limit posts
+    # (rule 8's named empty-state exception, v0.44.0), narrated on stdout; later passes are ordinary uncapped catch-up.
     TG_BF = 7513
     store.add_channel(TG_BF, "freshimport", None)
     fmod.resolve_channel = make_fake_resolve(TG_BF, username="freshimport")
     fc9 = FakeClient([FakeMsg(1), FakeMsg(2), FakeMsg(3), FakeMsg(4)])
-    res9 = asyncio.run(fmod.update_channel(fc9, store, s_lim3, "freshimport"))
-    assert fc9.calls == [{"min_id": 0, "limit": None}], f"empty-bookmark backfill must be uncapped from zero: {fc9.calls}"
+    out_bf = io.StringIO()
+    with contextlib.redirect_stdout(out_bf):
+        res9 = asyncio.run(fmod.update_channel(fc9, store, s_lim3, "freshimport"))
+    bf_note = out_bf.getvalue()
+    assert fc9.calls == [{"min_id": 0, "limit": 3}], f"empty-bookmark bootstrap must be window-shaped at fetch_limit: {fc9.calls}"
     assert res9.new_posts == 4 and store.max_message_id(TG_BF) == 4
-    # the next pass is an ordinary catch-up off the new bookmark — never re-imports, never capped
+    assert "window bootstrap" in bf_note and "fetch_limit" in bf_note, f"bootstrap must narrate itself on stdout: {bf_note!r}"
+    # the next pass is an ordinary catch-up off the new bookmark — never re-bootstraps, never capped
     fc9b = FakeClient([FakeMsg(5)])
-    res9b = asyncio.run(fmod.update_channel(fc9b, store, s_lim3, "freshimport"))
-    assert fc9b.calls == [{"min_id": 4, "limit": None}], f"post-backfill catch-up kwargs: {fc9b.calls}"
-    assert res9b.new_posts == 1
+    out_bf2 = io.StringIO()
+    with contextlib.redirect_stdout(out_bf2):
+        res9b = asyncio.run(fmod.update_channel(fc9b, store, s_lim3, "freshimport"))
+    assert fc9b.calls == [{"min_id": 4, "limit": None}], f"post-bootstrap catch-up kwargs: {fc9b.calls}"
+    assert res9b.new_posts == 1 and "window bootstrap" not in out_bf2.getvalue(), (res9b.new_posts, out_bf2.getvalue())
+
+    # fetch_limit = 0 => the bootstrap becomes an UNLIMITED window (full history on demand)
+    TG_BF0 = 7514
+    store.add_channel(TG_BF0, "zerolimit", None)
+    fmod.resolve_channel = make_fake_resolve(TG_BF0, username="zerolimit")
+    fc9z = FakeClient([FakeMsg(1), FakeMsg(2)])
+    out_bf0 = io.StringIO()
+    s_lim0 = dc_replace(settings, digest=dc_replace(settings.digest, fetch_limit=0))
+    with contextlib.redirect_stdout(out_bf0):
+        asyncio.run(fmod.update_channel(fc9z, store, s_lim0, "zerolimit"))
+    assert fc9z.calls == [{"min_id": 0, "limit": None}], f"fetch_limit=0 bootstrap must be uncapped: {fc9z.calls}"
+    assert "unlimited window" in out_bf0.getvalue(), out_bf0.getvalue()
 
     # the topic-anchored guard STAYS (rule 8): a stored channel whose topic has nothing stamped yet is still a clean ConfigError
     try:
@@ -1137,7 +1155,7 @@ finally:
     fmod.resolve_channel = real_resolve
     cli_mod._fetch_phase = real_phase2
 
-print("PASS fetch/update modes: window kwargs, uncapped catch-up, empty-bookmark full backfill (+resume), limit-0 import, unknown-channel + topic-guard pins, CLI wiring")
+print("PASS fetch/update modes: window kwargs, uncapped catch-up, empty-bookmark WINDOW bootstrap at fetch_limit (stdout narration; 0 = unlimited; resume uncapped, no re-bootstrap), limit-0 import, unknown-channel + topic-guard pins, CLI wiring")
 
 # Provider namespaces: every command now lives under `tgdigest telegram ...`; the bare top-level
 # forms are a clean cut — argparse rejects each with usage + exit 2. The two GLOBAL top-level leaves (`update`, `summarize`)

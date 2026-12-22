@@ -545,16 +545,19 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
 
 
 async def update_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None) -> FetchResult:
-    """Catch-up: every post newer than what is already stored, uncapped.
+    """Catch-up: every post newer than what is already stored, uncapped — except the empty bookmark.
 
     Whole-channel runs resume at the channel's bookmark; a `thread_id`-scoped run resumes at that
     topic's OWN watermark (MAX message id under its thread stamp — derived from posts, never a
-    cursor column). A STORED channel with zero posts (the manifest-import case) backfills FULL
-    history instead of erroring: an empty bookmark is just min_id=0, and catch-ups are never capped
-    — the board side tops up watermark-less threads with full fetches exactly the same way. The
-    topic-anchored guard stays (rule 8): a topic with nothing stored yet is a clean ConfigError
-    naming the window fetch to run first. Unknown specs remain a CLI-side rc-2 before any network
-    work, so this can never become an implicit import of something you didn't subscribe to.
+    cursor column). A STORED channel with zero posts (the manifest-import case) gets an explicit
+    rule-8 exception instead of an error OR an uncapped pull: a WINDOW bootstrap — the newest
+    `fetch_limit` posts (0 = unlimited), narrated on stdout — so an imported channel starts at the
+    same depth a freshly subscribed one does and the config knob finally means "max new posts per
+    run" everywhere. Every later pass is ordinary uncapped catch-up from the new bookmark. The
+    topic-anchored guard stays: a topic with nothing stored yet is a clean ConfigError naming the
+    window fetch to run first. Unknown specs remain a CLI-side rc-2 before any network work (plus
+    this engine's channel_exists backstop), so update can never implicitly import something you
+    didn't subscribe to.
     """
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
@@ -581,9 +584,21 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
             f"`tgdigest telegram fetch -c <spec>` (update only catches up channels you already have)"
         )
 
-    existing_max = store.max_message_id(tg_id)   # 0 for a stored-but-postless channel (the manifest-import case): an empty bookmark is just min_id=0 — full uncapped backfill (v0.43.1; mirrors boards' watermark-less top-up), never a window cap
+    existing_max = store.max_message_id(tg_id)
+    label = store.channel_alias(tg_id) or (f"@{username}" if username else f"id {tg_id}")
 
-    new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
+    if existing_max <= 0:
+        # Empty-bookmark bootstrap (v0.44.0): newest fetch_limit posts in window shape, NOT uncapped —
+        # rule 8's named exception for stored-but-postless channels; later passes are ordinary catch-up.
+        limit = settings.digest.fetch_limit if settings.digest.fetch_limit > 0 else None
+        scope = (f"newest {settings.digest.fetch_limit} post(s) per fetch_limit; --limit 0 for full history"
+                 if limit is not None else "fetch_limit = 0 — unlimited window, full history")
+        print(f"{label}: no stored posts — window bootstrap ({scope})", flush=True)
+        new, topics_cached, stamped, senders_cached = await _download_newer(
+            client, entity, store, tg_id, min_id=None, limit=limit)
+    else:
+        new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
+
     return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, thread_id=thread_id)
 
 
