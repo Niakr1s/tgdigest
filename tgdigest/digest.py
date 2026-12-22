@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .boards import DEFAULT_BOARD_PROVIDER
-from .config import Settings
+from .config import ConfigError, Settings
 from .db import Store
 from .periods import Period
 
@@ -423,7 +423,10 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
     of the two providers are deliberately separate (rule 15), so identical tokens must never
     collide in the shared out/ tree. All parts resolve from DB state at call time:
 
-    - channel part: the stored alias when present, else bare username / `tg<id>` fallback;
+    - channel part: the stored alias ONLY — since v0.41 filenames never fall back to a username or
+      `tg<id>`. A row carrying neither (a legacy leftover) is refused with a clean ConfigError naming
+      the fix (`telegram sub -c <spec> -a <token>`): digests are write surfaces, and an unnameable
+      scope must never guess a filename. Read-only listings keep showing bare numeric ids honestly;
     - topic part: a forum-topic scope keeps the `_t<topic_id>` infix so two topics of one channel
       never collide (individually-subscribed topic aliases died with v0.40 — every topic digest is
       anchored to its channel).
@@ -434,10 +437,16 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
 
     `merged=True` swaps the period label for the fixed rolling suffix `_merged.md` and stays at
     the out/ root — a rolling artifact has no date and therefore no day folder; which window it
-    covers is stated in the header (rule 6). Files written before the prefix landed are never
-    renamed or removed — they linger as user artifacts while gates only recognize new names.
+    covers is stated in the header (rule 6). Files written before a naming change are never renamed
+    or removed — they linger as user artifacts while gates only recognize new names.
     """
-    base = store.channel_alias(tg_id) or username or f"tg{tg_id}"
+    base = store.channel_alias(tg_id)
+    if not base:
+        ident = f"@{username}" if username else f"id {tg_id}"
+        raise ConfigError(
+            f"channel {ident} has no stored alias — digest filenames are alias-only since v0.41; "
+            f"assign one with `tgdigest telegram sub -c <spec> -a <token>`"
+        )
     suffix = "merged" if merged else period.label
     if thread_id is not None:
         name = f"telegram_{base}_t{thread_id}_{suffix}.md"
@@ -467,8 +476,8 @@ def summarize_channel(
     (`(#123)`) locate entries inside topic digests too.
 
     The file name follows the alias contract under the `telegram_` provider prefix:
-    `telegram_<channel_alias>_<period>.md`, where the channel part falls back to bare
-    username/tg<id> when it has no stored alias — resolved from DB state at write time.
+    `telegram_<channel_alias>_<period>.md` — alias ONLY since v0.41 (no username/tg<id> fallbacks;
+    an unnameable legacy row is a clean ConfigError naming the fix), resolved from DB state at write time.
 
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
     grouped by topic — NULL bucket first, then topics ordered by earliest post — and tell the
@@ -485,7 +494,7 @@ def summarize_channel(
     covers is stated in its `- Period:` header line. Returns the written path (None on an empty
     period) either way.
     """
-    label = f"@{username}" if username else f"tg{tg_id}"
+    label = f"@{username}" if username else str(tg_id)   # no tg<id> prefix since v0.41; titles lead wherever one exists
     display_title = title or label
     topic_disp = (topic_title or f"#{thread_id}") if thread_id is not None else None
     scope_label = f"{display_title} / {topic_disp}" if topic_disp else display_title
@@ -500,6 +509,12 @@ def summarize_channel(
     if not rows_with_text:
         print(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
+
+    # Resolve the target path HERE rather than at write time: since v0.41 filenames are alias-only,
+    # so a tokenless scope is refused before any LLM call can burn model tokens on output that could
+    # never be written. The shared helper keeps this writer and the CLI's skip gate in agreement on
+    # names (daily digests under out/<period.label>/, --merged scopes at its root).
+    path = output_path(settings, store, tg_id, username, thread_id, period, merged=merged)
 
     # Resolve author identities once per run (pure-DB cache lookups; no network here). Unresolved
     # senders simply render unknown(<id>) in prompt lines and tail entries. Posts authored by
@@ -570,10 +585,9 @@ def summarize_channel(
     # and DB state, never on which ids the model happened to cite.
     posts_section = f"## Posts ({len(rows_with_text)})\n\n" + posts_markdown(rows_with_text, senders, sections)
     text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
-    # File naming follows the alias contract (rule 9) via the shared helper, so the CLI's
-    # skip-if-exists gate and this writer can never disagree on the target name — daily digests in
-    # a per-day subdirectory of out/, --merged scopes at its root under the fixed `_merged` name.
-    path = output_path(settings, store, tg_id, username, thread_id, period, merged=merged)
+    # File naming follows the alias contract (rule 9) — `path` was resolved up front (before the LLM
+    # call) via the shared helper, so the CLI's skip-if-exists gate and this writer can never disagree
+    # on the target name.
     path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
     path.write_text(text, encoding="utf-8")
 

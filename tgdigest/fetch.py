@@ -2,7 +2,7 @@
 
 The Bot API cannot read arbitrary channels, so tgdigest logs in with a regular
 account (api_id/api_hash from https://my.telegram.org). Both download modes work on
-SUBSCRIBED channels only — adding one is `telegram subscribe`'s job. A CHANNEL/TOPIC
+SUBSCRIBED channels only — adding one is `telegram sub`'s job. A CHANNEL/TOPIC
 spec scopes a refresh to that ONE forum topic via Telethon's reply_to anchor:
 
 - window   (`tgdigest telegram fetch`): the newest posts of a channel, regardless of
@@ -25,7 +25,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .aliases import alias_suffix, alias_username_clash
+from .aliases import alias_suffix
 from .config import ConfigError, Settings
 from .db import Store
 
@@ -61,7 +61,7 @@ def parse_channel_topic(spec: str) -> tuple[int | str, int | None]:
         if not chan_part or not tp.isdigit():
             raise ConfigError(
                 f"invalid forum-topic spec {spec!r} — expected CHANNEL/TOPIC_ID where the topic "
-                f"part is a NUMERIC id; `tgdigest telegram subscriptions` lists a stored group's "
+                f"part is a NUMERIC id; `tgdigest telegram subs` lists a stored group's "
                 f"topics with their ids and enabled/disabled state"
             )
         return chan_part, int(tp)
@@ -587,7 +587,7 @@ class SubscribeResult:
     tg_id: int
     username: str | None
     title: str | None
-    alias: str                  # the stored spec token — always user-chosen (never generated or adopted, rule 15)
+    alias: str                  # the stored spec token — user-chosen; blank prompt input adopts its own @username (rule 15, v0.41)
     new_posts: int = 0
     forum_topics: int = 0       # topics cached during this run's import (0 for non-forums)
     thread_stamped: int = 0     # posts mapped to a topic during this run
@@ -608,13 +608,12 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     """Register a whole-channel subscription and run its first window import.
 
     An explicit `alias` has already been validated by the caller for shape + namespace pool before any
-    network work; what remains enforced HERE — right after live resolution, where the channel's
-    username is first known — is rule 15's mandatory-token rule: a token must DIFFER from the
-    channel's own @username (usernames are specs only with their prefix), unless it re-enrolls the row
-    under its own already-stored token (grandfathered legacy rows keep what they carry). With NO alias
-    supplied, `alias_prompt` — called with the resolved username so the caller can reject equality
-    inside its loop, e.g. the CLI's interactive stdin prompt — supplies a user-chosen token at exactly
-    that moment; with neither decider this raises cleanly: nothing is ever generated or adopted.
+    network work; what happens HERE — right after live resolution, where the channel's username is
+    first known — is only the no-alias case: `alias_prompt`, called with the resolved username, supplies
+    the token at exactly that moment (the CLI's interactive stdin prompt adopts a blank input as the
+    channel's own @username since v0.41). With neither decider this raises cleanly: nothing is ever
+    generated on its own. A token equal to the channel's OWN @username stores fine — pool checks
+    exclude the entity's own reservations; only another holder collides.
 
     v0.40 topic scoping happens HERE, at registration time and BEFORE any write: on a forum channel
     its topics are listed live (raw enumeration — nothing cached yet) and `disable_prompt` decides
@@ -627,27 +626,24 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     Storage happens only after the decisions, and ANY import failure rolls the row back to its exact
     pre-call state (a created row is removed — cascading any disabled-topic rows with it; an existing
     legacy row gets its previous whole-channel enrollment, alias and disable list restored), keeping
-    `subscribe` fully retryable — same contract as board series subscribe. ConfigErrors (resolution
-    failures, username clashes, missing decision inputs) raise before the first write: nothing stored
-    by construction."""
+    `sub` fully retryable — same contract as board series subscribe. ConfigErrors (resolution failures,
+    missing decision inputs) raise before the first write: nothing stored by construction."""
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
     username = getattr(entity, "username", None)
     title = getattr(entity, "title", None)
     prior_whole = store.channel_whole(tg_id)     # None: the row does not exist yet
     prior_alias = store.channel_alias(tg_id)
-    if alias is not None and username and prior_alias != str(alias) \
-            and str(alias).lower() == str(username).lower():
-        # A NEW assignment equal to the channel's own handle — refused before anything is stored.
-        raise ConfigError(alias_username_clash(str(alias), str(username)))
     if alias is None:
-        # Nothing supplied and nothing derivable (v0.39 killed canonical adoption): this is the caller's
-        # interactive decision point, handed the resolved username. Without a decider there is no token
-        # to store under — rule 15 never generates one.
+        # Nothing supplied and nothing derivable otherwise (only the prompt may adopt a channel's own
+        # @username since v0.41, and that decision lives with the caller): this is the interactive
+        # decision point, handed the resolved username. Without a decider there is no token to store
+        # under — rule 15 never generates one on its own.
         if alias_prompt is None:
             raise ConfigError(
-                f"channel @{username or tg_id} has no spec token — pass `-a <alias>` "
-                "(user-chosen, [a-z0-9_], 2–40 chars; it must differ from the channel's @username)"
+                f"channel @{username or tg_id} has no spec token — pass `-a <token>` "
+                "(user-chosen, [a-z0-9_], 2–40 chars; a token equal to the channel's own @username "
+                "is legal since v0.41)"
             )
         alias = str(alias_prompt(username))
     disabled_ids: list[int] = []
@@ -662,7 +658,7 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     try:
         store.add_channel(tg_id, username, title, whole=True)  # metadata upsert (never touches alias/whole of existing rows)
         store.set_channel_whole(tg_id, True)                    # legacy rows re-enroll into whole-channel scope here
-        want = alias                                            # the user's token — nothing is adopted or generated
+        want = alias                                            # the user's token (blank-prompt adoption happened in the caller)
         if prior_alias != want:
             try:
                 store.set_channel_alias(tg_id, want)

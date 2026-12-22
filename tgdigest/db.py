@@ -36,7 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_posts_channel_date ON posts(channel_tg_id, date);
 
 -- Forum-topic metadata for group chats ("channels with subchats"). Titles are cached here so
 -- digests/view stay pure-DB; populated by fetch-time enumeration/thread stamping and listed by
--- `tgdigest telegram subscriptions` (every forum download refreshes the cache via _stamp_threads).
+-- `tgdigest telegram subs` (every forum download refreshes the cache via _stamp_threads).
 CREATE TABLE IF NOT EXISTS topics (
     tg_id       INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
     topic_id    INTEGER NOT NULL,           -- the anchor iter_messages(reply_to=...) accepts
@@ -706,7 +706,7 @@ class Store:
 
     def list_board_threads(self, channel_id: int, *, include_inactive: bool = True) -> list[sqlite3.Row]:
         """Lifecycle rows of one subscription ordered by OP time ascending (thread number breaks ties) —
-        the ordering key for thread-grouped view/digest output and the `board subscriptions` listing."""
+        the ordering key for thread-grouped view/digest output and the `board subs` listing."""
         sql = "SELECT * FROM board_threads WHERE channel_id = ?"
         if not include_inactive:
             sql += " AND active = 1"

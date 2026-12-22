@@ -14,7 +14,7 @@ import sys
 from collections.abc import Callable
 
 from . import __version__
-from .aliases import alias_username_clash, reserved_tokens, valid_alias
+from .aliases import reserved_tokens, valid_alias
 from .config import ConfigError, Settings, load_settings
 from .db import Store
 from .boards import BOARD_PROVIDERS, DEFAULT_BOARD_PROVIDER, parse_board_spec, parse_watch_spec, thread_url, validate_board_code
@@ -24,6 +24,12 @@ from .fetch import (
     parse_channel_topic,
 )
 from .periods import LAST_DAYS_CAP, PeriodError, resolve_periods
+
+# v0.41 leaf rename: `sub`/`subs` are the canonical spellings; the old long names keep working as
+# HIDDEN aliases (injected into each subparser action's _name_parser_map by _build_parser — never
+# rendered in help). A typed alias lands in args.command verbatim, so main() maps it back here
+# before dispatch: comparisons only ever know one spelling.
+_LEGACY_COMMANDS = {"subscribe": "sub", "subscriptions": "subs"}
 
 
 def _add_time_selectors(p: argparse.ArgumentParser) -> None:
@@ -64,7 +70,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     # required=False so a BARE invocation reaches main() with args.command None and prints the
     # namespace help with rc 0 (exploration-friendly); invalid choices still die in argparse, exit 2.
-    sub = parser.add_subparsers(dest="command", required=False)
+    # metavar="COMMAND" keeps the usage line from enumerating choices — load-bearing since v0.41:
+    # hidden leaf aliases (sub/subscribe, subs/subscriptions) live in _name_parser_map and would
+    # otherwise leak into the `{...}` listing. Namespaces already use the same metavar.
+    sub = parser.add_subparsers(dest="command", required=False, metavar="COMMAND")
 
     cfg = argparse.ArgumentParser(add_help=False)
     # SUPPRESS is load-bearing here, not cosmetic: a leaf default of None would CLOBBER a top-level
@@ -93,7 +102,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # its own --config plus the global leaves inserted above.
     # Global (cross-provider) commands: top-level leaves with NO target specifiers by design —
     # `update` catches up everything stored, `summarize` digests everything stored over one period
-    # selection, `subscriptions` lists everything stored read-only. Removal stays in the provider
+    # selection, `subs` lists everything stored read-only. Removal stays in the provider
     # namespaces, where bare tokens are unambiguous (the two alias pools are disjoint). They carry no
     # provider stamp; the namespaces below do, and that difference is exactly how _run() routes them.
     # Provider-specific targeted forms keep living in their namespaces — these three just span them.
@@ -123,7 +132,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     gsub = sub.add_parser(
-        "subscriptions", parents=[cfg],
+        "subs", parents=[cfg],
         help="list EVERY stored subscription of both providers in one pass — telegram first, board "
              "second; read-only (removal stays in the provider namespaces)",
     )
@@ -135,7 +144,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     tg = sub.add_parser(
         "telegram",
-        help="Telegram provider: login, subscribe, fetch, update, subscriptions, view, summarize",
+        help="Telegram provider: login, sub, fetch, update, subs, view, summarize",
     )
     tg.set_defaults(provider="telegram")
     tg_sub = tg.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
@@ -145,7 +154,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fetch = tg_sub.add_parser(
         "fetch", parents=[common],
         help="window refresh: re-download the newest posts of each STORED channel into the database "
-             "(size = --limit or [digest].fetch_limit; 0 = unlimited). New channels are added with `subscribe`",
+             "(size = --limit or [digest].fetch_limit; 0 = unlimited). New channels are added with `sub`",
     )
     fetch.add_argument("--limit", type=int, metavar="N",
                        help="how many newest posts per channel for this run (overrides [digest].fetch_limit; 0 = unlimited)")
@@ -153,17 +162,18 @@ def _build_parser() -> argparse.ArgumentParser:
     tg_sub.add_parser(
         "update", parents=[common],
         help="catch-up: download every post missing since each stored channel's last sync — uncapped. "
-             "Channels not in the database fail with a hint (add one first with `telegram subscribe -c ... -a <alias>`)",
+             "Channels not in the database fail with a hint (add one first with `telegram sub -c ... -a <alias>`)",
     )
 
     subsc = tg_sub.add_parser(
-        "subscribe", parents=[cfg],
+        "sub", parents=[cfg],
         help="register one channel under a user-chosen alias and import its first window. On forum "
                "groups every topic is listed at subscribe time — name the ones to DISABLE on stdin and "
                "their posts are never imported at all (no management surface yet; edit disabled_topics "
-               "rows by hand to change scope later). Aliases are never generated or adopted; `-a` is "
-               "optional on paper — omitting it prompts on stdin. A channel's token must differ from its "
-               "own @username. Re-registering an enrolled entity just reports its stored token",
+               "rows by hand to change scope later). Aliases are user-chosen, never generated; `-a` is "
+               "optional on paper — omitting it prompts on stdin (blank adopts the channel's own "
+               "@username when it has one). A token equal to ANOTHER entity's username/alias stays "
+               "refused. Re-registering an enrolled entity just reports its stored token",
     )
     subsc.add_argument(
         "-c", "--channel", metavar="SPEC", dest="chan_spec", required=True,
@@ -173,8 +183,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subsc.add_argument(
         "-a", "--alias", metavar="ALIAS", dest="alias",
         help="spec token [a-z0-9_], 2–40 chars, unique across the whole telegram namespace — optional "
-             "on paper: omitting it prompts on stdin; for a channel the token must differ from its own "
-             "@username",
+             "on paper: omitting it prompts on stdin (blank input adopts a channel's own @username)",
     )
     subsc.add_argument(
         "--limit", type=int, metavar="N",
@@ -217,7 +226,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     tsub = tg_sub.add_parser(
-        "subscriptions", parents=[cfg],
+        "subs", parents=[cfg],
         help="list stored subscriptions with post counts and freshness — every channel, with all of "
              "its forum topics nested underneath marked [x] enabled / [ ] disabled; --remove deletes "
              "whole channels. Pure DB, never fetches",
@@ -257,7 +266,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bd_sub = bd.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
 
     bsub = bd_sub.add_parser(
-        "subscribe", parents=[cfg],
+        "sub", parents=[cfg],
         help="add one subscription under a user-chosen alias and run its first pass — exactly one spec "
              "flag per invocation: `-m BOARD/SUBJECT-FILTER` for a thread SERIES (filter matched "
              "case-insensitively against live thread titles — every matching numbered thread, including "
@@ -315,7 +324,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bview.add_argument(
         "-m", "--multi", action="append", dest="multis", metavar="SERIES-ALIAS",
-        help="thread-series target — a stored SERIES alias (see `board subscriptions`) — repeatable; "
+        help="thread-series target — a stored SERIES alias (see `board subs`) — repeatable; "
              "at least one -m or -s is required. Pair/URL syntax does NOT address series here: it "
              "belongs to single-thread watches (-s)",
     )
@@ -350,7 +359,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bsum.add_argument(
         "-m", "--multi", action="append", dest="multis", metavar="SERIES-ALIAS",
-        help="thread-series target — a stored SERIES alias (see `board subscriptions`) — repeatable. "
+        help="thread-series target — a stored SERIES alias (see `board subs`) — repeatable. "
              "Default (no -m/-s): every subscription stored in the database. Unknown specs are skipped "
              "with an error, never auto-subscribed; pair/URL syntax does NOT address series here (-s)",
     )
@@ -363,7 +372,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bus = bd_sub.add_parser(
         # The `channels` name stays RESERVED for future single-thread subscription work — it is
         # deliberately not registered here, so `board channels` dies in argparse (exit 2).
-        "subscriptions", parents=[cfg],
+        "subs", parents=[cfg],
         help="list subscriptions with post counts, freshness and the threads under each; "
              "--remove deletes one",
     )
@@ -382,6 +391,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="with --remove: report what WOULD be deleted without deleting anything (the same atomic "
              "validation runs first; subscription, posts and thread rows stay untouched)",
     )
+    # Hidden legacy aliases (v0.41): the old long leaf names keep parsing but never appear in help —
+    # injected straight into _name_parser_map after registration, so argparse treats them as ordinary
+    # choices while `--help` only ever lists the canonical short forms. main() normalizes a typed
+    # alias back to its canonical spelling before dispatch (_LEGACY_COMMANDS). The native
+    # add_subparsers(aliases=...) kwarg renders "(subscriptions)" inline in help and deprecated=True
+    # prints warnings, which is exactly what we're avoiding here.
+    for action in (sub, tg_sub, bd_sub):
+        for old, new in _LEGACY_COMMANDS.items():
+            if new in action._name_parser_map:
+                action._name_parser_map[old] = action._name_parser_map[new]
+
     # Namespace parsers travel with the top one so main() can print THEIR help for bare namespace
     # invocations (`tgdigest telegram` / `tgdigest board`) — nothing else constructs this tree.
     return parser, {"telegram": tg, "board": bd}
@@ -420,8 +440,9 @@ def _print_period_opener(periods) -> None:
 def _tg_token(row) -> str:
     """Typeable spec token of a stored channel row — the same fallback chain every surface uses:
     the user-chosen alias when there is one (since v0.39 it IS the handle; only rows predating
-    mandatory tokens may lack it), else @username / tg<id>."""
-    return str(row["alias"]) if row["alias"] else (f"@{row['username']}" if row["username"] else f"tg{row['tg_id']}")
+    mandatory tokens may lack it), else @username, else the bare numeric id (no tg prefix since
+    v0.41 — read-only surfaces show it honestly; write/digest surfaces refuse such rows instead)."""
+    return str(row["alias"]) if row["alias"] else (f"@{row['username']}" if row["username"] else str(row["tg_id"]))
 
 
 def _remove_tg_subs(store: Store, specs: list[str], *, dry_run: bool = False) -> None:
@@ -455,12 +476,12 @@ def _remove_tg_subs(store: Store, specs: list[str], *, dry_run: bool = False) ->
     if unknown:
         raise ConfigError(
             f"no such stored subscription(s): {', '.join(sorted(set(unknown)))} — nothing removed "
-            "(see `tgdigest telegram subscriptions` for what is stored)"
+            "(see `tgdigest telegram subs` for what is stored)"
         )
 
     for tg_id in sorted(channels):               # whole-channel removal cascades posts/topics/disabled_topics (FK ON DELETE CASCADE)
         row = channels[tg_id]
-        label = _tg_token(row)                   # the token IS the handle since v0.39 (alias > @username > tg<id>)
+        label = _tg_token(row)                   # the token IS the handle since v0.39 (alias > @username > bare id)
         if not dry_run:
             store.remove_channel(tg_id)
         verb = "Would remove" if dry_run else "Removed"
@@ -481,7 +502,7 @@ def _ellipsis(text: str, width: int = 48) -> str:
 def _cmd_subscriptions(
     settings: Settings, remove_specs: list[str] | None = None, *, dry_run: bool = False
 ) -> int:
-    """Subscription inventory in the shape of `board subscriptions`, plus atomic removal (`--remove`).
+    """Subscription inventory in the shape of `board subs`, plus atomic removal (`--remove`).
 
     Pure DB — never fetches. One header row per stored channel, alias-sorted; every topic of a forum
     group nests under it as an indented line marked `[x]` enabled / `[ ]` disabled (v0.40 replaced
@@ -509,7 +530,7 @@ def _cmd_subscriptions(
         entries.sort(key=lambda e: str(e["token"]).lower())
 
         if not entries:
-            print("No subscriptions stored yet. Add one with e.g.:  tgdigest telegram subscribe -c @username -a <alias>")
+            print("No subscriptions stored yet. Add one with e.g.:  tgdigest telegram sub -c @username -a <alias>")
             return 0
 
         tok_w = max(len(str(e["token"])) for e in entries) + 2
@@ -540,47 +561,51 @@ def _cmd_subscriptions(
     return 0
 
 
-def _check_alias_token(alias: str, reserved: dict[str, str], what: str, *, username: str | None = None) -> None:
+def _check_alias_token(alias: str, reserved: dict[str, str], what: str) -> None:
     """Shape + telegram-namespace-pool validation for a user-chosen token — clean rc-2 on any problem.
 
-    Order matters since v0.39: shape first, then the channel's OWN @username (a dedicated clash error —
-    `aliases.alias_username_clash` — because the rule is about this entity's handle, not pool ownership),
-    then the pool (aliases.reserved_tokens), which holds stored usernames and channel aliases; every one
-    of them shadows or collides with a bare token in resolution, so none may be reused. `username` is
-    passed when the entity being registered is known live or stored — the prompt loops reject equality
-    inside their loop rather than accepting-then-failing. Called BEFORE any network work wherever
-    possible, keeping subscribe's validate-all-first contract."""
+    Shape first, then the pool (aliases.reserved_tokens): stored usernames and channel aliases all
+    shadow or collide with bare tokens in resolution, so none of ANOTHER entity's may be reused.
+    Since v0.41 a channel's own @username is a perfectly legal token for it — self never counts as a
+    collision, which is why `reserved` arrives pre-built with the row's own reservations excluded
+    (`except_tg_id`) wherever the entity is already stored; another holder still rejects naming itself.
+    The prompt loops re-check inside their loop rather than accepting-then-failing. Called BEFORE any
+    network work wherever possible, keeping sub's validate-all-first contract."""
     if not valid_alias(alias):
         raise ConfigError(
             f"invalid alias {alias!r} for {what} — aliases are [a-z0-9_], 2–40 chars "
             "(lowercase letters, digits and underscores)"
         )
-    if username is not None and alias.lower() == str(username).lower():
-        raise ConfigError(alias_username_clash(alias, str(username)))
     holder = reserved.get(alias.lower())
     if holder:
         raise ConfigError(f"alias {alias!r} is already taken in the telegram namespace — it is {holder}")
 
 
-def _prompt_alias(what: str, check: Callable[[str], None]) -> str:
+def _prompt_alias(what: str, check: Callable[[str], None], *, adopt_username: str | None = None) -> str:
     """Ask stdin for a user-chosen spec token (rule 15's interactive path) and return it.
 
-    Loops until the input passes `check` — shape, username-clash (when the entity's own @username is
-    known) and namespace-pool validation, each rejection naming its holder in its error; every rejection
-    is printed on stderr and re-asks. EOF/Ctrl-C degrades honestly to a clean rc-2 ("pass `-a <alias>`
-    explicitly"), so scripts and cron never hang on an unanswered prompt; piped input works like any
-    stdin reader (no TTY gate)."""
+    Loops until the input passes `check` — shape and namespace-pool validation, each rejection naming
+    its holder in its error; every rejection is printed on stderr and re-asks. When `adopt_username`
+    is given (the entity's own @username), EMPTY input adopts it as the token — legal since v0.41 —
+    lowercased to fit the canonical shape, and still cleared through `check` so a too-short username
+    re-asks honestly instead of storing garbage. EOF/Ctrl-C degrades honestly to a clean rc-2 ("pass
+    `-a <alias>` explicitly"), so scripts and cron never hang on an unanswered prompt; piped input
+    works like any stdin reader (no TTY gate)."""
+    hint = "[a-z0-9_], 2–40 chars"
+    if adopt_username:
+        hint += f"; empty adopts @{adopt_username}"
     while True:
         try:
-            raw = input(f"no spec token for {what} — enter one ([a-z0-9_], 2–40 chars): ").strip()
+            raw = input(f"no spec token for {what} — enter one ({hint}): ").strip()
         except (EOFError, KeyboardInterrupt):
             raise ConfigError("no alias entered — pass `-a <alias>` explicitly") from None
+        candidate = str(adopt_username).lower() if (not raw and adopt_username) else raw
         try:
-            check(raw)
+            check(candidate)
         except ConfigError as exc:
             print(f"  {exc} — try again", file=sys.stderr, flush=True)
             continue
-        return raw
+        return candidate
 
 
 # Inclusive `a..b` position range of the disable prompt's answer ("2..4"); single positions are plain digits.
@@ -645,19 +670,17 @@ def _prompt_disabled_topics(topics: list) -> set[int]:
 
 
 def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -> int:
-    """`subscribe`: register one channel under a user-chosen alias and import its first window.
+    """`sub`: register one channel under a user-chosen alias and import its first window.
 
     `-c CHANNEL` is required (argparse enforces it — the whole channel IS the only subscription entity
     since v0.40; forum topics are enabled/disabled at subscribe time through a stdin prompt). `-a` is
     optional on paper: omitting it prompts on stdin (`_prompt_alias`) before any network work for stored
-    rows, and nothing is ever generated or adopted — a channel's token must DIFFER from its own @username,
-    enforced locally at zero network for stored rows and post-resolution inside fetch.subscribe_channel
-    for brand-new ones. Everything the database already knows is validated BEFORE any network work:
-    token shape, namespace collisions and self-equality against the row's username. Re-registering an
-    enrolled entity is a pure report — zero network, zero writes (the old canonical-token repair died
-    with adoption). State-changing runs roll their storage back exactly on import failure
-    (fetch.subscribe_channel keeps the pre-call state), so subscribe stays retryable; the first window
-    obeys rule 8's semantics (--limit or [digest].fetch_limit)."""
+    rows, and blank input adopts a channel's own @username when it has one (legal since v0.41); nothing
+    else is ever generated or derived. Everything the database already knows is validated BEFORE any
+    network work: token shape and namespace collisions against OTHER entities. Re-registering an
+    enrolled entity is a pure report — zero network, zero writes. State-changing runs roll their storage
+    back exactly on import failure (fetch.subscribe_channel keeps the pre-call state), so sub stays
+    retryable; the first window obeys rule 8's semantics (--limit or [digest].fetch_limit)."""
     settings = _with_limit(settings, getattr(args, "limit", None))  # validates --limit >= 0; None keeps [digest].fetch_limit
     alias_raw = str(getattr(args, "alias") or "").strip()
     return _subscribe_channel_cli(settings, store, str(args.chan_spec), alias_raw)
@@ -665,12 +688,12 @@ def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -
 
 def _subscribe_channel_cli(settings: Settings, store: Store, raw_chan: str, alias_raw: str) -> int:
     """Whole-channel add/re-enroll path. Stored rows short-circuit to a report when already enrolled;
-    everything else assigns the token and runs the first window import (with rollback). `-a` is never
-    adopted or generated since v0.39: an omitted one prompts on stdin before any network work, and a
-    token equal to the channel's own @username is refused — locally at zero network for stored rows,
-    post-resolution inside fetch.subscribe_channel for brand-new ones (whose username-ness is only known
-    live). Grandfathered legacy rows keep whatever token they carry; re-enrolling under it assigns
-    nothing new and stays silent."""
+    everything else assigns the token and runs the first window import (with rollback). Since v0.41 an
+    omitted `-a` prompts on stdin BEFORE any network work for stored rows — blank input adopts the row's
+    own @username there, and through `alias_prompt` post-resolution for brand-new channels; explicit
+    tokens equal to a channel's OWN @username are accepted too (pool checks exclude the entity's own
+    reservations). Another entity holding the string still rejects. Grandfathered legacy rows keep
+    whatever token they carry; re-enrolling under it assigns nothing new and stays silent."""
     spec = normalize_channel_spec(raw_chan)  # ConfigError on garbage specs — exit 2, zero network; @name/t.me links mark the username space
     by_id, by_user, by_alias = _snapshot(store)
     row = _resolve_row(spec, by_id, by_user, by_alias)   # a bare token equal to a stored @username raises here (rc-2, names both forms)
@@ -682,48 +705,51 @@ def _subscribe_channel_cli(settings: Settings, store: Store, raw_chan: str, alia
         stored = str(row["alias"]) if row["alias"] else None
         enrolled = bool(stored)   # every stored channel is whole since v0.40 (shells were migrated away)
         if stored and alias_raw == stored:
-            # Under the row's own already-stored token — nothing new is assigned, so the clash rule
-            # (which binds NEW assignments) stays silent; grandfathered rows land here by design.
+            # Under the row's own already-stored token — nothing new is assigned; grandfathered rows
+            # and adopted own-username tokens both land here by design, silently.
             if enrolled:
                 print(f"  {label}: already subscribed as {stored}")   # re-registration report — zero network, zero writes
                 return 0
         elif alias_raw:
             if not valid_alias(alias_raw):
                 raise ConfigError(f"invalid alias {alias_raw!r} — aliases are [a-z0-9_], 2–40 chars")
-            if uname_l and alias_raw.lower() == uname_l:
-                raise ConfigError(alias_username_clash(alias_raw, str(row["username"])))
             if stored:
-                # An explicit token differing from the stored one — there is no rename surface.
+                # An explicit token differing from the stored one — there is no rename surface. (An own-
+                # @username token used to be caught here as a clash; since v0.41 it simply reaches this
+                # mismatch error when the row already carries a different token.)
                 raise ConfigError(
                     f"channel {label} is already subscribed as {stored!r} — `-a` must match it, or be omitted"
                 )
         elif enrolled:
-            # Omitted -a on an enrolled row: pure report — no prompt, no repair write (canonical adoption died in v0.39).
+            # Omitted -a on an enrolled row: pure report — no prompt, no repair write.
             print(f"  {label}: already subscribed as {stored}")
             return 0
 
         # State-changing path: token assignment and/or whole-channel enrollment (+ first window import).
         if not alias_raw:
             if stored is None:
-                # Nothing stored under and nothing derivable: ask before any network work (rule 15's
-                # interactive path); the loop rejects tokens equal to this row's own @username inside itself.
+                # Nothing stored under it: ask before any network work (rule 15's interactive path);
+                # blank input adopts this row's own @username, checked through the pool EXCLUDING the
+                # row's own reservations so self never reads as a collision.
                 alias_raw = _prompt_alias(
                     f"channel {label}",
-                    lambda a: _check_alias_token(a, reserved_tokens(store), f"channel {label}", username=uname_l),
+                    lambda a: _check_alias_token(a, reserved_tokens(store, except_tg_id=tg_id), f"channel {label}"),
+                    adopt_username=uname_l,
                 )
             # else: rare legacy state — enroll whole under the row's own existing token as-is.
         elif stored is None:
-            # Fresh user-chosen token on a row without one must clear the whole namespace pool.
-            _check_alias_token(alias_raw, reserved_tokens(store), f"channel {label}", username=uname_l)
+            # Fresh user-chosen token on a row without one must clear the pool — excluding this row's
+            # own reservations (its @username may legitimately BE the token since v0.41).
+            _check_alias_token(alias_raw, reserved_tokens(store, except_tg_id=tg_id), f"channel {label}")
         # Hand Telethon something resolvable live — never an alias string (database-side surface only).
         return _run_subscribe_async(settings, store, chan_spec=(row["username"] or tg_id),
                                     alias=(alias_raw or stored), what=label,
                                     disable_prompt=_prompt_disabled_topics)
 
-    # Brand-new channel: nothing stored yet. An explicit -a is shape+pool validated up front (zero network);
-    # the username-clash rule can only be enforced post-resolution — fetch.subscribe_channel refuses equal
-    # tokens there before any write (clean rc-2, nothing stored by construction). An omitted one defers to
-    # that same point: the prompt callback receives the resolved @username so its loop rejects equality too.
+    # Brand-new channel: nothing stored yet. An explicit -a is shape+pool validated up front (zero
+    # network — the entity holds no reservation of its own yet); an omitted one defers to fetch.
+    # subscribe_channel's post-resolution point, where `alias_prompt` receives the resolved @username so
+    # blank input can adopt it there too (the pool has nothing of this channel's to exclude).
     raw_label = str(raw_chan).strip()
     if alias_raw:
         _check_alias_token(alias_raw, reserved_tokens(store), f"new channel {raw_label!r}")
@@ -732,7 +758,8 @@ def _subscribe_channel_cli(settings: Settings, store: Store, raw_chan: str, alia
         def prompt(username) -> str:
             return _prompt_alias(f"new channel {raw_label!r}",
                                  lambda a: _check_alias_token(a, reserved_tokens(store),
-                                                              f"new channel {raw_label!r}", username=username))
+                                                              f"new channel {raw_label!r}"),
+                                 adopt_username=username)
 
     return _run_subscribe_async(settings, store, chan_spec=spec, alias=alias_raw or None, what=raw_label,
                                 alias_prompt=prompt, disable_prompt=_prompt_disabled_topics)
@@ -742,13 +769,13 @@ def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | s
                          what: str,
                          alias_prompt: Callable[[str | None], str] | None = None,
                          disable_prompt: Callable[[list], set[int]] | None = None) -> int:
-    """Client lifecycle for `subscribe` lives here (same pattern as board subscribe). Storage and the
+    """Client lifecycle for `sub` lives here (same pattern as board sub). Storage and the
     first window import run inside fetch.subscribe_channel; two decisions happen there — right after
     live resolution, where the channel's username and forum-ness are first known: the token via the
-    `alias_prompt(username)` callback (must return one differing from that @username) and, on forum
-    groups, the topic disable list via `disable_prompt(topics)` (empty = keep everything). An import
-    failure has already rolled back to the exact pre-call state there, so it surfaces as ERROR + exit 1
-    while ConfigErrors stay clean rc-2."""
+    `alias_prompt(username)` callback (blank stdin input adopts that @username since v0.41) and, on
+    forum groups, the topic disable list via `disable_prompt(topics)` (empty = keep everything). An
+    import failure has already rolled back to the exact pre-call state there, so it surfaces as ERROR +
+    exit 1 while ConfigErrors stay clean rc-2."""
     from .fetch import start_client, subscribe_channel
 
     async def run():
@@ -763,7 +790,7 @@ def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | s
     try:
         res = asyncio.run(run())
     except ConfigError:
-        raise  # resolution/username-clash/prompt failures stay clean rc-2 errors — nothing was stored by construction
+        raise  # resolution/token/prompt failures stay clean rc-2 errors — nothing was stored by construction
     except Exception as exc:  # noqa: BLE001 — network/import failure; rollback already happened inside fetch.subscribe_channel
         print(f"ERROR subscribing {what}: {exc} — nothing was stored; fix the problem and re-run",
               file=sys.stderr, flush=True)
@@ -836,7 +863,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         if tid is not None and tid in store.disabled_topic_ids(tg):
             bad_topics.append(
                 f"{raw.strip()} — topic #{tid} of {_tg_token(row)} is DISABLED: its posts were never "
-                f"imported (the state lives in the disabled_topics table; `tgdigest telegram subscriptions` marks it [ ])"
+                f"imported (the state lives in the disabled_topics table; `tgdigest telegram subs` marks it [ ])"
             )
             continue
         targets.setdefault((tg, tid), row)
@@ -847,20 +874,21 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         problems.extend(bad_topics)
         raise ConfigError(
             f"{'; '.join(problems)} — nothing shown. "
-            "Add one first with `tgdigest telegram subscribe -c <spec> -a <alias>`; a group's topics and "
-            "their enabled/disabled state are listed by `tgdigest telegram subscriptions`"
+            "Add one first with `tgdigest telegram sub -c <spec> -a <alias>`; a group's topics and "
+            "their enabled/disabled state are listed by `tgdigest telegram subs`"
         )
 
     for (tg_id, tid), row in targets.items():
-        # Header label priority stored alias > @username > bare tg<id>: since v0.39 the user-chosen
+        # Header label priority stored alias > @username > bare numeric id: since v0.39 the user-chosen
         # token IS the handle (-c addresses it directly), so when an alias exists it leads alone —
-        # @username is only the legacy fallback for rows predating mandatory tokens.
+        # @username is only the legacy fallback for rows predating mandatory tokens, and the bare id
+        # (no tg prefix since v0.41) covers rows with neither.
         if row["alias"]:
             label = str(row["alias"])
         elif row["username"]:
             label = f"@{row['username']}"
         else:
-            label = f"tg{tg_id}"
+            label = str(tg_id)
         title = f" ({row['title']})" if row["title"] else ""
         scope = ""
         if tid is not None:
@@ -1094,11 +1122,15 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     def queue_channel(row, tid: int | None) -> None:
         """Skip-gate one scope; record its channel for catch-up while anything is missing."""
         tg_id = int(row["tg_id"])
-        if not force and all(
-            output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
-            for pe in periods
-        ):
-            return              # every selected day already digested — this scope needs no work
+        # v0.41: only ALIASED scopes can ever have a digest file to skip — an unnameable legacy row
+        # (no stored token) always needs work and surfaces the refusal in the digest loop itself,
+        # per-target with rule 10's leniency (never here, or one bad row would sink the whole run).
+        if not force and store.channel_alias(tg_id):
+            if all(
+                output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
+                for pe in periods
+            ):
+                return              # every selected day already digested — this scope needs no work
         needs.setdefault(tg_id, set()).add(tid)
         live_of[tg_id] = row["username"] or tg_id
 
@@ -1112,7 +1144,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 raise ConfigError(
                     f"topic #{tslot} of {_tg_token(row)} is DISABLED — its posts were never imported, "
                     "so there is nothing to digest (the state lives in the disabled_topics table; "
-                    "`tgdigest telegram subscriptions` marks it [ ])"
+                    "`tgdigest telegram subs` marks it [ ])"
                 )
             queue_channel(row, tslot)   # numeric slots pass through unvalidated; None = whole channel
     else:
@@ -1169,7 +1201,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 spec_label = f"@{spec}" if isinstance(spec, str) else f"id {spec}"
                 print(
                     f"ERROR {spec_label}: not in the database — skipping. "
-                    f"Subscribe it first with `tgdigest telegram subscribe -c {chan_spec} -a <alias>`",
+                    f"Subscribe it first with `tgdigest telegram sub -c {chan_spec} -a <alias>`",
                     file=sys.stderr,
                 )
                 continue
@@ -1184,12 +1216,13 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             # Existence gate again at write time, per period: a channel enters catch-up when ANY of
             # its scopes misses ANY period, so each scope's own file still gets its individual check —
             # a default run never overwrites anything without -f, and the rolling `_merged.md` name
-            # gates exactly like a period-dated one.
-            if not force:
+            # gates exactly like a period-dated one. Only ALIASED scopes gate at all (v0.41: an
+            # unnameable legacy row falls through to the digest loop, which refuses it per-target).
+            if not force and store.channel_alias(tg_id):
                 existing = output_path(settings, store, tg_id, row["username"], tid, period, merged=merged)
                 if existing.exists():
                     skipped += 1
-                    display = row["title"] or (f"@{row['username']}" if row["username"] else f"tg{tg_id}")
+                    display = row["title"] or (f"@{row['username']}" if row["username"] else str(tg_id))
                     print(f"[{display}] {existing} exists — skipping (-f to regenerate)", flush=True)
                     continue
             if tg_id in needs and (tg_id, None) not in refreshed and (tg_id, tid) not in refreshed:
@@ -1258,11 +1291,11 @@ def _resolve_series_target(store: Store, raw: str):
         if wrow is not None and wrow["thread_num"] is not None:
             raise ConfigError(
                 f"{s!r} is a single-thread watch ({wrow['alias']}, thread #{num}) — target it with -s; "
-                "-m takes stored SERIES aliases (see `tgdigest board subscriptions`)"
+                "-m takes stored SERIES aliases (see `tgdigest board subs`)"
             )
         raise ConfigError(
             f"-m takes a stored SERIES alias, not {s!r}: the BOARD/SUBJECT-FILTER pair form no longer "
-            "addresses series in view/summarize — find the alias in `tgdigest board subscriptions`, "
+            "addresses series in view/summarize — find the alias in `tgdigest board subs`, "
             "or use -s for single-thread watches (thread URL / BOARD/THREAD-NUM)"
         )
     row = store.board_channel_by_alias(s.lower())
@@ -1303,7 +1336,7 @@ def _resolve_watch_target(store: Store, raw: str):
 
 
 def _board_spec_cell(row) -> str:
-    """One kind-aware spec rendering shared by the `board subscriptions` cells and board view headers.
+    """One kind-aware spec rendering shared by the `board subs` cells and board view headers.
 
     Series show their subject filter verbatim; WATCHES store their thread number as a sentinel
     filter, so theirs carries an explicit [watch] marker — otherwise `s/3754911` is indistinguishable
@@ -1345,7 +1378,7 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
     if unknown:
         raise ConfigError(
             f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing shown. "
-            "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER -a <alias>` "
+            "Subscribe one first with `tgdigest board sub -m BOARD/SUBJECT-FILTER -a <alias>` "
             "(series) or `-s 2ch thread URL / BOARD/THREAD-NUM -a <alias>` (watch)"
         )
 
@@ -1426,7 +1459,7 @@ def _cmd_board_subscriptions(
             if unknown:
                 raise ConfigError(
                     f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing removed "
-                    "(see `tgdigest board subscriptions` for what is stored)"
+                    "(see `tgdigest board subs` for what is stored)"
                 )
             for cid, row in targets.items():
                 if not dry_run:
@@ -1442,7 +1475,7 @@ def _cmd_board_subscriptions(
                 rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
 
         if not rows:
-            print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board subscribe -m 's/GNULinux thread' -a <alias>")
+            print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board sub -m 's/GNULinux thread' -a <alias>")
             return 0
 
         alias_w = max(len(str(r["alias"])) for r in rows) + 2
@@ -1557,7 +1590,7 @@ async def _board_sync_phase(store: Store, rows) -> set[int]:
                 )
                 continue
             synced.add(int(row["id"]))
-            # Same phrasing as `board subscribe`'s result line, so board sync narration is uniform;
+            # Same phrasing as `board sub`'s result line, so board sync narration is uniform;
             # lifecycle churn (freeze/reactivate) only shows up when there IS churn.
             line = f"  {res.alias}: adopted {len(res.adopted_threads)} thread(s), +{res.new_posts} post(s)"
             if res.deactivated:
@@ -1609,7 +1642,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                     failures += 1
                     print(
                         f"ERROR {str(raw).strip()}: not a stored board subscription — skipping. "
-                        "Subscribe it first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER -a <alias>` "
+                        "Subscribe it first with `tgdigest board sub -m BOARD/SUBJECT-FILTER -a <alias>` "
                         "(series) or `-s 2ch thread URL / BOARD/THREAD-NUM -a <alias>` (watch)",
                         file=sys.stderr,
                     )
@@ -1687,7 +1720,7 @@ def _run_global(settings: Settings, args: argparse.Namespace) -> int:
         return _global_update(settings)
     if args.command == "summarize":
         return _global_summarize(settings, args)
-    if args.command == "subscriptions":
+    if args.command == "subs":
         return _global_subscriptions(settings, show_all=getattr(args, "show_all", False))
     raise ConfigError(f"unknown global command {args.command!r}")  # argparse guards this; defensive only
 
@@ -1706,8 +1739,8 @@ def _global_update(settings: Settings) -> int:
         if not tg_tasks and not bd_rows:
             print(
                 "Nothing stored yet — nothing to update. Add subscriptions with:  "
-                "tgdigest telegram subscribe -c @username -a <alias>   or   "
-                "tgdigest board subscribe -m 's/GNULinux thread' -a <alias>",
+                "tgdigest telegram sub -c @username -a <alias>   or   "
+                "tgdigest board sub -m 's/GNULinux thread' -a <alias>",
                 flush=True,
             )
             return 0
@@ -1773,7 +1806,7 @@ def _global_subscriptions(settings: Settings, *, show_all: bool = False) -> int:
     Read-only by design: no `--remove` at the top level, because the alias pools are disjoint namespaces
     (rule 15) — a bare token can legitimately name subscriptions on both providers, so cross-provider
     removal would be ambiguous; kind-specific removal stays in the provider leaves where specs are
-    unambiguous. Each section prints bit-for-bit what that provider's own `subscriptions` command
+    unambiguous. Each section prints bit-for-bit what that provider's own `subs` command
     prints (pure DB, zero network), under the same phase banners as `_global_update`; empty stores yield
     each provider's honest "not yet stored" note. `--all` passes through to the BOARD side only — frozen
     threads marked `[inactive]`; telegram has no frozen concept and is unaffected."""
@@ -1801,8 +1834,8 @@ def _run(args: argparse.Namespace) -> int:
 def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
     """Dispatch for the telegram namespace — args.command is the leaf name (login/fetch/...)."""
 
-    if args.command == "subscriptions":
-        # opens its own Store (like board subscriptions — remove+list share one connection there too)
+    if args.command == "subs":
+        # opens its own Store (like board subs — remove+list share one connection there too)
         return _cmd_subscriptions(
             settings, getattr(args, "remove", None), dry_run=getattr(args, "dry_run", False)
         )
@@ -1822,7 +1855,7 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
             specs = getattr(args, "channel", None) or []
             settings = _with_limit(settings, getattr(args, "limit", None))
             if not specs and not store.list_channels():
-                print("No channels stored yet — add one with:  tgdigest telegram subscribe -c @username -a <alias>")
+                print("No channels stored yet — add one with:  tgdigest telegram sub -c @username -a <alias>")
                 return 0
             # Stored-only refresh in view/summarize naming (composites anchor ONE topic); resolved
             # before any network work. Unknown specs are never imported here — subscribe adds.
@@ -1830,7 +1863,7 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
             if unknown:
                 raise ConfigError(
                     f"not in the database: {', '.join(sorted(set(unknown)))} — nothing fetched. "
-                    "Add one first with `tgdigest telegram subscribe -c <spec> -a <alias>` "
+                    "Add one first with `tgdigest telegram sub -c <spec> -a <alias>` "
                     "(fetch only re-imports stored channels)"
                 )
             _, failures = asyncio.run(_fetch_phase(settings, store, tasks, mode="window"))
@@ -1840,21 +1873,21 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
         if args.command == "update":
             specs = getattr(args, "channel", None) or []
             if not specs and not store.list_channels():
-                print("No channels stored yet — nothing to update. Add one with:  tgdigest telegram subscribe -c @username -a <alias>")
+                print("No channels stored yet — nothing to update. Add one with:  tgdigest telegram sub -c @username -a <alias>")
                 return 0
             # Same contract as fetch: stored-only, composite-aware, resolved before any network work.
             tasks, unknown = _refresh_tasks(store, specs)
             if unknown:
                 raise ConfigError(
                     f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
-                    "Add one first with `tgdigest telegram subscribe -c <spec> -a <alias>` "
+                    "Add one first with `tgdigest telegram sub -c <spec> -a <alias>` "
                     "(update only catches up stored channels)"
                 )
             _, failures = asyncio.run(_fetch_phase(settings, store, tasks, mode="catchup"))
             print(f"Done: {failures} error(s).")
             return 1 if failures else 0
 
-        if args.command == "subscribe":
+        if args.command == "sub":
             return _cmd_subscribe(settings, store, args)
 
         # summarize (default command path)
@@ -1862,15 +1895,15 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def _run_board(settings: Settings, args: argparse.Namespace) -> int:
-    """Dispatch for the board namespace — args.command is the leaf name (subscribe/update/list/view/summarize/subscriptions).
+    """Dispatch for the board namespace — args.command is the leaf name (sub/update/list/view/summarize/subs).
 
     Boards have no login counterpart (api2ch is an anonymous read API), and [telegram].proxy never
     applies to board traffic; the api2ch client talks to public mirrors directly. Spec resolution,
     skip gates and error shapes mirror the telegram leaves so both namespaces behave identically."""
     cmd = args.command
 
-    if cmd == "subscribe":
-        # One entity per invocation (mirrors `telegram subscribe`): exactly one of -m/-s plus a
+    if cmd == "sub":
+        # One entity per invocation (mirrors `telegram sub`): exactly one of -m/-s plus a
         # user-chosen token. All DB-side validation happens before any client is created.
         with Store(settings.paths.db) as store:
             return _cmd_board_subscribe(store, args)
@@ -1882,7 +1915,7 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         specs = getattr(args, "specs", None) or []
         with Store(settings.paths.db) as store:
             if not specs and not store.list_board_channels():
-                print("No board subscriptions stored yet — nothing to update. Add one with:  tgdigest board subscribe -m 's/GNULinux thread' -a <alias>")
+                print("No board subscriptions stored yet — nothing to update. Add one with:  tgdigest board sub -m 's/GNULinux thread' -a <alias>")
                 return 0
             rows: list[object] = []
             seen_ids: set[int] = set()
@@ -1900,7 +1933,7 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
                 if unknown:
                     raise ConfigError(
                         f"not in the database: {', '.join(sorted(set(unknown)))} — nothing updated. "
-                        "Subscribe one first with `tgdigest board subscribe -m BOARD/SUBJECT-FILTER -a <alias>` "
+                        "Subscribe one first with `tgdigest board sub -m BOARD/SUBJECT-FILTER -a <alias>` "
                         "(update only catches up stored subscriptions)"
                     )
             else:
@@ -1920,7 +1953,7 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         print(f"Done: {len(synced)} subscription(s) updated, {failures} error(s).")
         return 1 if failures else 0
 
-    if cmd == "subscriptions":
+    if cmd == "subs":
         # opens its own Store (like its telegram sibling — remove+list share one connection)
         return _cmd_board_subscriptions(
             settings, getattr(args, "remove", None), show_all=getattr(args, "show_all", False),
@@ -1976,10 +2009,10 @@ def _check_board_token(store: Store, alias_raw: str) -> None:
 
 
 def _cmd_board_subscribe(store: Store, args: argparse.Namespace) -> int:
-    """`board subscribe`: register ONE subscription under a user-chosen alias and run its first pass.
+    """`board sub`: register ONE subscription under a user-chosen alias and run its first pass.
 
     Exactly one spec flag per invocation (argparse cannot enforce exclusivity of two optionals — the
-    runtime guard mirrors telegram subscribe's; aliases pair unambiguously with the entity they name).
+    runtime guard mirrors telegram sub's; aliases pair unambiguously with the entity they name).
     Everything the database knows is validated BEFORE any network work: spec syntax, pair ownership
     (cross-kind collisions are clean rc-2 errors), token shape and board-namespace uniqueness. An
     omitted `-a` prompts on stdin before the client exists (nothing is ever generated); when
@@ -1990,7 +2023,7 @@ def _cmd_board_subscribe(store: Store, args: argparse.Namespace) -> int:
     single_raw = getattr(args, "single", None)
     if bool(multi_raw) == bool(single_raw):  # covers both-missing and both-given
         raise ConfigError(
-            "board subscribe needs exactly one spec flag: `-m BOARD/SUBJECT-FILTER` for a thread "
+            "board sub needs exactly one spec flag: `-m BOARD/SUBJECT-FILTER` for a thread "
             "series or `-s THREAD` (a 2ch URL or BOARD/THREAD-NUM) for a single-thread watch — "
             "one entity per invocation"
         )
@@ -2072,7 +2105,7 @@ def _subscribe_watch_cli(store: Store, raw_spec: str, alias_raw: str) -> int:
 
 def _run_board_add_async(store: Store, *, board: str, alias: str, what: str,
                          subject_filter: str | None = None, thread_num: int | None = None) -> int:
-    """Client lifecycle for a `board subscribe` add (mirrors telegram's `_run_subscribe_async`).
+    """Client lifecycle for a `board sub` add (mirrors telegram's `_run_subscribe_async`).
     Storage and the first pass run inside boards.subscribe_*; any failure has already rolled back to
     exactly nothing there, so it surfaces as ERROR + exit 1 while ConfigErrors stay clean rc-2."""
     from . import boards as bdmod
@@ -2120,6 +2153,10 @@ def _silence_broken_pipe() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser, namespaces = _build_parser()
     args = parser.parse_args(argv)
+    # Hidden-alias normalization (v0.41): a typed legacy leaf name lands in args.command verbatim —
+    # fold it back to the canonical short spelling before any dispatch comparison runs.
+    if getattr(args, "command", None) in _LEGACY_COMMANDS:
+        args.command = _LEGACY_COMMANDS[args.command]
     if getattr(args, "command", None) is None:
         # Bare invocation (`tgdigest`, `tgdigest telegram`, `tgdigest board`): print that namespace's
         # help with rc 0 — the provider stamp picks the right parser; no command means nothing to run.

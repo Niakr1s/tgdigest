@@ -245,6 +245,7 @@ print("PASS --merged: gap rejection, inclusive-range label, single-day no-op sha
 store = Store(settings.paths.db)
 TG = 1001
 store.add_channel(TG, "testchannel", "Test Channel")
+store.set_channel_alias(TG, "testchannel")   # v0.41: alias-only filenames — the adopted own-name form keeps the old file name identical
 lo, hi = "2026-12-15T00:00:00+00:00", "2026-12-16T00:00:00+00:00"
 store.insert_posts(TG, [
     (1, lo, "exactly at start — included"),
@@ -359,6 +360,7 @@ print("PASS digest posts tail: mention linkification (paren/bracket/grouped/inve
 # mixed channel: media-only post counted but absent from prompt and tail; its id never rendered
 TG13 = 1013
 store.add_channel(TG13, "mixchan", "Mixed")
+store.set_channel_alias(TG13, "mixchan")   # v0.41: digests need a token; own-name adoption keeps the old file name
 store.insert_posts(TG13, [
     (1, lo, "text survives"),
     (2, "2026-12-15T06:00:00+00:00", ""),  # media-only -> skipped everywhere
@@ -373,20 +375,22 @@ assert "[#999](#999)" in c_mix and "https://t.me/mixchan/" not in c_mix, c_mix  
 
 TG14 = 1014
 store.add_channel(TG14, None, "No Name")  # username-less: plain-### headings work without any public URL
+store.set_channel_alias(TG14, "nonamechan")   # v0.41: filenames are alias-only — every digest scope needs its token
 store.insert_posts(TG14, [(1, lo, "anon post")])
 p_anon = dg.summarize_channel(settings, store, TG14, None, "No Name", period)
 c_anon = p_anon.read_text()
-assert p_anon.name == "telegram_tg1014_2026-12-15.md" and p_anon.parent == settings.paths.out_dir / "2026-12-15", \
+assert p_anon.name == "telegram_nonamechan_2026-12-15.md" and p_anon.parent == settings.paths.out_dir / "2026-12-15", \
         f"{p_anon}: daily digests live in per-period subdirectories of out/"
 assert "### 1\n\n*2026-12-15 03:00*" in c_anon, c_anon  # ref locates its heading by plain id...
 assert "t.me" not in c_anon and "[#999](#999)" in c_anon, c_anon  # ...no external URLs; username-less channels get clickable refs too
 dg._chat = real_chat
-print("PASS media-only exclusion from tail + username-less channels get headings too")
+print("PASS media-only exclusion from tail + username-less channels (alias-named) get headings too")
 
 # posts tail replaces the old cited-only appendix: EVERY in-period text post lands in the file
 # regardless of citations (deterministic), and a run whose summary cites nothing still gets it
 TGX = 1016
 store.add_channel(TGX, "citechan", "Cited Chan")
+store.set_channel_alias(TGX, "citechan")   # v0.41: digest needs a token; own-name adoption keeps the old file name
 store.insert_posts(TGX, [
     (1, lo, "cited post text"),
     (2, "2026-12-15T06:00:00+00:00", "uncited in-period post"),
@@ -443,6 +447,7 @@ lang_p.unlink()
 
 TG_LANG = 1025
 store.add_channel(TG_LANG, "langchan", "Lang Channel")
+store.set_channel_alias(TG_LANG, "langchan")   # v0.41: digest needs a token; own-name adoption keeps the old file name
 store.insert_posts(TG_LANG, [(1, lo, "ein Beitrag auf Deutsch — eine Nachricht")])
 
 sys_caps: list[str] = []
@@ -753,6 +758,7 @@ try:
     # A) summarize ALWAYS catches up first - even a channel fetched seconds ago; progress lines print
     TG3 = 1003
     store.add_channel(TG3, "freshchan", "Fresh Channel")
+    store.set_channel_alias(TG3, "freshchan")   # v0.41: digest needs a token; own-name adoption keeps the old file name
     store.insert_posts(TG3, [(1, p_yest_real.start_utc.isoformat(), "post inside yesterday's window")])
     store.touch_fetched(TG3, dt.datetime.now(dt.timezone.utc).isoformat())
     cli_mod._fetch_phase = spy_success
@@ -782,6 +788,7 @@ try:
     # NOT be digested; clean error, rc 1, no file (summarizing unrefreshed data would mislead)
     TG5 = 1005
     store.add_channel(TG5, "freshchan2", "Fresh Channel 2")
+    store.set_channel_alias(TG5, "freshchan2")   # v0.41: digest needs a token; own-name adoption keeps the old file name
     store.insert_posts(TG5, [(7, p_yest_real.start_utc.isoformat(), "another post in window")])
     cli_mod._fetch_phase = spy_raises
     err_bufC = io.StringIO()
@@ -822,6 +829,7 @@ try:
     # no LLM call, file untouched; the skip is reported on stdout and counted in Done
     TG_MIX = 1099
     store.add_channel(TG_MIX, "skipmix", "Skip Mix")
+    store.set_channel_alias(TG_MIX, "skipmix")   # v0.41: digest needs a token; own-name adoption keeps the old file name
     store.insert_posts(TG_MIX, [(9, p_yest_real.start_utc.isoformat(), "mixed-run post")])
 
     cli_mod._fetch_phase = spy_success
@@ -865,6 +873,7 @@ try:
     d_earlier = yday - dt.timedelta(days=1)            # the day before it
     tz_sys = p_yest_real.start_local.tzinfo
     store.add_channel(TG_MULT, "multichan", "Multi Day")
+    store.set_channel_alias(TG_MULT, "multichan")   # v0.41: digest needs a token; own-name adoption keeps the old file name
     for mid, day, txt in ((1, d_earlier, "post on the earlier day"), (2, yday, "post on yesterday")):
         stamp = dt.datetime.combine(day, dt.time.min, tzinfo=tz_sys).astimezone(dt.timezone.utc).isoformat()
         store.insert_posts(TG_MULT, [(mid, stamp, txt)])
@@ -1283,6 +1292,7 @@ TG_COLL = 1097
 raw_body = "**Recipe.**\n\nSecond paragraph.\n   \nThird line"
 flat_body = "**Recipe.**\nSecond paragraph.\nThird line"
 store.add_channel(TG_COLL, "collapsechan", "Collapse Chan")
+store.set_channel_alias(TG_COLL, "collapsechan")   # v0.41: digest needs a token; own-name adoption keeps the old file name
 store.insert_posts(TG_COLL, [(1, iso_a, raw_body)])
 
 out_cp = io.StringIO()
@@ -1377,7 +1387,7 @@ for bad in ("socksfactory/subscriptions", "ForumGroup/Sub_Topic9", "chan/", "/5"
         fmod.parse_channel_topic(bad)
         raise AssertionError(f"parse should reject {bad!r}")
     except ConfigError as exc:
-        assert "NUMERIC" in str(exc) and "subscriptions" in str(exc), str(exc)
+        assert "NUMERIC" in str(exc) and "subs" in str(exc), str(exc)
 print("PASS forum spec parsing: CHANNEL/TOPIC_ID numeric-slot shapes, t.me non-collision, garbage rejection")
 
 
@@ -1494,6 +1504,7 @@ try:
     ], topics=TOPICS_FIX)
     res1 = asyncio.run(fmod.fetch_channel(fc1, store, settings, "forumgroup"))
     assert res1.tg_id == TG_FORUM and res1.new_posts == 6
+    store.set_channel_alias(TG_FORUM, "forumgroup")   # v0.41: digests need a token; own-name adoption keeps every file name identical
     threads = {r["message_id"]: r["thread_id"] for r in store.conn.execute(
         "SELECT message_id, thread_id FROM posts WHERE channel_tg_id=?", (TG_FORUM,))}
     assert threads == {100: TA, 101: TA, 102: TA, 200: TB, 201: None, 202: None}, threads
@@ -1624,7 +1635,7 @@ try:
         rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", f"@forumgroup/{TA}"])
     assert rc == 0
     sv = out_tv.getvalue()
-    assert "@forumgroup (Forum Group) · topic Alpha topic — 3 post(s), oldest first · 1 media-only skipped" in sv, sv
+    assert "forumgroup (Forum Group) · topic Alpha topic — 3 post(s), oldest first · 1 media-only skipped" in sv, sv
     for frag in ("alpha root", "beta reply", "alpha child"):
         assert frag in sv
     for frag in ("gamma root", "delta general"):
@@ -1635,14 +1646,14 @@ try:
         rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", str(TG_FORUM) + "/" + str(TB),
                            "-c", f"@forumgroup/999"])
     sv2 = out_tv2.getvalue()
-    assert rc == 0 and "@forumgroup (Forum Group) · topic Beta topic — 1 post(s)" in sv2, sv2
+    assert rc == 0 and "forumgroup (Forum Group) · topic Beta topic — 1 post(s)" in sv2, sv2
     assert "· topic #999 — no posts stored" in sv2, f"unknown topic id falls back to '#id': {sv2}"
 
     out_tv3 = io.StringIO()
     with contextlib.redirect_stdout(out_tv3):
         rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@forumgroup"])
     sv3 = out_tv3.getvalue()
-    assert rc == 0 and "@forumgroup (Forum Group) — 6 post(s), oldest first · 1 media-only skipped" in sv3, sv3
+    assert rc == 0 and "forumgroup (Forum Group) — 6 post(s), oldest first · 1 media-only skipped" in sv3, sv3
     assert "delta general" in sv3 and "orphan reply" in sv3, "NULL-thread bucket shows only whole-channel"
     # grouped plain view: NULL section first, then topics by earliest post (#100 < #200)
     g0 = sv3.index("--- Topic: No topic ---")
@@ -1715,7 +1726,7 @@ try:
         rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"@forumgroup/{TA}"])
     assert rc == 0 and ac1.calls == [{"min_id": 300, "limit": None, "reply_to": TA}], (rc, ac1.calls)
     sa1 = out_a1.getvalue()
-    assert "Updating @forumgroup/501 ..." in sa1 and "@forumgroup/501: +1 new post(s)" in sa1, sa1
+    assert "Updating forumgroup/501 ..." in sa1 and "forumgroup/501: +1 new post(s)" in sa1, sa1   # stored token leads (v0.39+)
 
     # the same anchor via TB's numeric composite (TB watermark is 200; alias slots died with v0.40)
     ac2 = make_anchor_client([ForumMsg(302, "beta new", rep=200)])
@@ -1918,7 +1929,7 @@ session = "empty_cli.session"
 out_dir = "empty_out"
 credentials = "empty_creds.toml"    # absent — nothing is fetched here; pinned so discovery stays honest
 """)
-    for verb_argv, needle in ((["telegram", "fetch"], "subscribe"), (["telegram", "update"], "nothing to update")):
+    for verb_argv, needle in ((["telegram", "fetch"], "tgdigest telegram sub"), (["telegram", "update"], "nothing to update")):
         out_e = io.StringIO()
         with contextlib.redirect_stdout(out_e):
             rc = cli_mod.main([*verb_argv, "--config", "emptycfg.toml"])
@@ -1983,6 +1994,7 @@ _iso_now = dt.datetime.now(dt.timezone.utc).isoformat()
 
 # -- DB layer: stamping semantics --------------------------------------------------
 store.add_channel(SENDER_TG, "sendertest", "Sender Test")
+store.set_channel_alias(SENDER_TG, "sendertest")   # v0.41: digest needs a token; own-name adoption keeps the old file name
 store.insert_posts(SENDER_TG, [
     (1, "2026-12-15T10:00:00+00:00", "stamped but never resolved"),
     (2, "2026-12-15T11:00:00+00:00", "stamped via record_senders"),
@@ -2219,6 +2231,7 @@ try:
     # rendered from the channels table instead — username wins over title like any other author.
     SENDER_TG4, SENDER_TG5 = 3205, 3206
     store.add_channel(SENDER_TG4, "bcasttest", "Broadcast Test")
+    store.set_channel_alias(SENDER_TG4, "bcasttest")   # v0.41: digest needs a token; own-name adoption keeps the old file name
     store.add_channel(SENDER_TG5, None, "Solo Channel")  # no username -> title path
     fmod.resolve_channel = make_fake_resolve(SENDER_TG4, username="bcasttest")
     fc_bc = SenderClient([SenderMsg(50, sender_id=SENDER_TG4), SenderMsg(51, sender_id=-(10**12 + SENDER_TG4))])
@@ -2339,19 +2352,36 @@ print("PASS sender migration on legacy database (ALTER adds posts.sender_id)")
 # ------------------------------------------------------------------- aliases ----
 from tgdigest import aliases as amod  # noqa: E402
 
-# -- charset & own-username-clash pins --------------------------------------------------
+# -- charset & v0.41 pool pins --------------------------------------------------
 assert amod.valid_alias("subs") and amod.valid_alias("a_b_12") and amod.valid_alias("x" * 40)
 assert not amod.valid_alias("x"), "aliases need at least 2 chars"
 assert not amod.valid_alias("x" * 41), "the 40-char cap is strict"
 assert not amod.valid_alias("Subs") and not amod.valid_alias("foo bar") and not amod.valid_alias("foo-bar")
 assert not amod.valid_alias(None) and not amod.valid_alias(5) and not amod.valid_alias("")
-# the ONE dedicated clash message (v0.39): a token equal to its own channel's @username is refused by
-# every enforcing surface through this single builder — never the generic pool-holder wording
-assert amod.alias_username_clash("news_ru", "News_Ru") == (
-    "alias 'news_ru' must differ from the channel's @News_Ru — usernames are addressed with the "
-    "@ prefix (`-c @News_Ru`); pick a different user-chosen token"
-), "clash message is one shared pure-string builder; nothing is generated or adopted anymore"
-print("PASS alias charset: [a-z0-9_] 2–40 enforced; own-username clash has its one dedicated message")
+# the v0.39 clash builder is GONE since v0.41: a channel's token may equal its own @username
+assert not hasattr(amod, "alias_username_clash"), "the own-username-clash rule died with v0.41"
+
+# self-adoption exemption: reserved_tokens(except_tg_id=...) drops ONE channel's OWN reservations so
+# re-enrolling under its own @username never reads as a collision — another entity's hold still rejects.
+pool_p = Path("alias_pool.db")
+if pool_p.exists():
+    pool_p.unlink()
+ps = Store(pool_p)
+ps.add_channel(7001, "News_Ru", "News")
+ps.set_channel_alias(7001, "news_alias")
+full = amod.reserved_tokens(ps)
+assert full.get("news_ru", "").startswith("the @username handle of @News_Ru") and full.get("news_alias"), full
+excl = amod.reserved_tokens(ps, except_tg_id=7001)
+assert "news_ru" not in excl and "news_alias" not in excl, "self never counts as a collision"
+ps.add_channel(7002, "TakenUser", None)          # another entity's handle must still reserve against adoption
+ps.set_channel_alias(7002, "taken_tok")
+excl2 = amod.reserved_tokens(ps, except_tg_id=7001)
+assert excl2.get("takenuser", "").startswith("the @username handle of @TakenUser"), excl2
+assert excl2.get("taken_tok", "").startswith("the channel alias of"), excl2
+assert amod.reserved_tokens(ps, except_tg_id=7002).get("news_ru"), "exclusion is per-entity only"
+ps.close()
+pool_p.unlink()
+print("PASS alias charset: [a-z0-9_] 2–40 enforced; pool excludes the adopting entity's OWN reservations only")
 
 # -- legacy migrations (v0.40): alias survival + topic_subs drop/shell-delete + raw_json drop ----
 legacy_a = Path("legacy_aliases.db")
@@ -2514,7 +2544,7 @@ assert rc_vd == 2 and "DISABLED" in vd_txt and "#711" in vd_txt, (rc_vd, vd_txt)
 print("PASS view via aliases: bare channel + numeric composite scoping; alias slots die with v0.40;"
       " disabled topics are refused naming them — clean exit-2 before any output")
 
-# -- digest filename contract: v0.40 — EVERY topic scope keeps the _t<id> infix (no own-names) ----
+# -- digest filename contract: v0.41 — ALIAS ONLY; every topic scope keeps the _t<id> infix ----------
 dg._chat = lambda s, sys_p, user_c: "Body (#10)."
 p_av_t = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period,
                               thread_id=710, topic_title="Subscriptions")
@@ -2527,18 +2557,32 @@ store.conn.execute("UPDATE posts SET thread_id=999 WHERE channel_tg_id=? AND mes
 store.conn.commit()
 p_av_n = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period, thread_id=999)
 assert p_av_n == settings.paths.out_dir / period.label / f"telegram_aliasview_t999_{period.label}.md" and p_av_n.is_file(), p_av_n
-# channels that can never be named (no username, no title) keep the tg<id> fallback...
+# v0.41: the tg<id>/username fallbacks are DEAD — write surfaces refuse rows that carry no token,
+# naming the fix; read-only listings keep showing bare ids honestly (pinned in the subs section below).
 TG_TGFB = 5120
 store.add_channel(TG_TGFB, None, None)
 store.insert_posts(TG_TGFB, [(1, "2026-12-15T10:00:00+00:00", "nameless post")])
-p_fb = dg.summarize_channel(settings, store, TG_TGFB, None, None, period)
-assert p_fb == settings.paths.out_dir / period.label / f"telegram_tg{TG_TGFB}_{period.label}.md" and p_fb.is_file(), p_fb
-# ...and channels without a stored alias keep the bare-username form unchanged
+try:
+    dg.summarize_channel(settings, store, TG_TGFB, None, None, period)
+    raise AssertionError("a row with neither alias nor username must refuse a digest filename")
+except ConfigError as exc:
+    assert "no stored alias" in str(exc) and "telegram sub -c" in str(exc), str(exc)
+# ...and a bare username no longer names files either — same refusal, entity identified by @username
 TG_UNF = 5121
 store.add_channel(TG_UNF, "unfilledchan", "Unfilled")
 store.insert_posts(TG_UNF, [(1, "2026-12-15T11:00:00+00:00", "pre-fill post")])
-p_un = dg.summarize_channel(settings, store, TG_UNF, "unfilledchan", "Unfilled", period)
-assert p_un == settings.paths.out_dir / period.label / f"telegram_unfilledchan_{period.label}.md" and p_un.is_file(), p_un
+try:
+    dg.summarize_channel(settings, store, TG_UNF, "unfilledchan", "Unfilled", period)
+    raise AssertionError("the username fallback died with v0.41 — an alias-less row must refuse")
+except ConfigError as exc:
+    assert "@unfilledchan" in str(exc), str(exc)
+# the named fix works: assign a token and the digest writes under the plain alias name
+TG_FIX = 5123
+store.add_channel(TG_FIX, None, "Fixed Later")
+store.set_channel_alias(TG_FIX, "fixtok")
+store.insert_posts(TG_FIX, [(1, "2026-12-15T12:00:00+00:00", "fixed post")])
+p_fix = dg.summarize_channel(settings, store, TG_FIX, None, "Fixed Later", period)
+assert p_fix == settings.paths.out_dir / period.label / f"telegram_fixtok_{period.label}.md" and p_fix.is_file(), p_fix
 
 # -- CLI summarize: numeric composite end-to-end + disabled-topic refusal + lenient unknowns ----
 day_label = resolve_periods(flags(day="2026-12-15"))[0].label
@@ -2568,10 +2612,11 @@ assert rc_ce == 2 and "NUMERIC" in err_ce.getvalue(), (rc_ce, err_ce.getvalue())
 out_cu = io.StringIO(); err_cu = io.StringIO()
 with contextlib.redirect_stdout(out_cu), contextlib.redirect_stderr(err_cu):
     rc_cu = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "nosuchchan"])
-assert rc_cu == 1 and "subscribe" in err_cu.getvalue(), (rc_cu, err_cu.getvalue())
+assert rc_cu == 1 and "tgdigest telegram sub" in err_cu.getvalue(), (rc_cu, err_cu.getvalue())
 cli_mod._fetch_phase = prev_phase_av
-print("PASS digest filenames: every topic scope writes telegram_<alias>_t<id>_<period>.md under its day folder;"
-      " CLI numeric composite summarize + skip gate; disabled topics refused rc-2; alias slots are parse garbage")
+print("PASS digest filenames: alias-only since v0.41 (topic scopes keep the _t<id> infix under their day folder);"
+      " tokenless rows refuse with the fix named; CLI numeric composite summarize + skip gate;"
+      " disabled topics refused rc-2; alias slots are parse garbage")
 
 # -- `subscriptions` listing: channel rows + nested [x]/[ ] topic state lines -------------------
 out_sub2 = io.StringIO()
@@ -2584,7 +2629,7 @@ assert "ALIAS" in sub2_lines[0] and "TITLE" in sub2_lines[0] and "LAST FETCH" in
 firsts = {ln.split()[0] for ln in sub2_lines[1:] if ln.strip() and not ln.startswith("    ")}
 assert "aliasview" in firsts, "aliased channel leads with its token"
 assert "@unfilledchan" in firsts, "username'd channel without a stored alias falls back to @username"
-assert "tg5120" in firsts, "never-named channel falls back to tg<id>"
+assert "5120" in firsts, "never-named channel shows its bare numeric id (no tg prefix since v0.41)"
 # v0.40: topics NEST under their channel as [x]/[ ] state lines — no promoted rows, no target suffixes
 nested = {ln.strip() for ln in sub2_lines if ln.startswith("    ") and "#710" in ln}
 assert len(nested) == 1 and nested.pop().startswith("[x] #710 · Subscriptions ·"), \
@@ -2815,8 +2860,8 @@ try:
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "subnews", "-a", "othertok"])
     assert rc == 2 and "already subscribed as 'subnews'" in err_mis.getvalue(), (rc, err_mis.getvalue())
 
-    # -- username'd add with an explicit -a DIFFERING from its @username: accepted — mandatory user-chosen ----
-    # tokens must differ from the handle, and nothing is derived anywhere anymore (canonical adoption died in v0.39) ---
+    # -- username'd add with an explicit -a DIFFERING from its @username: accepted — user-chosen tokens, ----
+    # nothing derived anywhere; an own-@username token is equally legal since v0.41 (pinned below) ---
     TG_SUBU = 6102
     fake_resolve_u = make_fake_resolve(TG_SUBU, username="LiveUser", title=None)
     fmod.resolve_channel = fake_resolve_u
@@ -2841,25 +2886,33 @@ try:
     assert rc_lv == 0 and out_lv.getvalue().startswith("livefan"), out_lv.getvalue()
     assert "@LiveUser" not in out_lv.getvalue(), "the user-chosen token leads; @username is only a fallback label"
 
-    # -- explicit -a equal to the channel's OWN @username on a brand-new row: refused post-resolution (where ----
-    # its username-ness is first known), clean rc-2, NOTHING stored by construction ------------------------------
+    # -- v0.41: an explicit -a equal to the channel's OWN @username on a brand-new row is ACCEPTED ----
+    # (the clash rule died with v0.41 — pool checks never reserved against the adopting entity itself) ---
     TG_SUBE = 6109
     fmod.resolve_channel = make_fake_resolve(TG_SUBE, username="ClashUser", title=None)
-    err_clash = io.StringIO()
-    with contextlib.redirect_stderr(err_clash):
-        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@clashuserish", "-a", "clashuser"])
-    assert rc == 2 and "must differ from the channel's @ClashUser" in err_clash.getvalue(), (rc, err_clash.getvalue())
-    assert not any(r["tg_id"] == TG_SUBE for r in store.list_channels()), "a clashed token must store nothing"
+    fc_e = FakeClient([FakeMsg(71)])
 
-    # -- the same equality on a STORED row is caught locally at zero network (boom stays armed) ------------------
-    fmod.start_client = boom_start
+    async def fake_start_e(*a, **kw):
+        return fc_e
+
+    fmod.start_client = fake_start_e
+    out_cl = io.StringIO()
+    with contextlib.redirect_stdout(out_cl):
+        rc = cli_mod.main(["telegram", "sub", "--config", "config.toml", "-c", "@clashuserish", "-a", "clashuser"])
+    assert rc == 0 and store.channel_alias(TG_SUBE) == "clashuser" and store.channel_whole(TG_SUBE) == 1, \
+        (rc, out_cl.getvalue(), store.channel_alias(TG_SUBE))
+    assert "alias clashuser" in out_cl.getvalue(), out_cl.getvalue()
+
+    # -- the same equality on a row that ALREADY carries a different token: no rename surface — clean ----
+    # rc-2 naming the stored token (the old dedicated clash error is gone; this is plain mismatch behavior) --
+    fmod.start_client = boom_start   # stored-row check — zero network, boom stays armed
     err_clash2 = io.StringIO()
     with contextlib.redirect_stderr(err_clash2):
-        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "livefan", "-a", "liveuser"])
-    assert rc == 2 and "must differ from the channel's @LiveUser" in err_clash2.getvalue(), (rc, err_clash2.getvalue())
+        rc = cli_mod.main(["telegram", "sub", "--config", "config.toml", "-c", "livefan", "-a", "liveuser"])
+    assert rc == 2 and "already subscribed as 'livefan'" in err_clash2.getvalue(), (rc, err_clash2.getvalue())
     assert store.channel_alias(TG_SUBU) == "livefan", "the refused assignment must not touch the row"
 
-    # -- omitted -a on a brand-new username'd channel: the PROMPT loop rejects equality inside itself -------------
+    # -- v0.41: omitted -a on a brand-new username'd channel: EMPTY stdin input adopts its own @username ----
     TG_SUBN = 6107
     fmod.resolve_channel = make_fake_resolve(TG_SUBN, username="AdoptedUser", title=None)
     fc_ad = FakeClient([FakeMsg(51)])
@@ -2868,15 +2921,50 @@ try:
         return fc_ad
 
     fmod.start_client = fake_start_adopt
-    _stdin_responses[:] = ["adopteduser", "pickme"]   # equal to the @username -> re-asked -> accepted
+    _stdin_responses[:] = [""]   # blank input adopts the resolved @username (lowercased to fit the shape)
     err_ad = io.StringIO()
     out_ad = io.StringIO()
     with contextlib.redirect_stdout(out_ad), contextlib.redirect_stderr(err_ad):
-        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@adoptish"])
+        rc = cli_mod.main(["telegram", "sub", "--config", "config.toml", "-c", "@adoptish"])
     assert rc == 0, (rc, out_ad.getvalue(), err_ad.getvalue())
-    assert store.channel_alias(TG_SUBN) == "pickme" and store.channel_whole(TG_SUBN) == 1
-    assert "must differ from the channel's @AdoptedUser" in err_ad.getvalue(), err_ad.getvalue()
-    assert err_ad.getvalue().count("try again") == 1, err_ad.getvalue()   # exactly one re-ask narrated
+    assert store.channel_alias(TG_SUBN) == "adopteduser" and store.channel_whole(TG_SUBN) == 1
+    assert "alias adopteduser" in out_ad.getvalue(), out_ad.getvalue()
+    assert err_ad.getvalue() == "", f"adoption is silent — no re-ask narration: {err_ad.getvalue()!r}"
+
+    # -- _prompt_alias adoption semantics pinned directly (pure stdin, zero DB): blank adopts lowercased ----
+    # @username; a too-short username fails the shape check INSIDE the loop and re-asks; EOF stays rc-2. ---
+    _stdin_responses[:] = [""]
+    assert cli_mod._prompt_alias("unit", lambda a: None, adopt_username="FooBar") == "foobar"
+    err_pa = io.StringIO()
+    _stdin_responses[:] = ["", "goodtok"]   # adopting "x" is shape-garbage -> re-ask narrated -> accepted
+    with contextlib.redirect_stderr(err_pa):
+        got_pa = cli_mod._prompt_alias("unit", lambda a: cli_mod._check_alias_token(a, {}, "unit"),
+                                       adopt_username="X")
+    assert got_pa == "goodtok" and err_pa.getvalue().count("try again") == 1, (got_pa, err_pa.getvalue())
+    _stdin_responses[:] = []   # EOF: still a clean ConfigError naming `-a`, never a hang or an adoption guess
+    try:
+        cli_mod._prompt_alias("unit", lambda a: None, adopt_username="FooBar")
+        raise AssertionError("EOF must degrade to ConfigError")
+    except ConfigError as exc:
+        assert "no alias entered" in str(exc) and "`-a <alias>`" in str(exc), str(exc)
+
+    # -- stored row WITHOUT a token but WITH an @username: the prompt adopts it too — and its own username ----
+    # reservation must NOT read as a pool collision (the except_tg_id exemption at work). -------------------
+    TG_SUBA = 6114
+    store.add_channel(TG_SUBA, "AdoptStored", None)
+    fmod.resolve_channel = make_fake_resolve(TG_SUBA, username="AdoptStored", title=None)
+    fc_sa = FakeClient([])
+
+    async def fake_start_sa(*a, **kw):
+        return fc_sa
+
+    fmod.start_client = fake_start_sa
+    _stdin_responses[:] = [""]
+    out_sa = io.StringIO()
+    with contextlib.redirect_stdout(out_sa), contextlib.redirect_stderr(io.StringIO()):
+        rc = cli_mod.main(["telegram", "sub", "--config", "config.toml", "-c", str(TG_SUBA)])
+    assert rc == 0 and store.channel_alias(TG_SUBA) == "adoptstored" and store.channel_whole(TG_SUBA) == 1, \
+        (rc, out_sa.getvalue(), store.channel_alias(TG_SUBA))
     # whole-scope row without a stored token: subscribe assigns one (legacy rows can look like this)
     store.add_channel(6103, None, "Repair Me")
     fmod.resolve_channel = make_fake_resolve(6103, username=None, title="Repair Me")
@@ -3056,6 +3144,18 @@ finally:
     if real_sub_start is not None:
         fmod.start_client = real_sub_start
 
+# -- v0.41: a token equal to its own @username is reachable through BOTH spec forms -----------------------
+TG_CHE = 6195
+store.add_channel(TG_CHE, "CheBru", "Che Bru Channel")
+store.set_channel_alias(TG_CHE, "chebru")   # adoption-style row: the token IS the lowercased @username
+store.insert_posts(TG_CHE, [(1, "2026-12-15T14:00:00+00:00", "dual-form post")])
+for spec_d in ("chebru", "@CheBru", "@CHEBRU"):   # bare token (alias map) and @username forms land on the SAME row
+    out_d = io.StringIO()
+    with contextlib.redirect_stdout(out_d):
+        rc_d = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", spec_d])
+    assert rc_d == 0 and out_d.getvalue().startswith("chebru") and "dual-form post" in out_d.getvalue(), \
+        (spec_d, rc_d, out_d.getvalue()[:200])
+
 # -- subscriptions listing shows the new channels + nested [x]/[ ] forum-topic state --------------
 out_al = io.StringIO()
 with contextlib.redirect_stdout(out_al):
@@ -3067,13 +3167,15 @@ assert "[x] #91 · First topic · 1 post(s)" in al_txt, f"enabled topic nests un
 assert "[ ] #92 · Second topic · [closed] · 0 post(s)" in al_txt, \
     f"disabled + closed topic stays visible as a state line: {al_txt}"
 
-print("PASS telegram subscribe: -c argparse-required (no -t anymore), pool/shape validation before any network,"
-      " mandatory-token rule (a token must DIFFER from the channel's own @username — locally for stored rows,"
-      " post-resolution inside fetch.subscribe_channel for brand-new ones), optional -a (stdin prompt loops that"
-      " re-ask on shape/own-username/collision problems naming the holder; EOF degrades to rc-2 with zero writes),"
-      " forum disable prompt (positions/ranges, empty keeps all, garbage rc-2 before any write) with disabled-topic"
-      " posts NEVER imported, first-window import kwargs, exact rollback on failure (fresh rows cascade their"
-      " disabled state; existing rows restore whole/alias/disable), zero-network pure-report re-registration")
+print("PASS telegram sub: -c argparse-required (no -t anymore), pool/shape validation before any network,"
+      " v0.41 own-username adoption (explicit -a equal to the channel's @username ACCEPTED; blank prompt input"
+      " adopts it lowercased — including stored tokenless rows whose own username reservation never reads as a"
+      " collision), optional -a (stdin prompt loops that re-ask on shape/collision problems naming the holder;"
+      " EOF degrades to rc-2 with zero writes), forum disable prompt (positions/ranges, empty keeps all,"
+      " garbage rc-2 before any write) with disabled-topic posts NEVER imported, first-window import kwargs,"
+      " exact rollback on failure (fresh rows cascade their disabled state; existing rows restore"
+      " whole/alias/disable), zero-network pure-report re-registration, and an adopted token reachable through"
+      " BOTH spec forms (bare alias and @username)")
 # --------------------------------------------------- 2ch board storage ----
 # Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —
 # the api2ch fetch layer lands on top in a later commit. Isolated scratch DBs keep every count exact,
@@ -4822,7 +4924,7 @@ print("PASS listing prettification: ellipsis on truncated table titles; nested f
 # --- CLI ergonomics pins: bare-invocation help, top-level --config precedence, --dry-run removals ----
 # A) Bare invocations print their namespace's help with rc 0 (exploration-friendly); invalid choices
 #    still die in argparse — the guard-loop entries above already pin that shape for specifiers.
-for argv_bare, needle_bare in (([], "usage: tgdigest"), (["telegram"], "login"), (["board"], "subscribe"), (["board"], "--provider")):
+for argv_bare, needle_bare in (([], "usage: tgdigest"), (["telegram"], "login"), (["board"], "subs"), (["board"], "--provider")):
     out_bare, err_bare = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out_bare), contextlib.redirect_stderr(err_bare):
         rc_bare = cli_mod.main(argv_bare)
@@ -4834,6 +4936,20 @@ try:
     raise AssertionError("invalid choice must stay rc 2")
 except SystemExit as exc:
     assert exc.code == 2, exc.code
+
+# A2) v0.41 hidden leaf aliases (sub/subs canonical): the old long names keep parsing and dispatching —
+#     most of this suite still invokes them by their OLD names on purpose — but they never render in help,
+#     and usage lines never enumerate choices (metavar COMMAND), so nothing leaks through either surface.
+import re as _re_alias  # noqa: E402
+p_alias, ns_alias = cli_mod._build_parser()
+buf_top = io.StringIO()
+p_alias.print_help(buf_top)
+top_txt = buf_top.getvalue()
+assert not _re_alias.search(r"(?m)^    (subscribe|subscriptions)\s", top_txt), \
+    f"hidden legacy names must not appear as help entries: {top_txt}"
+for _usage_p in (p_alias, *ns_alias.values()):
+    _u = _usage_p.format_usage()
+    assert "COMMAND" in _u and "{" not in _u, _u
 
 # B) Help wording pins: --last-days reads "ending yesterday"; --config documents the discovery order.
 out_help = io.StringIO()
@@ -4849,8 +4965,12 @@ assert "ending yesterday" in h_txt and "$TGDIGEST_CONFIG" in h_txt, h_txt
 #    top path here points at the EMPTY store, the leaf at the global one: opposite results prove precedence.
 out_tc = io.StringIO()
 with contextlib.redirect_stdout(out_tc):
-    rc_tc = cli_mod.main(["--config", "emptycfg.toml", "subscriptions"])
+    rc_tc = cli_mod.main(["--config", "emptycfg.toml", "subscriptions"])   # legacy spelling — hidden alias normalizes
 assert rc_tc == 0 and "No subscriptions stored yet" in out_tc.getvalue(), out_tc.getvalue()
+out_tc2 = io.StringIO()
+with contextlib.redirect_stdout(out_tc2):
+    rc_tc2 = cli_mod.main(["--config", "emptycfg.toml", "subs"])           # canonical twin — identical output proves one dispatch path
+assert rc_tc2 == 0 and out_tc2.getvalue() == out_tc.getvalue(), (out_tc2.getvalue(), out_tc.getvalue())
 out_ov = io.StringIO()
 with contextlib.redirect_stdout(out_ov):
     rc_ov = cli_mod.main(["--config", "emptycfg.toml", "subscriptions", "--config", "globalcfg.toml"])
