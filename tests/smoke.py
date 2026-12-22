@@ -1230,16 +1230,18 @@ for legacy in ("login", "fetch", "topics", "view", "aliases", "channels"):
 print("PASS provider namespaces: targeted commands nested under `telegram`; bare telegram-only forms exit 2"
       " (global update/summarize pinned in the global-commands section)")
 
-# Removed listing commands are a clean cut too: telegram topics/aliases/channels and board aliases
-# no longer exist — argparse rejects each leaf with usage + exit 2 (no deprecation shims).
-for removed in (("telegram", "topics"), ("telegram", "aliases"), ("telegram", "channels"), ("board", "aliases")):
+# Removed listing commands are a clean cut too: telegram aliases/channels and board aliases no longer
+# exist — argparse rejects each leaf with usage + exit 2 (no deprecation shims). `topics` re-entered
+# the telegram namespace in v0.49 as a MANAGEMENT command, so it is pinned in its own section below;
+# the BARE top-level form stays rejected here like every other targeted command.
+for removed in (("telegram", "aliases"), ("telegram", "channels"), ("board", "aliases")):
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             cli_mod.main([*removed, "--config", "config.toml"])
         raise AssertionError(f"`{' '.join(removed)}` must be gone after the cleanup")
     except SystemExit as exc:
         assert exc.code == 2, (removed, exc.code)
-print("PASS removed commands: telegram topics/aliases/channels + board aliases exit 2 at argparse")
+print("PASS removed commands: telegram aliases/channels + board aliases exit 2 at argparse")
 
 # ---------------------------------------------------------- spec resolution ----
 # Numeric specs are ambiguous in Telethon (a bare int is only ever PeerUser), so resolve probes
@@ -1853,15 +1855,18 @@ try:
 
     fmod.start_client = boom_start
 
-    # v0.40: targeting a DISABLED topic is refused naming it — its posts were never imported, so an
-    # anchored catch-up cannot fetch what the subscription excludes
+    # v0.49 store-all: an anchored refresh of a DISABLED topic is ALLOWED with stderr narration — its
+    # posts are stored regardless, so the catch-up simply keeps them fresh (boom factory must NOT fire)
     store.set_disabled_topics(TG_FORUM, [TB])
+    ac4 = make_anchor_client([ForumMsg(303, "beta while disabled", rep=200)])
     err_bd = io.StringIO()
-    with contextlib.redirect_stderr(err_bd):
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_bd):
         rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"@forumgroup/{TB}"])
     bd_txt = err_bd.getvalue()
-    assert rc == 2 and "DISABLED" in bd_txt and "#502" in bd_txt and not boom, (rc, bd_txt)
+    assert rc == 0 and ac4.calls == [{"min_id": 302, "limit": None, "reply_to": TB}], (rc, ac4.calls)
+    assert "DISABLED" in bd_txt and "#502" in bd_txt and "telegram topics" in bd_txt, (rc, bd_txt)
     store.set_disabled_topics(TG_FORUM, [])   # restore enabled state for the pins below
+    fmod.start_client = boom_start            # invalid-spec pins below must stay network-free again
 
     # non-numeric slot garbage dies in parse — exit 2 before any resolution
     err_ba = io.StringIO()
@@ -1875,8 +1880,8 @@ try:
         rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"nosuchgroup/{TA}"])
     assert rc == 2 and "not in the database" in err_bu.getvalue() and not boom, (rc, err_bu.getvalue())
 
-    # default-all refreshes (v0.40): EVERY stored channel refreshes whole — one plain task each,
-    # disabled topics filtered inside the download itself; shells no longer exist to enumerate
+    # default-all refreshes (v0.40): EVERY stored channel refreshes whole — one plain task each;
+    # v0.49 store-all: disabled topics' posts ride along in storage, hidden only at read time; shells no longer exist
     default_tasks: list = []
 
     async def spy_default(settings_, store_, tasks, **kw):
@@ -1982,48 +1987,44 @@ try:
     assert rc_cp == 2 and "no longer exists" in cp_txt and "v0.40" in cp_txt, (rc_cp, cp_txt)
     assert any(r["tg_id"] == TG_FORUM for r in store.list_channels()), "rejected composite removal must delete nothing"
 
-    # -- never-store filter (v0.40): messages stamped into DISABLED topics are NEVER imported ------
-    # resolution happens per batch BEFORE insert; unresolvable chains keep everything (no silent data
-    # loss), and one enumeration serves both the filter and _stamp_threads (no double RPC) ---------
+    # -- v0.49 STORE-ALL: disabled topics' posts ARE imported; the flag is read-time only -----------
+    # nothing is filtered at import anymore, so toggling state is instantly reversible with no backfill
     TG_DIS = 3020   # fresh id — TG_TS (record_thread_info fixture) already lives at 3010
-    TD_A, TD_B = 801, 802            # TD_B is disabled — its posts must never reach SQLite
+    TD_A, TD_B = 801, 802            # TD_B is disabled — its posts are stored anyway, just hidden later
     fmod.resolve_channel = make_fake_entity(TG_DIS, username="dischan", title="Disable Group")
     store.add_channel(TG_DIS, "dischan", "Disable Group")   # FK parent must exist before the state rows
     store.set_disabled_topics(TG_DIS, [TD_B])
     disc_topics = [SimpleNamespace(id=TD_A, title="Keep topic", top_message=10, closed=False),
                    SimpleNamespace(id=TD_B, title="Drop topic", top_message=20, closed=True)]
 
-    # first window: the enabled post and the NULL-bucket post land; the disabled one never exists
+    # first window: EVERY post lands in SQLite regardless of topic state — including the disabled one
     fc_dis = ForumClient([ForumMsg(5, "keep post", rep=TD_A),      # chains to an ENABLED topic
                          ForumMsg(6, "drop post", rep=TD_B),       # chains to the DISABLED topic
                          ForumMsg(7, "general post")],             # no reply -> NULL bucket
                         topics=disc_topics)
     res_dis = asyncio.run(fmod.fetch_channel(fc_dis, store, settings, "dischan"))
-    assert fc_dis.topic_calls, f"a disabled-topic download must enumerate once: {fc_dis.topic_calls}"
+    assert fc_dis.topic_calls, f"a forum download must enumerate once: {fc_dis.topic_calls}"
     dis_rows = {int(r["message_id"]): r for r in store.channel_posts(TG_DIS)}
-    assert set(dis_rows) == {5, 7}, f"posts stamped into the disabled topic must never be stored: {dis_rows.keys()}"
-    assert res_dis.new_posts == 2 and dis_rows[5]["thread_id"] == TD_A and dis_rows[7]["thread_id"] is None
+    assert set(dis_rows) == {5, 6, 7}, f"store-all must keep disabled-topic posts too: {dis_rows.keys()}"
+    assert res_dis.new_posts == 3 and dis_rows[5]["thread_id"] == TD_A \
+        and dis_rows[6]["thread_id"] == TD_B and dis_rows[7]["thread_id"] is None
     # enumeration titles are cached for BOTH topics — the subscriptions listing shows [ ] state lines
     disc_cached = {int(t["topic_id"]): t for t in store.list_topics(TG_DIS)}
     assert set(disc_cached) == {TD_A, TD_B} and disc_cached[TD_B]["title"] == "Drop topic"
 
-    # later catch-ups keep the same contract; watermark honesty: enabled-topic watermarks derive
-    # from stored posts alone (the disabled topic stays at 0 forever — nothing was ever imported)
+    # later catch-ups behave the same; watermarks derive from ALL stored posts now — the disabled
+    # topic tracks its real watermark exactly like any enabled one (nothing was ever filtered out)
     fc_dis2 = ForumClient([ForumMsg(8, "keep newer", rep=TD_A), ForumMsg(9, "drop newer", rep=TD_B)],
                           topics=disc_topics)
     res_dis2 = asyncio.run(fmod.update_channel(fc_dis2, store, settings, "dischan"))
-    dis_rows2 = {int(r["message_id"]): r for r in store.channel_posts(TG_DIS)}
-    assert set(dis_rows2) == {5, 7, 8}, f"catch-up must keep filtering disabled-topic stamps: {dis_rows2.keys()}"
-    assert res_dis2.new_posts == 1
-    assert store.topic_watermark(TG_DIS, TD_A) == 8 and store.topic_watermark(TG_DIS, TD_B) == 0
+    dis_rows2 = {int(r["message_id"]) for r in store.channel_posts(TG_DIS)}
+    assert dis_rows2 == {5, 6, 7, 8, 9}, f"store-all catch-up must keep everything: {dis_rows2}"
+    assert res_dis2.new_posts == 2
+    assert store.topic_watermark(TG_DIS, TD_A) == 8 and store.topic_watermark(TG_DIS, TD_B) == 9
 
-    # re-enabling makes the SAME posts importable again (state is editable only via the table rows —
-    # there is no management surface; this is exactly how a user would flip it back by hand)
-    store.set_disabled_topics(TG_DIS, [])
-    fc_dis3 = ForumClient([ForumMsg(9, "drop newer", rep=TD_B)], topics=disc_topics)
-    res_dis3 = asyncio.run(fmod.update_channel(fc_dis3, store, settings, "dischan"))
-    assert 9 in {int(r["message_id"]) for r in store.channel_posts(TG_DIS)}, \
-        "re-enabling must let the previously filtered posts import on the next pass"
+    # there is no import-time re-enable story anymore — state only changes READ-time visibility.
+    # The `topics` command (pinned in its own section below) flips this row instantly; storage never
+    # needs backfill because nothing was ever missed.
 
     # -- v0.48 wire-anchor attribution (probe-verified against live forum data) --------------------
     TG_WIRE = 3021   # fresh ids; topics/posts are channel-scoped so small numbers never collide
@@ -2062,21 +2063,22 @@ try:
         "top_id anchor + general-bucket heuristic must stamp without any stored ancestor"
     assert res_w.thread_stamped == 2
 
-    # disabled GENERAL topic: the heuristic stamp makes unanchored traffic filterable too -------------
+    # disabled GENERAL topic under store-all: the heuristic still stamps unanchored traffic, but the
+    # post is STORED like everything else — only read-time surfaces hide it ---------------------------
     TG_WDIS = 3022
     fmod.resolve_channel = make_fake_entity(TG_WDIS, username="wdisan", title="Wire Disable Group")
     store.add_channel(TG_WDIS, "wdisan", "Wire Disable Group")
-    store.set_disabled_topics(TG_WDIS, [WG_GEN])   # General muted -> its (unanchored) traffic never imports
+    store.set_disabled_topics(TG_WDIS, [WG_GEN])   # General muted -> stamping still happens; storage does not care
     fc_wd = ForumClient([
-        ForumMsg(611, "general chatter"),                   # stamped 1 by the heuristic -> FILTERED out
+        ForumMsg(611, "general chatter"),                   # stamped 1 by the heuristic -> stored (hidden at read time)
         ForumMsg(612, "beta post", rep=None, top=431),     # anchored to an enabled topic -> stored
     ], topics=[SimpleNamespace(id=WG_GEN, title="General", top_message=None, closed=False),
                SimpleNamespace(id=431, title="Beta", top_message=None, closed=False)])
     res_wd = asyncio.run(fmod.fetch_channel(fc_wd, store, settings, "wdisan"))
-    assert len(fc_wd.topic_calls) == 1, f"one enumeration must serve filter + stamping: {fc_wd.topic_calls}"
+    assert len(fc_wd.topic_calls) == 1, f"stamping enumerates exactly once: {fc_wd.topic_calls}"
     wd_rows = {int(r["message_id"]): r for r in store.channel_posts(TG_WDIS)}
-    assert set(wd_rows) == {612} and wd_rows[612]["thread_id"] == 431, \
-        f"disabled-General heuristic stamps must filter like any other disabled topic: {wd_rows.keys()}"
+    assert set(wd_rows) == {611, 612} and wd_rows[611]["thread_id"] == WG_GEN and wd_rows[612]["thread_id"] == 431, \
+        f"store-all must keep disabled-General posts too: {wd_rows.keys()}"
 
     # empty store -> honest notes pointing at subscribe, zero network (checked before any client work)
     Path("emptycfg.toml").write_text("""\
@@ -2103,10 +2105,11 @@ finally:
 print("PASS forum topics: stamping (batch + cross-run chains), non-forum/RPCError paths, topic digests"
       " in isolation, grouped whole-channel output (view+prompt section order), NULL-bucket-first rule,"
       " view/summarize scoping, anchored composite refreshes (topic-watermark catch-up + reply_to windows),"
-      " disabled-topic refusals rc-2 before any network, default-all whole-channel enumeration, [x]/[ ]"
-      " nested state listing, atomic plain-spec removal validation with composite refusal, v0.48 wire-anchor"
-      " stamps (reply_to_top_id resolves without any stored ancestor), phantom-top rejection,"
-      " general-bucket ⇒ id-1 heuristic incl. disabled-General filtering, empty-store notes")
+      " v0.49 store-all (disabled topics' posts ARE stored; anchored refresh of a disabled topic allowed"
+      " with stderr narration), default-all whole-channel enumeration, [x]/[ ] nested state listing,"
+      " atomic plain-spec removal validation with composite refusal, v0.48 wire-anchor stamps"
+      " (reply_to_top_id resolves without any stored ancestor), phantom-top rejection,"
+      " general-bucket ⇒ id-1 heuristic incl. disabled-General stamping, empty-store notes")
 
 # ------------------------------------------------------ sender attribution ----
 from telethon.tl.functions.users import GetUsersRequest  # noqa: E402
@@ -2673,9 +2676,9 @@ assert store.channel_alias(TG_AV) is None and not hasattr(res_av, "aliases_fille
 
 # The manual regime seeds what resolution needs (exactly what `telegram subscribe` will do in CLI form):
 store.set_channel_alias(TG_AV, "aliasview")
-store.set_disabled_topics(TG_AV, [711])   # Beta Chat disabled — its posts were never imported
+store.set_disabled_topics(TG_AV, [711])   # Beta Chat disabled — v0.49: its posts ARE stored, just hidden at read time
 
-# -- view through aliases: bare channel + NUMERIC composite; alias slots and disabled topics refused --
+# -- view through aliases: bare channel + NUMERIC composite; alias slots die, disabled topics narrate --
 out_va = io.StringIO(); err_va = io.StringIO()
 with contextlib.redirect_stdout(out_va), contextlib.redirect_stderr(err_va):
     rc_va = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview/710"])
@@ -2685,23 +2688,27 @@ assert "beta one" not in va_txt and "general post" not in va_txt, "topic scoping
 out_vb = io.StringIO()
 with contextlib.redirect_stdout(out_vb):
     rc_vb = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview"])
-assert rc_vb == 0 and all(t in out_vb.getvalue() for t in ("subs one", "beta one", "general post")), (
-    "bare alias views the whole channel — disabling never retroactively deletes stored history, so"
-    " this fixture's post-711-import disable still shows it; only fresh imports are filtered")
+vb_txt = out_vb.getvalue()
+assert rc_vb == 0 and "subs one" in vb_txt and "general post" in vb_txt, vb_txt
+assert "beta one" not in vb_txt and "hidden in disabled topic" in vb_txt, \
+    f"v0.49 read-time exclusion: a whole-channel view hides disabled topics' stored posts (counted): {vb_txt}"
 # v0.40: topic slots are NUMERIC ids only — a former topic-alias token is just an unknown spec now
 out_vc = io.StringIO(); err_vc = io.StringIO()
 with contextlib.redirect_stdout(out_vc), contextlib.redirect_stderr(err_vc):
     rc_vc2 = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "subs_feed"])
 assert rc_vc2 == 2 and out_vc.getvalue() == "" and "not in the database" in err_vc.getvalue(), \
     (rc_vc2, err_vc.getvalue())
-# targeting a DISABLED topic is refused with an error naming it — its posts were never imported
+# v0.49: an explicit target on a DISABLED topic is ALLOWED — shown with a stderr narration, never silent
 out_vd = io.StringIO(); err_vd = io.StringIO()
 with contextlib.redirect_stdout(out_vd), contextlib.redirect_stderr(err_vd):
     rc_vd = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview/711"])
 vd_txt = out_vd.getvalue() + err_vd.getvalue()
-assert rc_vd == 2 and "DISABLED" in vd_txt and "#711" in vd_txt, (rc_vd, vd_txt)
+assert rc_vd == 0 and "beta one" in out_vd.getvalue(), (rc_vd, vd_txt)
+assert "DISABLED" in err_vd.getvalue() and "#711" in err_vd.getvalue() and "telegram topics" in err_vd.getvalue(), \
+    (rc_vd, err_vd.getvalue())
 print("PASS view via aliases: bare channel + numeric composite scoping; alias slots die with v0.40;"
-      " disabled topics are refused naming them — clean exit-2 before any output")
+      " whole-channel views hide disabled topics' posts at read time; explicit disabled targets allowed"
+      " with stderr narration")
 
 # -- digest filename contract: v0.41 — ALIAS ONLY; every topic scope keeps the _t<id> infix ----------
 dg._chat = lambda s, sys_p, user_c: "Body (#10)."
@@ -2757,11 +2764,15 @@ out_csk = io.StringIO(); err_csk = io.StringIO()
 with contextlib.redirect_stdout(out_csk), contextlib.redirect_stderr(err_csk):
     rc_csk = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/710"])
 assert rc_csk == 0 and "exists — skipping" in out_csk.getvalue(), out_csk.getvalue()
-# a DISABLED topic is refused at queue time: rc-2 naming it, zero work (its posts were never imported)
+# v0.49 store-all: a DISABLED topic is allowed at queue time with stderr narration — its posts are
+# stored, so the digest proceeds under the _t<id> name like any explicit scope
 out_cd = io.StringIO(); err_cd = io.StringIO()
 with contextlib.redirect_stdout(out_cd), contextlib.redirect_stderr(err_cd):
     rc_cd = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-15", "-c", "aliasview/711"])
-assert rc_cd == 2 and "DISABLED" in err_cd.getvalue(), (rc_cd, err_cd.getvalue())
+cd_out, cd_err = out_cd.getvalue(), err_cd.getvalue()
+cli_digest_d = settings.paths.out_dir / day_label / f"telegram_aliasview_t711_{day_label}.md"
+assert rc_cd == 0 and cli_digest_d.is_file() and "DISABLED" in cd_err and "#711" in cd_err \
+    and "telegram topics" in cd_err, (rc_cd, cd_out, cd_err)
 # non-numeric slot garbage dies in parse — exit 2 before any resolution or refresh (topic aliases are gone)
 out_ce = io.StringIO(); err_ce = io.StringIO()
 with contextlib.redirect_stdout(out_ce), contextlib.redirect_stderr(err_ce):
@@ -2775,7 +2786,7 @@ assert rc_cu == 1 and "tgdigest telegram sub" in err_cu.getvalue(), (rc_cu, err_
 cli_mod._fetch_phase = prev_phase_av
 print("PASS digest filenames: alias-only since v0.41 (topic scopes keep the _t<id> infix under their day folder);"
       " tokenless rows refuse with the fix named; CLI numeric composite summarize + skip gate;"
-      " disabled topics refused rc-2; alias slots are parse garbage")
+      " disabled topics digested when explicitly targeted (narrated on stderr); alias slots are parse garbage")
 
 # -- `subscriptions` listing: channel rows + nested [x]/[ ] topic state lines -------------------
 out_sub2 = io.StringIO()
@@ -3214,15 +3225,17 @@ try:
         return fc_subf
 
     fmod.start_client = fake_start_subf
-    _stdin_responses[:] = ["2"]   # list position 2 -> topic #92 disabled; #91's post must import
+    _stdin_responses[:] = ["2"]   # list position 2 -> topic #92 disabled; v0.49 store-all: BOTH posts import
     out_sf = io.StringIO()
     with contextlib.redirect_stdout(out_sf):
         rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", str(TG_SUBF), "-a", "subfan"])
     assert rc == 0, (rc, out_sf.getvalue())
     assert store.channel_alias(TG_SUBF) == "subfan" and store.disabled_topic_ids(TG_SUBF) == {92}
     sf_rows = {int(r["message_id"]): r for r in store.channel_posts(TG_SUBF)}
-    assert set(sf_rows) == {41}, f"a disabled topic's posts must never be imported: {sf_rows.keys()}"
-    assert "1 topic(s) disabled" in out_sf.getvalue(), out_sf.getvalue()
+    assert set(sf_rows) == {41, 42}, f"store-all imports disabled topics' posts too: {sf_rows.keys()}"
+    assert sf_rows[42]["thread_id"] == 92, "the disabled topic's post is stamped like any other"
+    assert "1 topic(s) disabled" in out_sf.getvalue() and "posts stored but hidden" in out_sf.getvalue(), \
+        out_sf.getvalue()
 
     # -- a garbage disable answer is rc-2 BEFORE the first write — retryable with zero residue -------
     TG_SUBG = 6111
@@ -3325,20 +3338,144 @@ with contextlib.redirect_stdout(out_al):
     rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml"])
 al_txt = out_al.getvalue()
 assert rc == 0 and "subnews" in al_txt, (rc, al_txt[:300])
-# subfan's enumeration cached both topics: #91 enabled with its imported post, #92 disabled and empty
+# subfan's enumeration cached both topics: #91 enabled with its post, #92 disabled — and v0.49
+# store-all means #92 counts its stored (hidden) post too
 assert "[x] #91 · First topic · 1 post(s)" in al_txt, f"enabled topic nests under its channel: {al_txt}"
-assert "[ ] #92 · Second topic · [closed] · 0 post(s)" in al_txt, \
-    f"disabled + closed topic stays visible as a state line: {al_txt}"
+assert "[ ] #92 · Second topic · [closed] · 1 post(s)" in al_txt, \
+    f"disabled + closed topic stays visible as a state line with its real stored count: {al_txt}"
 
 print("PASS telegram sub: -c argparse-required (no -t anymore), pool/shape validation before any network,"
       " v0.41 own-username adoption (explicit -a equal to the channel's @username ACCEPTED; blank prompt input"
       " adopts it lowercased — including stored tokenless rows whose own username reservation never reads as a"
       " collision), optional -a (stdin prompt loops that re-ask on shape/collision problems naming the holder;"
       " EOF degrades to rc-2 with zero writes), forum disable prompt (positions/ranges, empty keeps all,"
-      " garbage rc-2 before any write) with disabled-topic posts NEVER imported, first-window import kwargs,"
+      " garbage rc-2 before any write) with v0.49 store-all (disabled topics' posts ARE imported, kept"
+      " hidden from read-time surfaces), first-window import kwargs,"
       " exact rollback on failure (fresh rows cascade their disabled state; existing rows restore"
       " whole/alias/disable), zero-network pure-report re-registration, and an adopted token reachable through"
       " BOTH spec forms (bare alias and @username)")
+
+# --------------------------------------------------- telegram topics (v0.49) ----
+# Interactive topic management on a stored forum group: live enumeration, [x]/[ ] state + post-count
+# listing, position/range toggles that flip instantly, garbage answers rc-2 BEFORE any write.
+TG_TM = 6130
+TM_1, TM_2, TM_STRAY = 901, 902, 903     # TM_STRAY is stamp-only: stored posts know it, enumeration does not
+store.add_channel(TG_TM, "topman", "Topic Mgmt")
+store.set_channel_alias(TG_TM, "topman")
+store.insert_posts(TG_TM, [(1, "2026-12-15T09:00:00+00:00", "general one"),
+                           (2, "2026-12-15T09:30:00+00:00", "beta one"),
+                           (3, "2026-12-15T10:00:00+00:00", "stray one")])
+store.conn.execute("UPDATE posts SET thread_id=? WHERE channel_tg_id=? AND message_id IN (1)", (TM_1, TG_TM))
+store.conn.execute("UPDATE posts SET thread_id=? WHERE channel_tg_id=? AND message_id IN (2)", (TM_2, TG_TM))
+store.conn.execute("UPDATE posts SET thread_id=? WHERE channel_tg_id=? AND message_id IN (3)", (TM_STRAY, TG_TM))
+store.conn.commit()
+store.set_disabled_topics(TG_TM, [TM_2])   # Beta starts disabled; General and the stray stay enabled
+
+tm_topics = [SimpleNamespace(id=TM_1, title="General", top_message=None, closed=False),
+             SimpleNamespace(id=TM_2, title="Beta Chat", top_message=None, closed=True)]
+
+real_tm_resolve = fmod.resolve_channel
+real_tm_start = getattr(fmod, "start_client", None)
+builtins.input = _fake_input
+
+
+def run_topics(answer: str | None, client):
+    """Run `telegram topics -c topman` with one canned stdin answer (None ⇒ EOF); returns (rc, out, err)."""
+    fmod.resolve_channel = make_fake_entity(TG_TM, username="topman", title="Topic Mgmt")
+
+    async def tm_start(*a, **kw):
+        return client
+
+    fmod.start_client = tm_start
+    _stdin_responses[:] = [] if answer is None else [answer]
+    out_t, err_t = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_t), contextlib.redirect_stderr(err_t):
+        rc = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", "topman"])
+    return rc, out_t.getvalue(), err_t.getvalue()
+
+
+try:
+    # whole-channel specs only — a /TOPIC_ID composite is refused rc-2 before ANY client creation
+    tm_boom = []
+
+    async def tm_boom_start(*a, **kw):
+        tm_boom.append(a)
+        raise AssertionError("validation must not create a client")
+
+    fmod.start_client = tm_boom_start
+    err_tc = io.StringIO()
+    with contextlib.redirect_stderr(err_tc):
+        rc_tc = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", f"topman/{TM_1}"])
+    assert rc_tc == 2 and "whole channels only" in err_tc.getvalue() and not tm_boom, (rc_tc, err_tc.getvalue())
+
+    # unknown channel → rc-2 naming subscribe, still zero network
+    err_tu = io.StringIO()
+    with contextlib.redirect_stderr(err_tu):
+        rc_tu = cli_mod.main(["telegram", "topics", "--config", "config.toml", "-c", "nosuchtopman"])
+    assert rc_tu == 2 and "not in the database" in err_tu.getvalue() and "tgdigest telegram sub" in err_tu.getvalue() \
+        and not tm_boom, (rc_tu, err_tu.getvalue())
+
+    # non-forum channel: enumeration answers with an RPCError → clean rc-2, nothing written
+    rc_nf, out_nf, err_nf = run_topics("", ForumClient([], topics=[], rpc_error=True))
+    assert rc_nf == 2 and "not a forum group" in err_nf and store.disabled_topic_ids(TG_TM) == {TM_2}, \
+        (rc_nf, err_nf.getvalue())
+
+    # happy path: listing pins ([x]/[ ] markers, closed flag, post counts incl. the stamp-only topic),
+    # then position 1 toggles General OFF — report lines + XOR state, posts untouched throughout
+    rc_t1, out_t1, _ = run_topics("1", ForumClient([], topics=tm_topics))
+    assert rc_t1 == 0, out_t1
+    assert "Topic Mgmt" in out_t1 and "3 topic(s):" in out_t1, out_t1
+    assert "[1] · [x] · #901 · General · 1 post(s)" in out_t1, out_t1
+    assert "[2] · [ ] · #902 · Beta Chat · [closed] · 1 post(s)" in out_t1, out_t1
+    assert "[3] · [x] · #903 · 1 post(s)" in out_t1, f"stamp-only topic stays toggleable: {out_t1}"
+    assert "#901 «General» — disabled" in out_t1 and "Toggled 1 topic(s)" in out_t1, out_t1
+    assert store.disabled_topic_ids(TG_TM) == {TM_2, TM_1}, store.disabled_topic_ids(TG_TM)
+
+    # toggling is instantly reversible: the SAME position flips it back, state returns exactly
+    rc_t2, out_t2, _ = run_topics("1", ForumClient([], topics=tm_topics))
+    assert rc_t2 == 0 and "#901 «General» — enabled" in out_t2, out_t2
+    assert store.disabled_topic_ids(TG_TM) == {TM_2}, "flip back must restore the exact prior state"
+
+    # inclusive ranges flip multiple positions at once: "2..3" toggles Beta BACK ON and the stray OFF
+    rc_t3, out_t3, _ = run_topics("2..3", ForumClient([], topics=tm_topics))
+    assert rc_t3 == 0 and store.disabled_topic_ids(TG_TM) == {TM_STRAY}, store.disabled_topic_ids(TG_TM)
+    assert "#902 «Beta Chat» — enabled" in out_t3 and "#903 — disabled" in out_t3 and "Toggled 2 topic(s)" in out_t3, \
+        out_t3
+
+    # empty input and EOF are listing-only: rc 0, honest no-change note, ZERO state movement
+    rc_te, out_te, _ = run_topics("", ForumClient([], topics=tm_topics))
+    assert rc_te == 0 and "No change" in out_te and store.disabled_topic_ids(TG_TM) == {TM_STRAY}, \
+        (rc_te, out_te)
+    rc_tf, out_tf, _ = run_topics(None, ForumClient([], topics=tm_topics))   # exhausted stdin ⇒ EOFError
+    assert rc_tf == 0 and "No change" in out_tf and store.disabled_topic_ids(TG_TM) == {TM_STRAY}, \
+        (rc_tf, out_tf)
+
+    # garbage answers are a clean ConfigError BEFORE any write — state stays exactly as it was
+    for bad in ("x", "0", "4"):
+        rc_bg, _, err_bg = run_topics(bad, ForumClient([], topics=tm_topics))
+        assert rc_bg == 2 and store.disabled_topic_ids(TG_TM) == {TM_STRAY}, (bad, rc_bg, err_bg.getvalue())
+
+    # the read-time consequence: whole-channel view hides ONLY the now-disabled stray topic — General
+    # and Beta are both enabled again after the flips, and their posts were never lost at any point
+    # (store-all: every toggle above moved visibility only, storage stayed intact throughout)
+    out_tv = io.StringIO()
+    with contextlib.redirect_stdout(out_tv):
+        rc_tv = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "topman"])
+    tv_txt = out_tv.getvalue()
+    assert rc_tv == 0 and "general one" in tv_txt and "beta one" in tv_txt, tv_txt
+    assert "stray one" not in tv_txt and "hidden in disabled topic" in tv_txt, tv_txt
+
+finally:
+    builtins.input = _real_input
+    fmod.resolve_channel = real_tm_resolve
+    if real_tm_start is not None:
+        fmod.start_client = real_tm_start
+
+print("PASS telegram topics (v0.49): whole-channel-only rc-2 before any client, unknown-spec/sub hint,"
+      " non-forum clean refusal, [x]/[ ] + post-count listing incl. stamp-only topics, instant reversible"
+      " position/range toggles with report lines, empty/EOF listing-only, garbage rc-2 zero-write,"
+      " read-time hiding confirmed on a freshly toggled row")
+
 # --------------------------------------------------- 2ch board storage ----
 # Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —
 # the api2ch fetch layer lands on top in a later commit. Isolated scratch DBs keep every count exact,

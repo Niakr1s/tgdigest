@@ -232,9 +232,9 @@ def _build_parser() -> argparse.ArgumentParser:
     subsc = tg_sub.add_parser(
         "sub", parents=[cfg],
         help="register one channel under a user-chosen alias and import its first window. On forum "
-               "groups every topic is listed at subscribe time — name the ones to DISABLE on stdin and "
-               "their posts are never imported at all (no management surface yet; edit disabled_topics "
-               "rows by hand to change scope later). Aliases are user-chosen, never generated; `-a` is "
+               "groups every topic is listed at subscribe time — name the ones to DISABLE on stdin; "
+               "their posts ARE stored (v0.49 store-all) but hidden from view/summarize until "
+               "re-enabled with `telegram topics -c <spec>`. Aliases are user-chosen, never generated; `-a` is "
                "optional on paper — omitting it prompts on stdin (blank adopts the channel's own "
                "@username when it has one). A token equal to ANOTHER entity's username/alias stays "
                "refused. Re-registering an enrolled entity just reports its stored token. First-window "
@@ -249,6 +249,19 @@ def _build_parser() -> argparse.ArgumentParser:
         "-a", "--alias", metavar="ALIAS", dest="alias",
         help="spec token [a-z0-9_], 2–40 chars, unique across the whole telegram namespace — optional "
              "on paper: omitting it prompts on stdin (blank input adopts a channel's own @username)",
+    )
+
+    topicmg = tg_sub.add_parser(
+        "topics", parents=[cfg],
+        help="manage one forum group's topics interactively (v0.49): list every topic live with its "
+             "[x] enabled / [ ] disabled state and stored post count, then type the positions to TOGGLE "
+             "(each named topic flips instantly — no confirmation). Disabled topics' posts stay stored "
+             "and are only hidden from whole-channel view/summarize, so flipping back is lossless",
+    )
+    topicmg.add_argument(
+        "-c", "--channel", metavar="SPEC", dest="chan_spec", required=True,
+        help="forum group to manage — numeric id, stored alias, @username or t.me link (whole channel "
+             "only; CHANNEL/TOPIC_ID composites are refused)",
     )
 
     view = tg_sub.add_parser(
@@ -608,7 +621,7 @@ def _cmd_subscriptions(
             if not known:
                 continue
             disabled = store.disabled_topic_ids(tg)
-            # most-posted first, empties (incl. never-imported disabled topics) by id — scannable in one screenful
+            # most-posted first, empties by id — scannable in one screenful (v0.49: disabled topics count their stored posts too)
             for tid in sorted(known, key=lambda t: (-counts.get(t, 0), t)):
                 mark = "[ ]" if tid in disabled else "[x]"   # v0.40 enable/disable state
                 bits = [f"{mark} #{tid}"]                    # marker + id read as one unit
@@ -669,20 +682,49 @@ def _prompt_alias(what: str, check: Callable[[str], None], *, adopt_username: st
         return candidate
 
 
-# Inclusive `a..b` position range of the disable prompt's answer ("2..4"); single positions are plain digits.
+# Inclusive `a..b` position range of a topic-list answer ("2..4"); single positions are plain digits.
 _DISABLE_RANGE_RE = re.compile(r"(\d+)\.\.(\d+)")
+
+
+def _parse_topic_selection(raw: str, n_by_pos: dict[int, int], total: int) -> set[int]:
+    """Parse a topic-list answer into topic ids — shared by the sub-time disable prompt and the
+    `topics` management command (v0.49). The user types LIST POSITIONS, not topic ids; accepted
+    forms are positions and inclusive `a..b` ranges mixed with commas/spaces ("1,3 5..7"). Garbage
+    (non-numeric token, out-of-range position, reversed range) is a clean ConfigError — callers run
+    this BEFORE any write, so rc-2 leaves zero residue."""
+    picked: set[int] = set()
+    for token in re.split(r"[,\s]+", raw):
+        if not token:
+            continue
+        m = _DISABLE_RANGE_RE.fullmatch(token)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                raise ConfigError(f"range {token} is reversed — expected the lower position first (a..b, 1–{total})")
+            positions: list[int] = list(range(a, b + 1))
+        elif token.isdigit():
+            positions = [int(token)]
+        else:
+            raise ConfigError(
+                f"cannot read {token!r} as a topic list position — enter positions like 1,3 or inclusive "
+                f"ranges like 2..4 (the list has {total} topic(s))"
+            )
+        for pos in positions:
+            if pos < 1 or pos > total:
+                raise ConfigError(f"position {pos} is out of range — the list has {total} topic(s)")
+            picked.add(n_by_pos[pos])
+    return picked
 
 
 def _prompt_disabled_topics(topics: list) -> set[int]:
     """stdin question at subscribe time: which forum topics stay OUT of scope (v0.40).
 
     Lists the group's topics ascending by id as `[n]  #tid · title · [closed]` — list POSITIONS, not
-    topic ids, are what the user types back (ForumTopic carries no post count, so none is shown). The
-    answer accepts positions and inclusive `a..b` ranges mixed with commas/spaces ("1,3 5..7"); EMPTY
-    input (or EOF/Ctrl-C) disables nothing and proceeds — the safe default, since keeping everything
-    just means more stored data. Garbage (non-numeric token, out-of-range position, reversed range) is
-    a clean ConfigError: subscribe runs this before its first write, so rc-2 leaves zero residue and
-    stays retryable."""
+    topic ids, are what the user types back (ForumTopic carries no post count, so none is shown; the
+    `topics` command shows state + counts instead). The answer accepts positions and inclusive
+    `a..b` ranges mixed with commas/spaces ("1,3 5..7") via `_parse_topic_selection`. EMPTY input
+    (or EOF/Ctrl-C) disables nothing and proceeds — the safe default. Garbage is a clean ConfigError:
+    subscribe runs this before its first write, so rc-2 leaves zero residue and stays retryable."""
     ordered = sorted(topics, key=lambda t: int(t.id))          # ascending by id — list positions are stable
     if not ordered:                                            # defensive; the caller only prompts for real lists
         return set()
@@ -706,28 +748,117 @@ def _prompt_disabled_topics(topics: list) -> set[int]:
         return set()          # unanswered prompt = safe default: nothing disabled
     if not raw:
         return set()
-    picked: set[int] = set()
-    for token in re.split(r"[,\s]+", raw):
-        if not token:
-            continue
-        m = _DISABLE_RANGE_RE.fullmatch(token)
-        if m:
-            a, b = int(m.group(1)), int(m.group(2))
-            if a > b:
-                raise ConfigError(f"range {token} is reversed — expected the lower position first (a..b, 1–{total})")
-            positions: list[int] = list(range(a, b + 1))
-        elif token.isdigit():
-            positions = [int(token)]
-        else:
-            raise ConfigError(
-                f"cannot read {token!r} as a topic list position — enter positions like 1,3 or inclusive "
-                f"ranges like 2..4 (the list has {total} topic(s); empty input keeps all of them)"
-            )
-        for pos in positions:
-            if pos < 1 or pos > total:
-                raise ConfigError(f"position {pos} is out of range — the list has {total} topic(s)")
-            picked.add(n_by_pos[pos])
-    return picked
+    return _parse_topic_selection(raw, n_by_pos, total)
+
+
+def _cmd_topics(settings: Settings, store: Store, chan_spec: str) -> int:
+    """Interactive forum-topic management for ONE stored channel (v0.49's `telegram topics`).
+
+    Lists the group's topics live (same enumeration + cache refresh subscribe uses), each with its
+    [x]/[ ] enabled/disabled state and stored post count, then prompts for the positions to TOGGLE —
+    each named topic flips its state instantly (enable ⇄ disable) and is reported; no confirmation.
+    Empty input or EOF just lists (rc 0); garbage answers are a clean ConfigError BEFORE any write.
+
+    Store-all architecture note: toggling never touches stored posts — disabled topics' posts stay in
+    SQLite and are merely hidden from whole-channel view/summarize surfaces until re-enabled, so the
+    operation is lossless and needs no backfill. Specs are whole-channel only (numeric id, stored
+    alias, @username or t.me link); a `/TOPIC_ID` composite is refused rc-2 naming `view`. Unknown
+    channels are never managed here — they need subscribing first."""
+    from .fetch import cache_forum_topics, resolve_channel, start_client
+
+    chan_part, tslot = parse_channel_topic(chan_spec)   # garbage slots raise ConfigError (exit 2)
+    if tslot is not None:
+        raise ConfigError(
+            "`telegram topics` manages whole channels only — drop the /TOPIC_ID slot "
+            "(to look at one topic use `tgdigest telegram view -c <spec>/<topic>`)"
+        )
+    spec = normalize_channel_spec(chan_part)
+
+    by_id, by_user, by_alias = _snapshot(store)
+    row = _resolve_row(spec, by_id, by_user, by_alias)
+    if row is None:
+        raise ConfigError(
+            f"{str(chan_spec).strip()} is not in the database — subscribe it first with "
+            "`tgdigest telegram sub -c <spec> -a <alias>` (topics manages stored channels only)"
+        )
+    tg = int(row["tg_id"])
+    label = _tg_token(row)
+    # rule 15: aliases are a database-side surface — live Telethon calls get the stored username/id.
+    live_spec = row["username"] or tg
+
+    async def enumerate_live():
+        client = await start_client(settings)
+        try:
+            entity = await resolve_channel(client, live_spec)
+            return await cache_forum_topics(client, entity, store)   # None ⇒ not a forum
+        finally:
+            await client.disconnect()
+
+    enumerated = asyncio.run(enumerate_live())
+    if enumerated is None:
+        raise ConfigError(f"{label} is not a forum group — it has no topics to manage")
+
+    # Union with anything the store already knows (cached titles ∪ stored post stamps), so closed or
+    # vanished topics stay toggleable exactly like `subs` keeps them visible. Ascending by id — list
+    # positions are stable, same convention as the subscribe-time prompt.
+    enum_by_id = {int(t.id): t for t in enumerated}
+    cached = {int(t["topic_id"]): t for t in store.list_topics(tg)}
+    counts = store.topic_post_counts(tg)
+    known = sorted(set(enum_by_id) | set(cached) | set(counts))
+    if not known:
+        print(f"{label} — no forum topics found (nothing to toggle)")
+        return 0
+
+    n_by_pos = {pos: tid for pos, tid in enumerate(known, 1)}
+    total = len(known)
+    disabled = store.disabled_topic_ids(tg)
+
+    head = f"Forum group {label}"
+    if row["title"]:
+        head += f" «{row['title']}»"
+    print(f"{head} — {total} topic(s):", flush=True)
+    for pos, tid in enumerate(known, 1):
+        mark = "[ ]" if tid in disabled else "[x]"
+        bits = [f"[{pos}]", mark, f"#{tid}"]
+        t = enum_by_id.get(tid) or cached.get(tid)
+        title = ""
+        closed = False
+        if t is not None:
+            title = str((t["title"] if isinstance(t, dict) else getattr(t, "title", "")) or "").strip()
+            closed = bool((t["closed"] if isinstance(t, dict) else getattr(t, "closed", False)))
+        if title:
+            bits.append(_ellipsis(title))
+        if closed:
+            bits.append("[closed]")
+        bits.append(f"{counts.get(tid, 0)} post(s)")
+        print("  " + " · ".join(bits), flush=True)
+
+    try:
+        raw = input(
+            "Enter the topics to toggle (positions like 1,3 or inclusive ranges like 2..4; empty keeps everything as is): "
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("No change — nothing toggled.")
+        return 0
+    if not raw:
+        print("No change — nothing toggled.")
+        return 0
+
+    picked = _parse_topic_selection(raw, n_by_pos, total)   # garbage ⇒ rc-2 BEFORE any write
+    store.set_disabled_topics(tg, sorted(disabled ^ picked))  # XOR flip — instantly reversible
+    for tid in sorted(picked):
+        state = "disabled" if tid not in disabled else "enabled"   # `disabled` is the PRE-flip set: absent ⇒ it just went dark
+        t = enum_by_id.get(tid) or cached.get(tid)
+        title = ""
+        if t is not None:
+            title = str((t["title"] if isinstance(t, dict) else getattr(t, "title", "")) or "").strip()
+        name = f"#{tid}" + (f" «{_ellipsis(title)}»" if title else "")
+        print(f"  {name} — {state}", flush=True)
+    print(
+        f"Toggled {len(picked)} topic(s). Disabled topics' posts stay stored and hidden from "
+        f"whole-channel view/summarize until re-enabled — run this command again to flip back."
+    )
+    return 0
 
 
 def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -> int:
@@ -859,7 +990,7 @@ def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | s
     name = f"@{res.username}" if res.username else (res.title or f"id {res.tg_id}")
     line = f"  {name}: alias {res.alias}, +{res.new_posts} new post(s)"
     if res.disabled_topics:
-        line += f" · {res.disabled_topics} topic(s) disabled"
+        line += f" · {res.disabled_topics} topic(s) disabled (posts stored but hidden from view/summarize; `telegram topics -c <spec>` toggles them)"
     if res.forum_topics or res.thread_stamped:
         line += f" · forum: {res.forum_topics} topic(s), {res.thread_stamped} post(s) stamped"
     print(line, flush=True)
@@ -871,8 +1002,9 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
 
     All specs are validated first (unknown spec → ConfigError before any output),
     like `update` and `subscriptions --remove`. Specs may carry a `/TOPIC_ID` suffix to scope the view
-    to one forum topic — NUMERIC ids only since v0.40, and targeting a DISABLED topic is refused with
-    an error naming it; targets dedupe on (channel, resolved topic id).
+    to one forum topic — NUMERIC ids only since v0.40; v0.49 store-all: an explicit target on a DISABLED
+    topic is allowed (its posts are stored) with a stderr narration, while whole-channel views hide
+    disabled topics' sections at read time; targets dedupe on (channel, resolved topic id).
     Media-only posts are skipped (stored but never shown, like in digests) and counted in the
     header so nothing hides silently. Channel specs resolve numeric ids first, then stored aliases;
     @username addressing requires its prefix since v0.39 (rule 15), and headers lead with the alias when one exists.
@@ -895,12 +1027,12 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     by_id, by_user, by_alias = _snapshot(store)
     # keyed by (tg_id, topic id) so `-c chan/5 -c chan/109` shows two scopes of one group;
     # values are channel rows, insertion order preserved for output order. Topic slots are NUMERIC
-    # ids only since v0.40 (individually-subscribed topic aliases died with it); targeting a DISABLED
-    # topic is refused here — its posts were never imported — like any other validation failure,
-    # raised before any output.
+    # ids only since v0.40 (individually-subscribed topic aliases died with it); v0.49 store-all: an
+    # explicit target on a DISABLED topic is ALLOWED — its posts are stored and get shown, narrated
+    # on stderr so the inclusion is never silent. Whole-channel views hide disabled topics' sections
+    # at read time instead.
     targets: dict[tuple[int, int | None], object] = {}
     unknown: list[str] = []
-    bad_topics: list[str] = []
     for raw in specs:
         chan_part, tslot = parse_channel_topic(raw)  # ConfigError on garbage specs propagates (exit 2)
         spec = normalize_channel_spec(chan_part)
@@ -911,19 +1043,16 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         tg = int(row["tg_id"])
         tid: int | None = tslot   # numeric ids need no existence check (empty scope just prints a note)
         if tid is not None and tid in store.disabled_topic_ids(tg):
-            bad_topics.append(
-                f"{raw.strip()} — topic #{tid} of {_tg_token(row)} is DISABLED: its posts were never "
-                f"imported (the state lives in the disabled_topics table; `tgdigest telegram subs` marks it [ ])"
+            print(
+                f"warning: topic #{tid} of {_tg_token(row)} is DISABLED — its posts are stored but "
+                f"hidden from whole-channel surfaces; included here because explicitly targeted "
+                f"(toggle state with `tgdigest telegram topics -c <spec>`)",
+                file=sys.stderr,
             )
-            continue
         targets.setdefault((tg, tid), row)
-    if unknown or bad_topics:
-        problems = []
-        if unknown:
-            problems.append(f"not in the database: {', '.join(sorted(set(unknown)))}")
-        problems.extend(bad_topics)
+    if unknown:
         raise ConfigError(
-            f"{'; '.join(problems)} — nothing shown. "
+            f"not in the database: {', '.join(sorted(set(unknown)))} — nothing shown. "
             "Add one first with `tgdigest telegram sub -c <spec> -a <alias>`; a group's topics and "
             "their enabled/disabled state are listed by `tgdigest telegram subs`"
         )
@@ -945,6 +1074,15 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             tname = store.topic_title(tg_id, tid)
             scope = f" · topic {tname}" if tname else f" · topic #{tid}"
         rows = store.channel_posts(tg_id, thread_id=tid)
+        # v0.49 read-time exclusion: a WHOLE-CHANNEL view hides posts stamped into disabled topics
+        # (store-all — they are in SQLite); an explicitly targeted topic shows everything.
+        hidden = 0
+        if tid is None:
+            dis = store.disabled_topic_ids(tg_id)
+            if dis:
+                visible_rows = [r for r in rows if (r["thread_id"] or None) not in dis]
+                hidden = len(rows) - len(visible_rows)
+                rows = visible_rows
         kept = [r for r in rows if (r["text"] or "").strip()]
         skipped = len(rows) - len(kept)
 
@@ -955,6 +1093,8 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             continue
 
         head = f"{label}{title}{scope} — {len(kept)} post(s), oldest first"
+        if hidden:
+            head += f" · {hidden} post(s) hidden in disabled topic(s)"
         if skipped:
             head += f" · {skipped} media-only skipped"
 
@@ -1071,10 +1211,10 @@ def _refresh_tasks(store: Store, specs: list[str]) -> tuple[list[tuple[int | str
     Stored-only and BEFORE any network work: every spec must name a stored channel; unknown ones come
     back in `unknown` for the caller's rc-2 error. A `CHANNEL/TOPIC_ID` composite becomes an anchored
     task for that ONE topic — numeric ids pass through unvalidated (an empty scope just refreshes
-    nothing new), but a DISABLED topic is refused with a clean ConfigError naming it: its posts were
-    never imported and an anchored catch-up cannot fetch what the subscription excludes. With no specs
+    nothing new), and v0.49 store-all: a DISABLED topic is allowed with a stderr narration (its posts
+    are stored either way, so the anchored catch-up simply keeps them fresh). With no specs
     at all, default-all enumerates every stored channel as one whole task (v0.40: every row is enrolled
-    whole — disabled topics ride along, kept out of storage by the fetch layer's filter). Returns
+    whole; disabled topics' posts ride along in storage and stay hidden from read-time surfaces). Returns
     (tasks, unknown): tasks are `(live_spec, tid | None)` tuples whose live_spec is a username or peer
     id Telethon can resolve (never an alias string).
     """
@@ -1088,7 +1228,8 @@ def _refresh_tasks(store: Store, specs: list[str]) -> tuple[list[tuple[int | str
 
     if not specs:
         # Default-all: every stored channel refreshes whole — one catch-up per channel covers all of
-        # its scopes; disabled topics are filtered before insert inside the download itself.
+        # its scopes; v0.49 store-all means disabled topics' posts ride along in storage too (they are
+        # hidden at read time, never filtered at import).
         for r in by_id.values():
             tasks.append((live(r), None))
         return tasks, unknown
@@ -1103,10 +1244,11 @@ def _refresh_tasks(store: Store, specs: list[str]) -> tuple[list[tuple[int | str
             continue
         tg_id = int(row["tg_id"])
         if tslot is not None and tslot in store.disabled_topic_ids(tg_id):
-            raise ConfigError(
-                f"topic #{tslot} of {_tg_token(row)} is DISABLED — its posts were never imported; an "
-                f"anchored refresh cannot fetch what the subscription excludes (the state lives in the "
-                f"disabled_topics table)"
+            print(
+                f"warning: topic #{tslot} of {_tg_token(row)} is DISABLED — its posts are stored "
+                f"regardless (v0.49 store-all), so the anchored catch-up keeps them fresh; whole-channel "
+                f"surfaces stay hidden until it is re-enabled (`tgdigest telegram topics -c <spec>`)",
+                file=sys.stderr,
             )
         task = (live(row), tslot)   # numeric slots pass through unvalidated, as in summarize
         if task not in seen:
@@ -1135,15 +1277,16 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     scope, never a sibling's.
 
     Specs may carry a `/TOPIC_ID` suffix to digest a single forum topic (thread-filtered); NUMERIC ids
-    only since v0.40 — individually-subscribed topic aliases died with it — and targeting a DISABLED
-    topic is refused with an error naming it: its posts were never imported, so there is nothing to
-    digest. Targets dedupe on (channel, resolved topic id), so the same group can be digested whole and
+    only since v0.40 — individually-subscribed topic aliases died with it — and v0.49 store-all: an
+    explicit target on a DISABLED topic is ALLOWED (its posts are stored), narrated on stderr so the
+    inclusion is never silent; whole-channel digests hide disabled topics' posts at read time instead.
+    Targets dedupe on (channel, resolved topic id), so the same group can be digested whole and
     per-topic in one run. Channel specs accept stored aliases too (rule 15) — resolved after
     username/numeric forms. Whole-channel digests of forum-shaped data get a topic-grouped prompt (see
     summarize_channel); there is deliberately no `chan/general` pseudo-spec: NULL-thread posts only
     appear here, as the leading "No topic" section. With no specs at all, EVERY stored channel is
-    digested whole — v0.40 enrols rows whole; disabled topics are simply absent from storage, so a
-    whole-channel digest never covers them either.
+    digested whole — v0.49 store-all: disabled topics' posts ARE stored, so a whole-channel digest
+    hides their sections/posts at read time instead of relying on import-time absence.
     """
     from .digest import output_path, summarize_channel
 
@@ -1191,15 +1334,16 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 continue   # unknown channels are never auto-imported; the digest loop reports them with a hint
             tg = int(row["tg_id"])
             if tslot is not None and tslot in store.disabled_topic_ids(tg):
-                raise ConfigError(
-                    f"topic #{tslot} of {_tg_token(row)} is DISABLED — its posts were never imported, "
-                    "so there is nothing to digest (the state lives in the disabled_topics table; "
-                    "`tgdigest telegram subs` marks it [ ])"
+                print(
+                    f"warning: topic #{tslot} of {_tg_token(row)} is DISABLED — its posts are stored "
+                    f"(v0.49 store-all) and included here because explicitly targeted; whole-channel "
+                    f"digests keep hiding them until it is re-enabled (`tgdigest telegram topics -c <spec>`)",
+                    file=sys.stderr,
                 )
             queue_channel(row, tslot)   # numeric slots pass through unvalidated; None = whole channel
     else:
-        # Default: every stored channel — v0.40 enrols rows whole; disabled topics are simply absent
-        # from storage, so a whole-channel digest never covers them either.
+        # Default: every stored channel — v0.49 store-all keeps disabled topics' posts in storage;
+        # summarize_channel hides them at read time for whole-channel scopes.
         for r in by_id.values():
             queue_channel(r, None)
 
@@ -2024,6 +2168,9 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
         if args.command == "sub":
             return _cmd_subscribe(settings, store, args)
+
+        if args.command == "topics":
+            return _cmd_topics(settings, store, args.chan_spec)
 
         # summarize (default command path)
         return _run_summarize(settings, store, args)

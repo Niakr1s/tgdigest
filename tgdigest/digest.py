@@ -482,6 +482,9 @@ def summarize_channel(
     Whole-channel runs on forum-shaped data (stored posts carry thread stamps) send the prompt
     grouped by topic — NULL bucket first, then topics ordered by earliest post — and tell the
     model to keep threads distinct; plain channels get the flat chronological prompt unchanged.
+    v0.49 store-all: disabled topics' posts ARE stored but hidden here at read time (whole-channel
+    surfaces only) — a period whose posts are all inside disabled topics prints an honest note and
+    writes nothing; topic-scoped runs include whatever is targeted regardless of state.
 
     The file always ends with a `## Posts (<N>)` section: every text post of the period rendered
     in `view -M` shape (same shared renderer, same topic grouping), each under its own `### <id>`
@@ -500,8 +503,22 @@ def summarize_channel(
     scope_label = f"{display_title} / {topic_disp}" if topic_disp else display_title
 
     rows = store.posts_in_range(tg_id, period.start_utc.isoformat(), period.end_utc.isoformat(), thread_id=thread_id)
+    # v0.49 read-time exclusion: whole-channel runs hide posts stamped into disabled topics (store-all
+    # architecture — nothing is ever filtered at import). Topic-scoped runs are untouched; the CLI
+    # narrates an explicit target on a disabled topic before calling in here.
+    excluded = 0
+    if thread_id is None and rows:
+        disabled = store.disabled_topic_ids(tg_id)
+        if disabled:
+            kept_rows = [r for r in rows if _row_thread_id(r) not in disabled]
+            excluded = len(rows) - len(kept_rows)
+            rows = kept_rows
     if not rows:
-        print(f"[{scope_label}] no posts in period ({period.description})")
+        if excluded:
+            print(f"[{scope_label}] {excluded} post(s) in period, all inside disabled topic(s) — "
+                  f"enable them (`tgdigest telegram topics -c <spec>`) to digest them")
+        else:
+            print(f"[{scope_label}] no posts in period ({period.description})")
         return None
 
     rows_with_text = [r for r in rows if (r["text"] or "").strip()]

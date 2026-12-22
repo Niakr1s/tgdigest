@@ -50,8 +50,10 @@ CREATE TABLE IF NOT EXISTS topics (
 
 -- Forum-topic enable/disable state (v0.40): individually-subscribed topics are gone — a channel is
 -- subscribed WHOLE and its topics are all enabled unless listed here. One row per DISABLED topic;
--- absence means enabled, so legacy channels need no backfill. Created by enumeration at subscribe
--- time only (there is no management surface yet); FK-cascaded with the channel like everything else.
+-- absence means enabled, so legacy channels need no backfill. v0.49 store-all: this is a READ-TIME
+-- flag only (view/summarize skip disabled topics' posts; everything is imported regardless), and the
+-- `telegram topics` command manages it after subscribe time; FK-cascaded with the channel like
+-- everything else.
 CREATE TABLE IF NOT EXISTS disabled_topics (
     tg_id     INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
     topic_id  INTEGER NOT NULL,           -- forum-topic anchor — the same id posts carry as thread_id

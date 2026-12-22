@@ -290,7 +290,7 @@ def _resolve_thread_stamps(store: Store, tg_id: int, items: list[tuple], topic_i
        shows `reply_to_top_id` can carry non-topic thread roots (official chat #831507/#831508), so a
        phantom id must never become a stamp — and the raw `forum_topic` flag proved unstable across
        probes, so it informs nothing here. With an anchor present, attribution no longer depends on
-       any ancestor being stored (window limits, deletions and even our own never-store filter's id
+       any ancestor being stored (window limits, deletions and even our own historical id
        gaps stop mattering).
     2) CHAIN WALK — the legacy resolution: a post's thread follows its reply chain up until an
        ancestor points at a topic id. Links come from this batch first, then stored rows (via
@@ -301,7 +301,8 @@ def _resolve_thread_stamps(store: Store, tg_id: int, items: list[tuple], topic_i
        exactly that traffic, matching what Telegram's own clients display). Stamp it when this
        channel's topic set contains id 1; otherwise the stamp stays NULL — graceful degradation:
        nothing is invented when no general topic can be identified. A NULL thread is the "no topic"
-       bucket whole-channel digests include, and never a candidate for disabled-topic filtering."""
+       bucket whole-channel digests include; only stamped topics can be excluded (disabled state),
+       and exclusion happens at read time, never here."""
     batch_replies = {int(mid): rep for mid, _date, _text, rep, _top in items if rep is not None}
     # Cross-run fallback: chain links this run did not download itself. Queried lazily (and
     # memoized) so arbitrarily deep chains resolve with as few round-trips to SQLite as possible.
@@ -360,15 +361,13 @@ def _resolve_thread_stamps(store: Store, tg_id: int, items: list[tuple], topic_i
     return out
 
 
-async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[tuple], *,
-                         topics: list | None = None) -> tuple[int, int]:
+async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[tuple]) -> tuple[int, int]:
     """Attribute forum-topic membership to the posts just downloaded. No-op for non-forums.
 
-    Uses `_resolve_thread_stamps` — the same resolution the disabled-topic filter runs BEFORE insert;
-    see that helper for the three-layer attribution contract (wire anchors → chain walk → general
-    bucket). `topics` reuses an enumeration the caller already made (the filter resolves one per batch
-    whenever anything is disabled), so a run never pays for two listings; None — the hot path with
-    nothing disabled — enumerates here as before. Returns (topics_cached, posts_stamped).
+    Uses `_resolve_thread_stamps` — see that helper for the three-layer attribution contract (wire
+    anchors → chain walk → general bucket). The enumeration happens here once per run: v0.49's
+    store-all design removed the import-time disabled-topic filter, so no caller pre-enumerates and
+    there is never a second listing to pay for. Returns (topics_cached, posts_stamped).
     """
     if not getattr(entity, "forum", False):
         # Reply links are generic Telegram metadata: record them on every channel (view/summarizer
@@ -378,15 +377,14 @@ async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[t
         store.record_thread_info(tg_id, [(int(mid), rep, None) for mid, _d, _t, rep, _top in items])
         return 0, 0
 
+    topics = await cache_forum_topics(client, entity, store)
     if topics is None:
-        topics = await cache_forum_topics(client, entity, store)
-        if topics is None:
-            print(
-                f"warning: id {tg_id} looks like a forum but its topics could not be listed — "
-                f"posts stored without thread stamps",
-                file=sys.stderr,
-            )
-            return 0, 0
+        print(
+            f"warning: id {tg_id} looks like a forum but its topics could not be listed — "
+            f"posts stored without thread stamps",
+            file=sys.stderr,
+        )
+        return 0, 0
 
     stamps = _resolve_thread_stamps(store, tg_id, items, {int(t.id) for t in topics})
     stamped = store.record_thread_info(tg_id, stamps)
@@ -479,11 +477,12 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     id posts carry as thread_id); it is only passed when set, so whole-channel calls keep their
     exact iter_messages kwargs shape.
 
-    v0.40 never-store filter: when the channel has DISABLED topics, thread attribution resolves per
-    batch BEFORE insert and items stamped into a disabled topic are skipped entirely — they never
-    reach SQLite, so view/digest cannot see them by construction. Unresolvable chains (and failed
-    listings) default to stored/enabled — no silent data loss; with nothing disabled this whole
-    branch is skipped and the hot path stays exactly as before."""
+    v0.49 STORE-ALL: every downloaded post reaches SQLite regardless of topic state — `disabled_topics`
+    is a read-time flag honored by view/summarize (whole-channel surfaces skip disabled topics' posts;
+    an explicitly targeted /TOPIC_ID includes them, narrated), never an import filter. Toggling state
+    is therefore instantly reversible and needs no backfill: nothing was ever missed. Thread stamping
+    still runs on every forum batch (one enumeration per run), which is what makes the read-time
+    exclusion possible."""
     raw_items: list[tuple[int, str, str, int | None, int | None]] = []  # (mid, date_iso, text, reply_to, top_id)
     # Poster peer ids kept parallel to items rather than a 5th tuple slot; messages without a sender
     # simply have no entry here. Normalized internal form for stamping — the RAW sign is recorded
@@ -528,23 +527,14 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
 
     raw_items.sort(key=lambda t: t[0])
 
-    # Never-store filter (see docstring). One enumeration serves both this pass and _stamp_threads.
-    disabled = store.disabled_topic_ids(tg_id) if raw_items else set()
-    topics_enum: list | None = None
-    kept_mids = {it[0] for it in raw_items}
-    if disabled and getattr(entity, "forum", False):
-        topics_enum = await cache_forum_topics(client, entity, store)   # None ⇒ listing failed — keep everything
-        if topics_enum is not None:
-            stamps = _resolve_thread_stamps(store, tg_id, raw_items, {int(t.id) for t in topics_enum})
-            kept_mids = {it[0] for it, (_m, _r, th) in zip(raw_items, stamps) if th is None or th not in disabled}
-
-    items = [it for it in raw_items if it[0] in kept_mids]
+    # v0.49 store-all: every item lands in SQLite — no topic-state filtering at import time.
+    items = raw_items
     new = store.insert_posts(tg_id, [(mid, date_iso, text) for mid, date_iso, text, _rep, _top in items]) if items else 0
-    topics_cached, stamped = (await _stamp_threads(client, entity, store, tg_id, items, topics=topics_enum)) \
-        if items else (len(topics_enum or []), 0)
+    topics_cached, stamped = (await _stamp_threads(client, entity, store, tg_id, items)) \
+        if items else (0, 0)
 
     senders_cached = 0
-    live_senders = {mid: pid for mid, pid in sender_of.items() if mid in kept_mids}
+    live_senders = sender_of   # every downloaded post is stored now, so every captured sender rides along
     if live_senders:
         # Stamp every stored message — including rows written by earlier runs (heals NULL senders on
         # window re-fetch) — then resolve names only for ids never seen before.
@@ -644,7 +634,7 @@ class SubscribeResult:
     new_posts: int = 0
     forum_topics: int = 0       # topics cached during this run's import (0 for non-forums)
     thread_stamped: int = 0     # posts mapped to a topic during this run
-    disabled_topics: int = 0    # topics the user disabled at registration — their posts were never imported
+    disabled_topics: int = 0    # topics the user disabled at registration — posts ARE stored (v0.49 store-all); they stay hidden from view/digest until re-enabled
 
 
 def _import_limit(settings: Settings) -> int | None:
@@ -671,10 +661,12 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     v0.40 topic scoping happens HERE, at registration time and BEFORE any write: on a forum channel
     its topics are listed live (raw enumeration — nothing cached yet) and `disable_prompt` decides
     which ones stay out of scope; the chosen ids are stored as disabled_topics rows next to the
-    enrollment, so the download filter below never stores their posts at all. A garbage answer raises
-    ConfigError before the first write (retryable with zero residue); a listing failure simply skips
-    the prompt — every topic starts enabled and import-time stamping warns honestly if topics still
-    cannot be listed. Non-forum channels skip both.
+    enrollment. Since v0.49 those topics' posts ARE imported like everyone else's — the flag is
+    read-time only (view/digest skip them, an explicit target includes them narrated), so toggling
+    state later is lossless and needs no backfill. A garbage answer raises ConfigError before the
+    first write (retryable with zero residue); a listing failure simply skips the prompt — every
+    topic starts enabled and import-time stamping warns honestly if topics still cannot be listed.
+    Non-forum channels skip both.
 
     Storage happens only after the decisions, and ANY import failure rolls the row back to its exact
     pre-call state (a created row is removed — cascading any disabled-topic rows with it; an existing
