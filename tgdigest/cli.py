@@ -1845,10 +1845,11 @@ def _global_subscriptions(settings: Settings, *, show_all: bool = False) -> int:
 def _global_export(settings: Settings, path: str) -> int:
     """Write the subs manifest for EVERYTHING stored — pure DB read, zero network.
 
-    Identity + tokens only (plus telegram disabled-topic state): posts/history, the users cache and
-    board lifecycle rows deliberately don't travel — they re-derive per subscription on first fetch/
-    catch-up on the target machine. Serialization is deterministic: same store ⇒ same bytes given
-    the same generated stamp; stored timestamps pass through verbatim."""
+    Identity + tokens only (plus telegram disabled-topic state when non-empty): posts/history, the users
+    cache and board lifecycle rows deliberately don't travel — they re-derive per subscription on first
+    fetch/catch-up on the target machine, and neither do registration/freshness stamps (imported rows
+    land with DB defaults: added now, fetched "never" until first sync). Serialization is deterministic
+    with NO volatile fields at all — the same store always writes byte-identical output."""
     with Store(settings.paths.db) as store:
         data = build_manifest(store)
     write_manifest_file(path, data)

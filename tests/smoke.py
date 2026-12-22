@@ -4876,10 +4876,10 @@ print("PASS global commands: top-level update/summarize span both providers (no 
       " lists both providers read-only — telegram first, board second under shared banners, with --all"
       " passing through to the frozen-board side only")
 
-# --- subs manifest export/import (v0.42): identity-only transfer between databases ------------------
+# --- subs manifest export/import (format v2 since v0.43): identity-only transfer between databases ----
 from tgdigest import manifest as mf  # noqa: E402
 
-for _mcfg in ("manifest_a", "manifest_b", "manifest_c", "manifest_d"):
+for _mcfg in ("manifest_a", "manifest_b", "manifest_c", "manifest_d", "manifest_e"):
     Path(f"{_mcfg}.toml").write_text(f"""\
 [paths]
 db = "{_mcfg}.db"
@@ -4889,8 +4889,9 @@ credentials = "{_mcfg}_creds.toml"
 """)
 
 # Seed the SOURCE store: three telegram channels (insertion order deliberately unsorted — export must
-# sort by tg_id), one legacy tokenless row, plus a board series and a watch. No posts anywhere: this
-# is a SUBS-only manifest — history, lifecycle rows and the users cache never travel.
+# sort by tg_id), one legacy tokenless row, plus a board series and a watch. No posts anywhere and no
+# freshness stamps: this is a SUBS-only manifest — history, lifecycle rows, the users cache AND
+# registration/freshness timestamps never travel (imported rows land with DB defaults).
 MA1, MA2, MA3 = 9001, 9002, 9003
 st_ma = Store(load_settings("manifest_a.toml").paths.db)
 st_ma.add_channel(MA3, "gamma_chan", "Gamma Forum")
@@ -4898,33 +4899,40 @@ st_ma.set_channel_alias(MA3, "gammachan")
 st_ma.set_disabled_topics(MA3, [502, 501])   # registration state that no live enumeration re-derives
 st_ma.add_channel(MA1, "alpha_chan", "Alpha Channel")
 st_ma.set_channel_alias(MA1, "alphachan")
-st_ma.touch_fetched(MA1, "2026-12-20T10:00:00+00:00")
-st_ma.add_channel(MA2, None, "Tokenless Legacy")   # no username/alias — exports as null alias honestly
+st_ma.add_channel(MA2, None, "Tokenless Legacy")   # no username/alias — exports as its minimal {"tg_id","title"} entry
 st_ma.add_board_subscription("s", "GNULinux thread", "gnulinux")
-st_ma.add_board_subscription("s", "3754911", "watched", thread_num=3754911)   # watch sentinel = str(thread_num)
+st_ma.add_board_subscription("s", "3754911", "watched", thread_num=3754911)   # watch — export drops the sentinel (str(num), rebuilt at import)
 
-STAMP = "2026-12-22T00:00:00+00:00"
-data_a = mf.build_manifest(st_ma, generated_at=STAMP)
+data_a = mf.build_manifest(st_ma)
 
-# A) format contract — marker/version/generator; subs ONLY (no posts/users keys anywhere); deterministic order
-assert set(data_a) == {"format", "format_version", "generator", "exported_at", "telegram", "boards"}
-assert data_a["format"] == mf.FORMAT_MARKER and data_a["format_version"] == 1
-assert data_a["generator"].startswith("tgdigest ")
-assert set(data_a["telegram"]) == {"channels"} and "posts" not in data_a and "users" not in data_a
+# A) format v2 contract — identity ONLY: no timestamp/generator/exported_at keys anywhere; NULL values
+#    are OMITTED keys; subs-only (no posts/users); deterministic order with NO volatile fields at all
+blob_a = mf.dumps_manifest(data_a)
+assert set(data_a) == {"format", "format_version", "telegram", "boards"}
+assert data_a["format"] == mf.FORMAT_MARKER and data_a["format_version"] == 2
+for _ghost in ("added_at", "last_fetched_at", "exported_at", "generator", "posts", "users"):
+    assert _ghost not in blob_a, f"the v2 manifest must not carry {_ghost!r} anywhere"
+assert set(data_a["telegram"]) == {"channels"}
 chans = {c["tg_id"]: c for c in data_a["telegram"]["channels"]}
 assert [c["tg_id"] for c in data_a["telegram"]["channels"]] == [MA1, MA2, MA3], \
     f"channel order must be tg_id-sorted regardless of insertion order: {[c['tg_id'] for c in data_a['telegram']['channels']]}"
-assert chans[MA2]["alias"] is None and "alias" in chans[MA2], "tokenless legacy rows export null alias honestly"
-assert chans[MA3]["disabled_topics"] == [501, 502] and chans[MA1]["disabled_topics"] == [], \
-    "disabled-topic state rides along as a sorted id list (absence = all enabled)"
-assert chans[MA1]["last_fetched_at"] == "2026-12-20T10:00:00+00:00", "stored UTC stamps pass through verbatim"
+# exact minimal key sets — the omission rules pinned per entry shape
+assert set(chans[MA1]) == {"tg_id", "username", "title", "alias"}, \
+    f"no disabled_topics key when empty: {chans[MA1]}"
+assert set(chans[MA2]) == {"tg_id", "title"} and "alias" not in chans[MA2], \
+    f"tokenless legacy row exports as its minimal identity entry: {chans[MA2]}"
+assert set(chans[MA3]) == {"tg_id", "username", "title", "alias", "disabled_topics"} \
+    and chans[MA3]["disabled_topics"] == [501, 502], \
+    f"non-empty disabled-topic state rides along as a sorted id list: {chans[MA3]}"
 subs_by_alias = {s["alias"]: s for s in data_a["boards"]["subscriptions"]}
 assert [s["alias"] for s in data_a["boards"]["subscriptions"]] == ["gnulinux", "watched"], "board subs sort by alias"
+assert set(subs_by_alias["gnulinux"]) == {"board", "subject_filter", "alias"}, \
+    f"series keep their verbatim filter: {subs_by_alias['gnulinux']}"
 watch_e = subs_by_alias["watched"]
-assert watch_e["thread_num"] == 3754911 and watch_e["subject_filter"] == "3754911", \
-    f"watch rows carry thread_num + sentinel verbatim: {watch_e}"
-# same store ⇒ byte-identical serialization (the only volatile field, exported_at, is injectable)
-assert mf.dumps_manifest(data_a) == mf.dumps_manifest(mf.build_manifest(st_ma, generated_at=STAMP))
+assert set(watch_e) == {"board", "thread_num", "alias"} and watch_e["thread_num"] == 3754911, \
+    f"watch rows carry thread_num only — the sentinel is str(num), rebuilt at import: {watch_e}"
+# same store ⇒ byte-identical serialization, UNCONDITIONALLY (the format has no volatile fields anymore)
+assert blob_a == mf.dumps_manifest(mf.build_manifest(st_ma))
 
 # B) CLI export — pure DB read; counts + size reported; the file parses with its marker intact
 out_ex, err_ex = io.StringIO(), io.StringIO()
@@ -4937,8 +4945,9 @@ on_disk = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
 assert on_disk["format"] == mf.FORMAT_MARKER and on_disk["telegram"]["channels"] == data_a["telegram"]["channels"]
 
 # C) round-trip into a FRESH store — everything inserted; the rebuilt manifest is dict-equal to the
-#    source (verbatim timestamps, disabled state and sentinel survive), and both providers' listings
-#    match token-for-token between the two stores (subs-only ⇒ no post/lifecycle divergence possible)
+#    source (disabled state survives; watch sentinels rebuild from thread_num), imported rows land with
+#    DB defaults instead of the source machine's stamps, and both providers' listings match token-for-
+#    token between the two stores (subs-only ⇒ no post/lifecycle divergence possible)
 out_im = io.StringIO()
 with contextlib.redirect_stdout(out_im):
     rc_im = cli_mod.main(["import", "manifest.json", "--config", "manifest_b.toml"])
@@ -4946,8 +4955,12 @@ stdout_im = out_im.getvalue()
 assert rc_im == 0 and "telegram 3 channel(s), board 2 subscription(s)" in stdout_im, (rc_im, stdout_im)
 assert "already stored (skipped): telegram 0, board 0" in stdout_im, stdout_im
 st_mb = Store(load_settings("manifest_b.toml").paths.db)
-assert mf.build_manifest(st_mb, generated_at=STAMP) == data_a, \
+assert mf.build_manifest(st_mb) == data_a, \
     "the imported store must re-serialize to exactly the source manifest"
+_defs_ch = st_mb.conn.execute("SELECT added_at, last_fetched_at FROM channels WHERE tg_id = ?", (MA1,)).fetchone()
+assert _defs_ch["added_at"] and _defs_ch["last_fetched_at"] is None, f"imported channel rows take DB defaults: {dict(_defs_ch)}"
+_defs_bd = st_mb.conn.execute("SELECT added_at, last_fetched_at FROM board_channels WHERE alias = 'gnulinux'").fetchone()
+assert _defs_bd["added_at"] and _defs_bd["last_fetched_at"] is None, f"imported board rows take DB defaults: {dict(_defs_bd)}"
 
 def _listing(argv):
     out = io.StringIO()
@@ -4986,7 +4999,7 @@ assert [r["tg_id"] for r in st_mc.list_channels()] == [8101], "collision must ab
 st_md = Store(load_settings("manifest_d.toml").paths.db)
 st_md.add_board_subscription("s", "Other thread", "busyalias")
 tampered = json.loads(json.dumps(data_a))
-next(s for s in tampered["boards"]["subscriptions"] if s["thread_num"])["alias"] = "busyalias"
+next(s for s in tampered["boards"]["subscriptions"] if s.get("thread_num"))["alias"] = "busyalias"
 Path("manifest_tampered.json").write_text(mf.dumps_manifest(tampered), encoding="utf-8")
 out_y, err_y = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out_y), contextlib.redirect_stderr(err_y):
@@ -4994,13 +5007,15 @@ with contextlib.redirect_stdout(out_y), contextlib.redirect_stderr(err_y):
 assert rc_col2 == 2 and "series 'busyalias'" in err_y.getvalue(), (rc_col2, err_y.getvalue())
 assert [r["tg_id"] for r in st_md.list_channels()] == [], "board failure must not write telegram rows either"
 
-# G) format guards: wrong marker / future version / garbage JSON / missing file — clean rc-2 errors, store untouched
+# G) format guards: wrong marker / future version / an actual v1 file / garbage JSON / missing file — clean rc-2 errors, store untouched
 Path("manifest_bad_marker.json").write_text(mf.dumps_manifest({**data_a, "format": "nope"}), encoding="utf-8")
 Path("manifest_bad_version.json").write_text(mf.dumps_manifest({**data_a, "format_version": 999}), encoding="utf-8")
+Path("manifest_v1.json").write_text(mf.dumps_manifest({**data_a, "format_version": 1}), encoding="utf-8")   # the old format — refused with re-export guidance
 Path("manifest_garbage.json").write_text("{not json", encoding="utf-8")
 for _argv_guard, _needle in (
     (["import", "manifest_bad_marker.json", "--config", "manifest_b.toml"], "tgdigest-subs"),
-    (["import", "manifest_bad_version.json", "--config", "manifest_b.toml"], "unknown"),
+    (["import", "manifest_bad_version.json", "--config", "manifest_b.toml"], "not supported"),
+    (["import", "manifest_v1.json", "--config", "manifest_b.toml"], "re-export"),
     (["import", "manifest_garbage.json", "--config", "manifest_b.toml"], "not valid JSON"),
     (["import", "manifest_absent.json", "--config", "manifest_b.toml"], "not found"),
 ):
@@ -5020,7 +5035,7 @@ def _expect_bad(mutate, needle):
     except ConfigError as exc:
         assert needle in str(exc), (needle, str(exc))
 
-_expect_bad(lambda m: next(s for s in m["boards"]["subscriptions"] if s["thread_num"]).update(subject_filter="999"), "sentinel")
+_expect_bad(lambda m: next(s for s in m["boards"]["subscriptions"] if s.get("thread_num")).update(subject_filter="999"), "sentinel")
 _expect_bad(lambda m: m["telegram"]["channels"][0].update(alias="Bad Token"), "[a-z0-9_]")
 _expect_bad(lambda m: m["telegram"]["channels"].append(dict(m["telegram"]["channels"][0])), "twice")
 
@@ -5034,6 +5049,24 @@ _expect_bad(_cross_claim, "claimed twice")
 selfeq = json.loads(json.dumps(data_a))
 next(c for c in selfeq["telegram"]["channels"] if c["tg_id"] == MA1)["alias"] = "alpha_chan"   # token == own username: legal since v0.41
 mf.validate_manifest(selfeq)
+
+# H2) watch sentinel rebuild end-to-end: a hand-written v2 entry WITHOUT the filter imports cleanly and
+#     stores str(thread_num) as its subject_filter — the invariant lives in storage, never in the file
+Path("manifest_min_watch.json").write_text(mf.dumps_manifest({
+    "format": mf.FORMAT_MARKER,
+    "format_version": mf.CURRENT_FORMAT_VERSION,
+    "telegram": {"channels": []},
+    "boards": {"subscriptions": [{"board": "s", "thread_num": 424242, "alias": "minimal_watch"}]},
+}), encoding="utf-8")
+out_w = io.StringIO()
+with contextlib.redirect_stdout(out_w):
+    rc_w = cli_mod.main(["import", "manifest_min_watch.json", "--config", "manifest_e.toml"])
+assert rc_w == 0 and "board 1 subscription(s)" in out_w.getvalue(), (rc_w, out_w.getvalue())
+st_me = Store(load_settings("manifest_e.toml").paths.db)
+wrow = st_me.find_board_channel("s", "424242")
+assert wrow is not None and int(wrow["thread_num"]) == 424242 and wrow["subject_filter"] == "424242", \
+    f"the sentinel must be rebuilt from thread_num in storage: {dict(wrow) if wrow is not None else None}"
+st_me.close()
 
 # I) an imported TOKENLESS row keeps the rule 9 contract: it lists honestly, but every digest write surface still refuses it with its fix named
 row_unnamed = st_mb.conn.execute("SELECT alias FROM channels WHERE tg_id = ?", (MA2,)).fetchone()
@@ -5059,13 +5092,14 @@ st_ma.close()
 st_mb.close()
 st_mc.close()
 st_md.close()
-print("PASS subs manifest export/import (v0.42): deterministic identity-only JSON format (marker/version/generator;"
-      " channels tg_id-sorted, board subs alias-sorted; stored UTC stamps + watch sentinel verbatim; disabled-topic"
-      " state rides along; posts/users never travel), fresh-store round-trip re-serializes to exactly the source and"
-      " both providers' listings match token-for-token, merge idempotency (already-stored skips, zero writes),"
-      " cross-holder telegram/board collisions rc-2 naming the holder with ZERO residue across phases, format guards"
-      " clean before any work, sentinel/shape/duplicate validation pins incl. legal self-equality, and imported"
-      " tokenless rows keep the alias-only digest refusal")
+print("PASS subs manifest export/import (format v2): identity-only JSON contract — no timestamp/generator/exported_at"
+      ' keys anywhere, NULL values are omitted entries (the tokenless row exports as its {"tg_id","title"} entry'
+      " alone, empty disabled_topics omitted), watch sentinels dropped as str(thread_num) pure functions; unconditional byte"
+      " determinism; fresh-store round-trip re-serializes to EXACTLY the source with imported rows landing on DB"
+      " defaults (added now / fetched never) and both providers' listings matching token-for-token; merge idempotency;"
+      " cross-holder telegram/board collisions rc-2 naming the holder with ZERO residue across phases; v1/future-format"
+      " files refused rc-2 with re-export guidance before any write; sentinel rebuilt from thread_num in storage; shape/"
+      "duplicate validation pins incl. legal self-equality; imported tokenless rows keep rule 9's digest refusal")
 
 # --- listing prettification pins: ellipsized titles + actionable-first nested topic order (pure DB) ----
 TG_PT, TG_FO = 7301, 7302

@@ -1,47 +1,47 @@
 """Subscription manifests — JSON export/import of the stored subscription set between databases.
 
-v0.42 adds the transfer story: `tgdigest export PATH` writes ONE deterministic JSON file and
-`tgdigest import PATH` merges it into another store. The manifest carries IDENTITY only — telegram
-channel metadata + tokens + disabled-topic state, board series/watch rows under their natural keys.
-Nothing heavy travels: posts/history, the users cache, forum-topic caches and board lifecycle rows
-are all re-derived on first fetch/catch-up (watermarks derive from stored posts alone; forum topics
-are enumerated at download time; board threads are adopted from live listings or watch responses).
+v0.42 introduced the transfer story (`tgdigest export PATH` / `tgdigest import PATH`); v0.43 slimmed
+the format to its irreducible minimum (format_version 2). The manifest carries IDENTITY only — telegram
+channels under tg_id + token (+ disabled-topic state when non-empty), board series/watches under their
+natural keys (board+filter / watch number — never the surrogate id). What deliberately does NOT travel:
 
-Format v1 (see `build_manifest`): marker `tgdigest-subs`, integer `format_version`, generator
-stamp, and one entry per subscription. Stored timestamp strings pass through VERBATIM — UTC lives in
-the DB only and export never reformats or localizes them; the manifest's own `exported_at` is the
-single generated stamp (injectable for reproducible serializations). Row order is deterministic —
-channels by tg_id, board subs by alias — with fixed key order inside every entry, so the same store
-serializes to the same bytes given the same stamp (`dumps_manifest`: indent=2, UTF-8 without
-\\uXXXX escapes, trailing newline). Secrets/config are never in scope; written digests (`out/`) are
-user artifacts and travel by plain file copy.
+- posts/history, the users cache, forum-topic caches and board lifecycle rows — all re-derive on first
+  fetch/catch-up (watermarks derive from stored posts alone);
+- registration/freshness stamps (`added_at`/`last_fetched_at`) — they describe the SOURCE machine and
+  nothing gates on them (catch-up resumes from post-derived watermarks, never timestamps), so imported
+  rows land with DB defaults instead: added now, fetched "never" until first sync.
 
-Import semantics — ATOMIC MERGE (rule 12's all-or-nothing pattern applied to migration): every entry
-is validated (shape, version guard, internal duplicates) and collision-checked against the target
-store BEFORE any write; entities whose identity already exists are skipped and reported ("already
-stored", never patched); a token or pair held by a DIFFERENT entity aborts the whole import with
-zero residue. The insert phase runs as plain statements in ONE transaction — rollback leaves the
-database exactly as it was. The two alias namespaces stay separate here too (rule 15): a board
-token may equal a telegram one without colliding, and cross-provider tokens are never checked
-against each other.
+Format v2: marker `tgdigest-subs` + integer format_version, then one list per provider. NULL values are
+OMITTED keys — absent username/title/alias means None (legacy tokenless rows export as little as
+`{"tg_id": …}`), an empty disabled_topics is omitted too (absence = all enabled); watch rows carry only
+thread_num because their subject_filter sentinel is a pure function of it (`str(thread_num)`), rebuilt
+at import rather than dragged along. Serialization has NO volatile fields at all: channels sorted by
+tg_id, subs by alias, fixed key order inside every entry, indent=2 + ensure_ascii=False + trailing
+newline — the same store always serializes to byte-identical output. Import accepts format v2 ONLY;
+older or newer files fail cleanly naming the re-export fix.
+
+Import semantics — ATOMIC MERGE (rule 12's all-or-nothing pattern applied to migration): every entry is
+validated (shape, version guard, internal duplicates) and collision-checked against the target store
+BEFORE any write; entities whose identity already exists are skipped and reported ("already stored",
+never patched); a token or pair held by a DIFFERENT entity aborts the whole import with zero residue.
+The insert phase runs as plain statements in ONE transaction — rollback leaves the database exactly as
+it was. The two alias namespaces stay disjoint here too (rule 15): telegram tokens never collide against
+board tokens and vice versa.
 """
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import re
 from typing import Any
 
-from . import __version__
 from .aliases import reserved_tokens, valid_alias
 from .boards import describe_subscription
 from .config import ConfigError
 from .db import Store
 
 FORMAT_MARKER = "tgdigest-subs"
-CURRENT_FORMAT_VERSION = 1
-KNOWN_FORMAT_VERSIONS = frozenset({CURRENT_FORMAT_VERSION})
+CURRENT_FORMAT_VERSION = 2
 
 # Same shape as boards.validate_board_code — but checked VERBATIM here (no trim/lowercase): a
 # manifest stores values exactly as the source database holds them, and import must not silently
@@ -49,50 +49,44 @@ KNOWN_FORMAT_VERSIONS = frozenset({CURRENT_FORMAT_VERSION})
 _BOARD_CODE_RE = re.compile(r"[a-z0-9_]+")
 
 
-def build_manifest(store: Store, *, generated_at: str | None = None) -> dict[str, Any]:
+def build_manifest(store: Store) -> dict[str, Any]:
     """Serialize the store's subscriptions into the manifest dict — pure read, zero writes.
 
-    `generated_at` stamps `exported_at` (default: now, UTC ISO); inject it for reproducible
-    serializations. Everything else comes from DB state at call time; timestamps pass through
-    byte-identical whatever shape they were stored in.
+    Omission rules keep the file minimal: NULL values are absent keys (absent username/title/alias =
+    None; an empty disabled_topics is omitted = all enabled), and watch rows carry thread_num only —
+    their subject_filter sentinel is str(thread_num), rebuilt at import time. Deterministic with no
+    volatile fields: the same store always serializes to byte-identical output.
     """
-    # Direct channel query on purpose: the listing accessor doesn't expose added_at, and export must
-    # carry every stored column verbatim (whole_channel stays out — it is a legacy flag that is now
-    # always 1; the inert topics.alias died with v0.40).
     channels = []
-    rows = store.conn.execute(
-        "SELECT tg_id, username, title, alias, added_at, last_fetched_at FROM channels ORDER BY tg_id"
-    ).fetchall()
-    for r in rows:
-        channels.append({
-            "tg_id": int(r["tg_id"]),
-            "username": r["username"],
-            "title": r["title"],
-            "alias": r["alias"],
-            # sorted so the list is deterministic regardless of row order; absence = all enabled
-            "disabled_topics": sorted(store.disabled_topic_ids(int(r["tg_id"]))),
-            "added_at": r["added_at"],
-            "last_fetched_at": r["last_fetched_at"],
-        })
+    for r in sorted(store.list_channels(), key=lambda row: int(row["tg_id"])):
+        entry: dict[str, Any] = {"tg_id": int(r["tg_id"])}
+        if r["username"]:
+            entry["username"] = str(r["username"])
+        if r["title"]:
+            entry["title"] = str(r["title"])
+        if r["alias"]:
+            entry["alias"] = str(r["alias"])
+        disabled = sorted(store.disabled_topic_ids(int(r["tg_id"])))
+        if disabled:   # absence means all enabled — an empty list is dead weight
+            entry["disabled_topics"] = disabled
+        channels.append(entry)
 
     subs = []
     for r in sorted(store.list_board_channels(), key=lambda row: str(row["alias"])):
-        subs.append({
-            "board": r["board"],
-            # watch rows keep their str(thread_num) sentinel VERBATIM — round-trip fidelity; import
-            # never has to infer the kind from it (thread_num says so explicitly)
-            "subject_filter": r["subject_filter"],
-            "thread_num": None if r["thread_num"] is None else int(r["thread_num"]),
-            "alias": r["alias"],
-            "added_at": r["added_at"],
-            "last_fetched_at": r["last_fetched_at"],
-        })
+        thread_num = None if r["thread_num"] is None else int(r["thread_num"])
+        entry: dict[str, Any] = {"board": str(r["board"])}
+        if thread_num is None:
+            # series identity — the user's regex filter, verbatim (a '#' inside it is plain text)
+            entry["subject_filter"] = str(r["subject_filter"])
+        else:
+            # watch — sentinel omitted; str(thread_num) IS the stored filter, a pure function
+            entry["thread_num"] = thread_num
+        entry["alias"] = str(r["alias"])   # NOT NULL by schema — every board row carries one
+        subs.append(entry)
 
     return {
         "format": FORMAT_MARKER,
         "format_version": CURRENT_FORMAT_VERSION,
-        "generator": f"tgdigest {__version__}",
-        "exported_at": generated_at if generated_at is not None else dt.datetime.now(dt.timezone.utc).isoformat(),
         "telegram": {"channels": channels},
         "boards": {"subscriptions": subs},
     }
@@ -101,9 +95,9 @@ def build_manifest(store: Store, *, generated_at: str | None = None) -> dict[str
 def dumps_manifest(data: dict[str, Any]) -> str:
     """Canonical serialization — the ONE writer shape both surfaces must agree on.
 
-    Dict insertion order is the file's key order (fixed by build_manifest / validate-side helpers),
-    so equal manifests serialize to equal bytes. ensure_ascii=False keeps non-Latin metadata
-    readable instead of \\uXXXX soup.
+    Dict insertion order is the file's key order (fixed by build_manifest), so equal manifests
+    serialize to equal bytes. ensure_ascii=False keeps non-Latin metadata readable instead of
+    \\uXXXX soup.
     """
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
@@ -143,7 +137,8 @@ def _entry_label(kind: str, entry: dict[str, Any]) -> str:
     if kind == "channel":
         ident = f"@{entry['username']}" if entry.get("username") else (entry.get("title") or f"id {entry.get('tg_id')}")
         return f"telegram channel {ident} ({entry.get('tg_id')})"
-    return f"board subscription '{entry.get('alias')}' ({entry.get('board')}/{entry.get('subject_filter')})"
+    scope = entry.get("subject_filter") or (f"thread #{int(entry['thread_num'])}" if entry.get("thread_num") is not None else "?")
+    return f"board subscription '{entry.get('alias')}' ({entry.get('board')}/{scope})"
 
 
 def _require_str(value: object, what: str) -> str:
@@ -156,7 +151,7 @@ def _optional_str(value: object, what: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ConfigError(f"{what} must be a string or null (found {value!r})")
+        raise ConfigError(f"{what} must be a string or absent/null (found {value!r})")
     return value
 
 
@@ -164,15 +159,6 @@ def _require_pos_int(value: object, what: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ConfigError(f"{what} must be a positive integer (found {value!r})")
     return int(value)
-
-
-def _optional_ts(value: object, what: str) -> str | None:
-    """Stored timestamps travel verbatim — only their TYPE is checked, never their shape."""
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ConfigError(f"{what} must be an ISO-UTC string or null (found {value!r})")
-    return value
 
 
 def _section(data: dict[str, Any], provider: str, key: str) -> list[Any]:
@@ -185,11 +171,11 @@ def _section(data: dict[str, Any], provider: str, key: str) -> list[Any]:
 def validate_manifest(data: dict[str, Any]) -> None:
     """Structural validation of a parsed manifest — no DB access; raises ConfigError on first defect.
 
-    Required keys are the identity carriers (`tg_id` + `added_at` per channel, everything but
-    `last_fetched_at` per board sub); unknown extra keys are ignored (forward compatibility is
-    governed by format_version). Value checks stay strict where a wrong value would corrupt merge
-    semantics: alias shape, positive ids, watch sentinel invariant, and one globally unique token
-    per entity in each provider's namespace.
+    Only `tg_id` is required per telegram channel — every other field defaults when absent (absent
+    username/title/alias = NULL; absent disabled_topics = all enabled). Board subscriptions require
+    board + alias plus their identity fields: series carry subject_filter, watches carry thread_num
+    (both spellings accepted — a hand-edited file carrying both must agree on the sentinel). Unknown
+    extra keys are ignored; only format v2 is accepted, older/newer files name the re-export fix.
     """
     if data.get("format") != FORMAT_MARKER:
         raise ConfigError(
@@ -197,10 +183,10 @@ def validate_manifest(data: dict[str, Any]) -> None:
             f"(found {data.get('format')!r})"
         )
     version = data.get("format_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version not in KNOWN_FORMAT_VERSIONS:
+    if isinstance(version, bool) or not isinstance(version, int) or version != CURRENT_FORMAT_VERSION:
         raise ConfigError(
-            f"manifest format_version {version!r} is unknown — this tgdigest understands "
-            f"{sorted(KNOWN_FORMAT_VERSIONS)} (the file was likely written by a newer version)"
+            f"manifest format_version {version!r} is not supported — this tgdigest writes and reads "
+            f"format v{CURRENT_FORMAT_VERSION} only; re-export the file with `tgdigest export <path>`"
         )
 
     # --- telegram channels ------------------------------------------------------------------------
@@ -216,14 +202,13 @@ def validate_manifest(data: dict[str, Any]) -> None:
         seen_ids[tg_id] = label
 
         username = _optional_str(ch.get("username"), f"{label}: username")
-        if username is not None:
-            if username.startswith("@"):
-                raise ConfigError(f"{label}: usernames are stored bare — drop the @ prefix (found {username!r})")
-        title = _optional_str(ch.get("title"), f"{label}: title")
+        if username is not None and username.startswith("@"):
+            raise ConfigError(f"{label}: usernames are stored bare — drop the @ prefix (found {username!r})")
+        _optional_str(ch.get("title"), f"{label}: title")
         alias = ch.get("alias")
         if alias is not None and not valid_alias(alias):
             raise ConfigError(
-                f"{label}: invalid alias {alias!r} — tokens are [a-z0-9_], 2–40 chars (or null for "
+                f"{label}: invalid alias {alias!r} — tokens are [a-z0-9_], 2–40 chars (or absent for "
                 "legacy tokenless rows)"
             )
         disabled = ch.get("disabled_topics", [])
@@ -233,8 +218,6 @@ def validate_manifest(data: dict[str, Any]) -> None:
             raise ConfigError(f"{label}: disabled_topics must be a list of positive integers (found {disabled!r})")
         if len(set(disabled)) != len(disabled):
             raise ConfigError(f"{label}: disabled_topics lists the same topic twice ({disabled!r})")
-        _require_str(ch.get("added_at"), f"{label}: added_at")          # NOT NULL identity carrier
-        _optional_ts(ch.get("last_fetched_at"), f"{label}: last_fetched_at")
 
         # pool uniqueness WITHIN the manifest: one token per entity across aliases + usernames; an
         # entry's OWN alias equalling its own username stays legal (v0.41 self-equality), another
@@ -249,37 +232,38 @@ def validate_manifest(data: dict[str, Any]) -> None:
 
     # --- board subscriptions ----------------------------------------------------------------------
     seen_aliases: dict[str, str] = {}       # alias -> entry label
-    seen_pairs: dict[tuple[str, str], str] = {}   # (board, subject_filter) -> entry label
+    seen_pairs: dict[tuple[str, str], str] = {}   # (board, sentinel-or-filter) -> entry label
     for i, s in enumerate(_section(data, "boards", "subscriptions")):
         if not isinstance(s, dict):
             raise ConfigError(f"boards.subscriptions[{i}] must be an object")
         board = _require_str(s.get("board"), f"boards.subscriptions[{i}].board")
         if not _BOARD_CODE_RE.fullmatch(board):
             raise ConfigError(f"boards.subscriptions[{i}]: invalid board code {board!r} — boards are [a-z0-9_] tokens like 's', 'wrk'")
-        subject_filter = _require_str(s.get("subject_filter"), f"boards.subscriptions[{i}].subject_filter")
         thread_num = s.get("thread_num")
+        subject_filter = s.get("subject_filter")
         if thread_num is not None:
             thread_num = _require_pos_int(thread_num, f"boards.subscriptions[{i}].thread_num")
-            # watch invariant: the stored row carries str(thread_num) as its filter sentinel, so a
-            # hand-edited drift means the entry no longer describes a real subscription shape
-            if subject_filter != str(thread_num):
+            # watch sentinel invariant for hand-edited files carrying BOTH fields — export omits the
+            # filter (it's str(thread_num), a pure function); drift means the entry no longer describes
+            # a subscription shape this database could ever hold
+            if subject_filter is not None and subject_filter != str(thread_num):
                 raise ConfigError(
                     f"watch rows store their thread number as the filter sentinel — expected "
                     f"{str(thread_num)!r}, found {subject_filter!r}"
                 )
+        else:
+            subject_filter = _require_str(subject_filter, f"boards.subscriptions[{i}].subject_filter")
         alias = _require_str(s.get("alias"), f"boards.subscriptions[{i}].alias")   # NOT NULL by schema
         if not valid_alias(alias):
             raise ConfigError(f"board subscription '{alias}': invalid token — [a-z0-9_], 2–40 chars")
         label = _entry_label("board", s)
-        _require_str(s.get("added_at"), f"{label}: added_at")
-        _optional_ts(s.get("last_fetched_at"), f"{label}: last_fetched_at")
 
+        pair = (board, str(thread_num) if thread_num is not None else subject_filter)
         if alias in seen_aliases:
             raise ConfigError(f"manifest board token {alias!r} is claimed twice — by {seen_aliases[alias]} and by {label}")
         seen_aliases.setdefault(alias, label)
-        pair = (board, subject_filter)
         if pair in seen_pairs:
-            raise ConfigError(f"manifest lists the same subscription twice — {seen_pairs[pair]} and {label} ({board}/{subject_filter})")
+            raise ConfigError(f"manifest lists the same subscription twice — {seen_pairs[pair]} and {label} ({board}/{pair[1]})")
         seen_pairs.setdefault(pair, label)
 
 
@@ -292,15 +276,17 @@ def apply_manifest(store: Store, data: dict[str, Any]) -> tuple[int, int, int, i
 
     1. identity/collision pass — an entry whose entity already exists under its natural key is
        SKIPPED ("already stored", never patched); otherwise every token the manifest wants is checked
-       against the target's reservations (telegram pool via `reserved_tokens` — holder labels name the
-       blocker; board alias via the unique constraint, pair via the natural-key lookup) and a
-       DIFFERENT holder aborts everything with zero residue. Same-entity existence short-circuits
+       against the target's reservations (telegram pool via `reserved_tokens` labels; board alias via
+       the unique constraint, pair via find_board_channel with watch sentinels rebuilt from thread_num)
+       and a DIFFERENT holder aborts everything rc-2 naming it. Same-entity existence short-circuits
        before collision checks, so a row never collides with its own reservations.
-    2. write phase — plain INSERTs on one connection (no committing accessors involved), committed
-       once at the end; any failure rolls the whole thing back, leaving the database exactly as it was.
+    2. write phase — plain INSERTs on one connection (no committing accessors involved), committed once
+       at the end; any failure rolls the whole thing back, leaving zero residue. The timestamp columns
+       are not part of the manifest: imported rows land with DB defaults (added_at = insert time,
+       last_fetched_at NULL — "never fetched" until first sync on this machine).
 
-    Board thread uniqueness needs no extra check: the sentinel invariant validated above makes two
-    watches on one board+thread share a pair key, which the pair-uniqueness pass already rejects.
+    Board thread uniqueness needs no extra check: sentinel rebuilding makes two watches on one
+    board+thread share a pair key, which the pair-uniqueness pass already rejects.
     """
     validate_manifest(data)
     conn = store.conn
@@ -326,15 +312,17 @@ def apply_manifest(store: Store, data: dict[str, Any]) -> tuple[int, int, int, i
         tg_plan.append((
             tg_id, username, ch.get("title"), alias,
             [int(t) for t in ch.get("disabled_topics", [])],
-            _require_str(ch["added_at"], f"{label}: added_at"),
-            ch.get("last_fetched_at"),
         ))
 
     # --- phase 1b: boards -------------------------------------------------------------------------
     bd_plan: list[tuple] = []
     bd_skipped = 0
     for s in data["boards"]["subscriptions"]:
-        board, subject_filter, alias = s["board"], s["subject_filter"], s["alias"]
+        board, alias = s["board"], s["alias"]
+        thread_num = s.get("thread_num")
+        subject_filter = s.get("subject_filter")
+        if thread_num is not None and subject_filter is None:
+            subject_filter = str(thread_num)   # sentinel rebuilt — a pure function of the watch number, never guessed from anything else
         label = _entry_label("board", s)
         if store.find_board_channel(board, subject_filter) is not None:
             bd_skipped += 1   # same natural key — the subscription already exists; never patched
@@ -345,30 +333,24 @@ def apply_manifest(store: Store, data: dict[str, Any]) -> tuple[int, int, int, i
                 f"cannot import board subscription '{alias}' ({board}/{subject_filter}): "
                 f"the token {alias!r} is already taken — it is {describe_subscription(holder)}"
             )
-        bd_plan.append((
-            board, subject_filter, s.get("thread_num"), alias,
-            _require_str(s["added_at"], f"{label}: added_at"),
-            s.get("last_fetched_at"),
-        ))
+        bd_plan.append((board, subject_filter, thread_num, alias))
 
     # --- phase 2: one transaction ------------------------------------------------------------------
     try:
-        for tg_id, username, title, alias, disabled, added_at, last_fetched in tg_plan:
+        for tg_id, username, title, alias, disabled in tg_plan:
             conn.execute(
-                "INSERT INTO channels (tg_id, username, title, alias, added_at, last_fetched_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (tg_id, username, title, alias, added_at, last_fetched),
+                "INSERT INTO channels (tg_id, username, title, alias) VALUES (?, ?, ?, ?)",
+                (tg_id, username, title, alias),   # added_at defaults to now; last_fetched_at stays NULL
             )
             for tid in disabled:
                 conn.execute(
                     "INSERT OR IGNORE INTO disabled_topics (tg_id, topic_id) VALUES (?, ?)",
                     (tg_id, tid),
                 )
-        for board, subject_filter, thread_num, alias, added_at, last_fetched in bd_plan:
+        for board, subject_filter, thread_num, alias in bd_plan:
             conn.execute(
-                "INSERT INTO board_channels (board, subject_filter, thread_num, alias, added_at, last_fetched_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (board, subject_filter, thread_num, alias, added_at, last_fetched),
+                "INSERT INTO board_channels (board, subject_filter, thread_num, alias) VALUES (?, ?, ?, ?)",
+                (board, subject_filter, thread_num, alias),
             )
         conn.commit()
     except Exception as exc:  # noqa: BLE001 — any write failure must leave zero residue, cleanly
