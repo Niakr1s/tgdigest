@@ -549,9 +549,12 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
 
     Whole-channel runs resume at the channel's bookmark; a `thread_id`-scoped run resumes at that
     topic's OWN watermark (MAX message id under its thread stamp — derived from posts, never a
-    cursor column). A topic with nothing stored yet is a clean ConfigError naming the window fetch
-    to run first. The channel must already be in the database either way; an unknown/empty one is
-    a clean error pointing at `telegram fetch`, never an implicit full-history pull.
+    cursor column). A STORED channel with zero posts (the manifest-import case) backfills FULL
+    history instead of erroring: an empty bookmark is just min_id=0, and catch-ups are never capped
+    — the board side tops up watermark-less threads with full fetches exactly the same way. The
+    topic-anchored guard stays (rule 8): a topic with nothing stored yet is a clean ConfigError
+    naming the window fetch to run first. Unknown specs remain a CLI-side rc-2 before any network
+    work, so this can never become an implicit import of something you didn't subscribe to.
     """
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
@@ -570,13 +573,15 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
             client, entity, store, tg_id, min_id=watermark, limit=None, reply_to=thread_id)
         return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, thread_id=thread_id)
 
-    existing_max = store.max_message_id(tg_id)
-    if existing_max <= 0:
-        label = store.channel_alias(tg_id) or (f"@{username}" if username else f"id {tg_id}")
+    if not store.channel_exists(tg_id):
+        # engine-level backstop for direct calls — the CLI rejects unknown specs rc-2 before any network work
+        label = f"@{username}" if username else f"id {tg_id}"
         raise ConfigError(
-            f"channel {label} has no stored posts — import a window first with "
+            f"channel {label} is not stored — import a window first with "
             f"`tgdigest telegram fetch -c <spec>` (update only catches up channels you already have)"
         )
+
+    existing_max = store.max_message_id(tg_id)   # 0 for a stored-but-postless channel (the manifest-import case): an empty bookmark is just min_id=0 — full uncapped backfill (v0.43.1; mirrors boards' watermark-less top-up), never a window cap
 
     new, topics_cached, stamped, senders_cached = await _download_newer(client, entity, store, tg_id, min_id=existing_max, limit=None)
     return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, thread_id=thread_id)

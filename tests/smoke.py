@@ -1084,6 +1084,28 @@ try:
         assert "telegram fetch -c" in str(exc), str(exc)
     assert not any(r["tg_id"] == TG8 for r in store.list_channels()), "failed update must not add a channel row"
 
+    # stored-but-POSTLESS channel (the manifest-import case): full uncapped backfill from the empty bookmark,
+    # NOT an error — boards' watermark-less top-up parity (v0.43.1). 4 messages > fetch_limit of 3 proves no cap.
+    TG_BF = 7513
+    store.add_channel(TG_BF, "freshimport", None)
+    fmod.resolve_channel = make_fake_resolve(TG_BF, username="freshimport")
+    fc9 = FakeClient([FakeMsg(1), FakeMsg(2), FakeMsg(3), FakeMsg(4)])
+    res9 = asyncio.run(fmod.update_channel(fc9, store, s_lim3, "freshimport"))
+    assert fc9.calls == [{"min_id": 0, "limit": None}], f"empty-bookmark backfill must be uncapped from zero: {fc9.calls}"
+    assert res9.new_posts == 4 and store.max_message_id(TG_BF) == 4
+    # the next pass is an ordinary catch-up off the new bookmark — never re-imports, never capped
+    fc9b = FakeClient([FakeMsg(5)])
+    res9b = asyncio.run(fmod.update_channel(fc9b, store, s_lim3, "freshimport"))
+    assert fc9b.calls == [{"min_id": 4, "limit": None}], f"post-backfill catch-up kwargs: {fc9b.calls}"
+    assert res9b.new_posts == 1
+
+    # the topic-anchored guard STAYS (rule 8): a stored channel whose topic has nothing stamped yet is still a clean ConfigError
+    try:
+        asyncio.run(fmod.update_channel(FakeClient([]), store, s_lim3, "freshimport", thread_id=501))
+        raise AssertionError("anchored update on an unstamped topic should raise ConfigError")
+    except ConfigError as exc:
+        assert "import its window" in str(exc) and "telegram fetch -c" in str(exc), str(exc)
+
     # CLI wiring: update -> catchup mode, fetch -> window mode (spy records the mode kwarg)
     modes = []
 
@@ -1115,7 +1137,7 @@ finally:
     fmod.resolve_channel = real_resolve
     cli_mod._fetch_phase = real_phase2
 
-print("PASS fetch/update modes: window kwargs, uncapped catch-up, limit-0 import, unknown-channel guards, CLI wiring")
+print("PASS fetch/update modes: window kwargs, uncapped catch-up, empty-bookmark full backfill (+resume), limit-0 import, unknown-channel + topic-guard pins, CLI wiring")
 
 # Provider namespaces: every command now lives under `tgdigest telegram ...`; the bare top-level
 # forms are a clean cut — argparse rejects each with usage + exit 2. The two GLOBAL top-level leaves (`update`, `summarize`)

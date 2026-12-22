@@ -351,6 +351,10 @@ class Store:
 
     # -- posts ------------------------------------------------------------------
 
+    def channel_exists(self, tg_id: int) -> bool:
+        """Whether a channels row exists — the engine-level 'stored or not' backstop (update_channel)."""
+        return self._conn.execute("SELECT 1 FROM channels WHERE tg_id = ?", (tg_id,)).fetchone() is not None
+
     def max_message_id(self, tg_id: int) -> int:
         row = self._conn.execute(
             "SELECT COALESCE(MAX(message_id), 0) AS m FROM posts WHERE channel_tg_id = ?",
