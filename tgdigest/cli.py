@@ -1416,12 +1416,11 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 existing = output_path(settings, store, tg_id, row["username"], tid, period, merged=merged)
                 if existing.exists():
                     skipped += 1
-                    display = row["title"] or (f"@{row['username']}" if row["username"] else str(tg_id))
-                    print(f"[{display}] {existing} exists — skipping (-f to regenerate)", flush=True)
+                    print(f"[{_tg_token(row)}] {existing} exists — skipping (-f to regenerate)", flush=True)
                     continue
             if tg_id in needs and (tg_id, None) not in refreshed and (tg_id, tid) not in refreshed:
                 failures += 1
-                scope_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
+                scope_disp = _tg_token(row) + (f"/{tid}" if tid is not None else "")
                 print(
                     f"ERROR {scope_disp}: needs a Telegram refresh before summarizing "
                     "but the refresh failed — skipping (re-run after fixing credentials/proxy)",
@@ -1438,7 +1437,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                     digested += 1
             except Exception as exc:  # noqa: BLE001 — keep going with other targets
                 failures += 1
-                spec_disp = f"@{row['username'] or tg_id}" + (f"/{tid}" if tid is not None else "")
+                spec_disp = _tg_token(row) + (f"/{tid}" if tid is not None else "")
                 print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
 
     done = f"Done: {digested} digest(s) written"

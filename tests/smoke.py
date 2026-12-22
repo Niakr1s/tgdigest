@@ -317,7 +317,9 @@ path = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", 
 assert path == expected_file and path.is_file()
 assert len(calls) == 1, f"expected exactly 1 LLM call (single-pass), got {len(calls)}"
 content = path.read_text()
-for fragment in ("Test Channel", "Posts in period: 2", "message ids 1–2", "Tue 2026-12-15", "Europe/Moscow", "test-model"):
+# v0.49 alias-led flip: the H1 leads with the stored TOKEN (alias > @username > bare id) — titles no
+# longer lead any summarize surface (they stay on `view`/listings, where entity naming is the point)
+for fragment in ("# testchannel — digest", "Posts in period: 2", "message ids 1–2", "Tue 2026-12-15", "Europe/Moscow", "test-model"):
     assert fragment in content, f"missing {fragment!r} in digest header/body"
 
 # re-run regenerates (overwrites) the same file — deterministic idempotency
@@ -1948,7 +1950,8 @@ try:
         rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--day", "2026-12-14",
                            "-c", f"@forumgroup/{TA}", "-c", f"@forumgroup/{TB}"])
     pf_err, pf_out = err_pf.getvalue(), out_pf.getvalue()
-    assert rc == 1 and f"@forumgroup/{TB}: needs a Telegram refresh" in pf_err, (rc, pf_err)
+    # v0.49 alias-led flip: refresh-failure labels lead with the stored token (alias > @username > id)
+    assert rc == 1 and f"forumgroup/{TB}: needs a Telegram refresh" in pf_err, (rc, pf_err)
     assert f"/{TA}: needs a Telegram refresh" not in pf_err, f"the sibling scope must not be skipped: {pf_err}"
     assert "no posts in period" in pf_out, f"the surviving topic scope still reaches the digest phase: {pf_out}"
 

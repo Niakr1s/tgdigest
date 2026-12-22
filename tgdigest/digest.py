@@ -497,10 +497,14 @@ def summarize_channel(
     covers is stated in its `- Period:` header line. Returns the written path (None on an empty
     period) either way.
     """
-    label = f"@{username}" if username else str(tg_id)   # no tg<id> prefix since v0.41; titles lead wherever one exists
-    display_title = title or label
+    # v0.49 ALIAS-LED flip: every label surface of a telegram digest leads with the stored TOKEN —
+    # the same chain cli._tg_token uses (alias > @username > bare numeric id), mirroring board
+    # digests' alias-led stdout/H1/prompt contract and the handle-first display rule. Titles no longer
+    # lead any summarize surface (they live on in `view`/listings, where entity naming is the point);
+    # `title` stays in the signature for caller compatibility but no label reads it anymore.
+    token = store.channel_alias(tg_id) or (f"@{username}" if username else str(tg_id))
     topic_disp = (topic_title or f"#{thread_id}") if thread_id is not None else None
-    scope_label = f"{display_title} / {topic_disp}" if topic_disp else display_title
+    scope_label = f"{token} / {topic_disp}" if topic_disp else token
 
     rows = store.posts_in_range(tg_id, period.start_utc.isoformat(), period.end_utc.isoformat(), thread_id=thread_id)
     # v0.49 read-time exclusion: whole-channel runs hide posts stamped into disabled topics (store-all
@@ -586,7 +590,7 @@ def summarize_channel(
     topics_line = f"- Topics in period: {n_topics}\n" if n_topics else ""
 
     header = (
-        f"# {display_title} — digest\n\n"
+        f"# {token} — digest\n\n"
         f"{channel_line}\n"
         + topic_line
         + topics_line
