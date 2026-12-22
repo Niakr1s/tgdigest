@@ -41,7 +41,6 @@ CREATE TABLE IF NOT EXISTS topics (
     tg_id       INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
     topic_id    INTEGER NOT NULL,           -- the anchor iter_messages(reply_to=...) accepts
     title       TEXT,
-    alias       TEXT,                       -- LEGACY column: never written or read anymore (topic subscriptions died with v0.40); kept harmless on legacy DBs
     top_message INTEGER,
     closed      INTEGER NOT NULL DEFAULT 0,
     fetched_at  TEXT,                       -- ISO-8601 UTC of the last live enumeration
@@ -158,8 +157,24 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "sender_id" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN sender_id INTEGER")
     topic_cols = {row["name"] for row in conn.execute("PRAGMA table_info(topics)")}
-    if "alias" not in topic_cols:
-        conn.execute("ALTER TABLE topics ADD COLUMN alias TEXT")
+    # v0.49: topics.alias is GONE — individually-subscribed topics died with v0.40 and nothing has
+    # read or written this column since v0.31, so fresh databases no longer carry it and legacy ones
+    # drop it here (guarded by the column's PRESENCE). Any index still sitting on the column (the
+    # LLM-era idx_topics_alias) must go first: SQLite blocks DROP COLUMN on indexed columns, and an
+    # index over a dead token column has no reason to survive. Column drops need SQLite >= 3.35 —
+    # checked only where a drop is actually owed, same pattern as the raw_json removals below.
+    if "alias" in topic_cols:
+        if sqlite3.sqlite_version_info < (3, 35):
+            raise ConfigError(
+                f"removing the legacy topics.alias column needs SQLite >= 3.35 (found "
+                f"{sqlite3.sqlite_version}) — upgrade Python or your system SQLite and re-run"
+            )
+        for idx in conn.execute("PRAGMA index_list(topics)").fetchall():   # fetchall FIRST: an open cursor would hold the read lock and block the DDL below
+            idx_name = str(idx["name"])
+            idx_cols = {str(r["name"]) for r in conn.execute(f'PRAGMA index_info("{idx_name}")')}
+            if "alias" in idx_cols:
+                conn.execute(f'DROP INDEX IF EXISTS "{idx_name}"')
+        conn.execute("ALTER TABLE topics DROP COLUMN alias")
     # Watch support lives here for the same reason (legacy board_channels may predate the column).
     # The partial unique index allows at most ONE watch per numbered thread per board; NULLs (every
     # series row) never collide, so series semantics are untouched. Idempotent on every open.
@@ -176,8 +191,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # legacy DBs). Partial unique index: NULL aliases never collide (SQLite treats them as
     # distinct), and a channel alias is globally unique so `-c <alias>` resolves to exactly one
     # channel. The old topics.alias index of the LLM regime is NOT recreated — topic subscriptions
-    # died with v0.40 entirely; legacy databases keep whatever orphan indexes they have (harmless,
-    # never dropped — see the Conventions' no-data-destruction rule).
+    # died with v0.40 entirely; whatever orphan indexes legacy databases still carry are dropped by
+    # the v0.49 topics.alias migration above (a DROP COLUMN on an indexed column requires it).
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_alias ON channels(alias) WHERE alias IS NOT NULL")
     # v0.40 removal of individually-subscribed forum topics: on a legacy DB's first open under this
     # version the topic_subs store goes away together with every topic-only shell row that existed
@@ -411,9 +426,9 @@ class Store:
         historical stamp, which simply matches no live topic anymore. thread_id has no FK to
         this table by design (topics come and go; stored posts must not be orphaned by that).
 
-        The legacy `topics.alias` column stays NULL forever (inert since v0.31), and the
-        disabled_topics table is deliberately NOT touched here: re-enumeration refreshes titles only,
-        so a vanished topic keeps its disable state and stored history intact.
+        The legacy `topics.alias` column died with v0.49 (inert since v0.31; migrated away on first
+        open), and the disabled_topics table is deliberately NOT touched here: re-enumeration
+        refreshes titles only, so a vanished topic keeps its disable state and stored history intact.
         """
         self._conn.execute("DELETE FROM topics WHERE tg_id = ?", (tg_id,))
         self._conn.executemany(

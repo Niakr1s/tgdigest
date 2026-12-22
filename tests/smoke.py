@@ -2559,6 +2559,7 @@ CREATE TABLE posts (id INTEGER PRIMARY KEY, channel_tg_id INTEGER NOT NULL REFER
                     UNIQUE(channel_tg_id, message_id));
 CREATE TABLE topics (tg_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, title TEXT, alias TEXT, top_message INTEGER,
                      closed INTEGER NOT NULL DEFAULT 0, fetched_at TEXT, PRIMARY KEY (tg_id, topic_id));
+CREATE INDEX idx_topics_alias ON topics(alias);   -- the LLM-era index: DROP COLUMN is blocked by it, so the migration must drop indexes first
 INSERT INTO channels (tg_id, username, alias) VALUES
     (11, 'legacyalias', 'legacyalias'),   -- username-derived token — survives untouched
     (12, NULL, 'generated_old');          -- old generated token: valid now, simply stays (v0.40 wiped nothing)
@@ -2573,6 +2574,11 @@ assert rows_al[12]["alias"] == "generated_old", \
 assert all(bool(r["whole_channel"]) for r in s_al.list_channels()), "legacy rows backfill as whole-channel enrollments"
 assert "raw_json" not in {c[1] for c in s_al.conn.execute("PRAGMA table_info(posts)")}, \
     "posts.raw_json is dropped on first open under v0.40"
+# v0.49: topics.alias is migrated away too — the column AND any index on it (the LLM-era idx_topics_alias) go together
+assert "alias" not in {c[1] for c in s_al.conn.execute("PRAGMA table_info(topics)")}, \
+    "topics.alias is dropped on first open under v0.49"
+assert "idx_topics_alias" not in {r[0] for r in s_al.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}, \
+    "the index blocking the drop goes with it"
 # aliases assigned after the open always survive re-opens; the partial unique index still enforces them
 s_al.set_channel_alias(12, "manual_pick")
 try:
@@ -2583,9 +2589,9 @@ except sqlite3.IntegrityError:
 s_al.close()
 s_al = Store(legacy_a)  # reopen is a harmless no-op — user-chosen aliases persist
 assert s_al.channel_alias(12) == "manual_pick" and s_al.channel_alias(11) == "legacyalias"
-# The legacy topics.alias column is inert: enumeration neither writes nor reads it anymore
+# topics.alias is gone entirely now (v0.49 migration above); enumeration round-trips titles only
 s_al.replace_topics(11, [(501, "Old topic v2", None, False, "2026-12-15T00:00:00+00:00")])
-assert "alias" not in s_al.list_topics(11)[0].keys(), "list_topics must not surface the legacy alias column"
+assert [r["title"] for r in s_al.list_topics(11)] == ["Old topic v2"]
 # The topic watermark derives from stored posts alone (no cursor column), like board watermarks
 s_al.insert_posts(11, [(42, "2026-12-15T10:00:00+00:00", "topic post"),
                        (43, "2026-12-15T11:00:00+00:00", "later topic post")])
@@ -2631,8 +2637,9 @@ up_ids = {int(r["tg_id"]) for r in s_up.list_channels()}
 assert up_ids == {21}, f"topic-only shells are deleted (cascade takes their posts/topics); only whole rows survive: {up_ids}"
 assert len(s_up.conn.execute("SELECT 1 FROM posts WHERE channel_tg_id=22").fetchall()) == 0, "shell posts must cascade away"
 s_up.close(); legacy_u.unlink()
-print("PASS legacy migrations v0.40: aliases never wiped + partial unique index enforced; topic_subs dropped"
-      " with every shell cascaded; raw_json column gone on both paths; disabled_topics cascade + post-derived watermarks")
+print("PASS legacy migrations v0.40/v0.49: aliases never wiped + partial unique index enforced; topic_subs dropped"
+      " with every shell cascaded; raw_json columns gone on both paths; topics.alias (and its LLM-era index) dropped;"
+      " disabled_topics cascade + post-derived watermarks")
 
 # -- resolver precedence + spec surface (shared store) ----------------------------------
 TG_DUP_U, TG_DUP_A = 5101, 5102
