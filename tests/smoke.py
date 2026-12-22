@@ -5388,5 +5388,133 @@ print("PASS CLI ergonomics: bare invocations print namespace help (rc 0) while i
       " top-level help carries the env-var reference (every TGDIGEST_* override rendered from one table) with a"
       " source-scanning drift guard keeping future vars honest")
 
+# --- v0.47 `tgdigest cleanup`: retention prune across both providers, thread-record eviction, dry-run ----
+# unit pins first — clock-free boundary semantics on their own store: strictly OLDER than the cutoff goes;
+# a post sitting exactly AT the cutoff survives, and apply=False previews counts with zero writes.
+with Store("cleanup_unit.db") as ustore:
+    ustore.add_channel(7601, None, "Unit Chan")
+    CUTOFF = "2026-01-15T00:00:00+00:00"
+    ustore.insert_posts(7601, [
+        (1, "2026-01-14T23:59:59+00:00", "older"),   # strictly older -> pruned
+        (2, CUTOFF, "at cutoff"),                    # == cutoff -> KEPT (strictly-older semantics)
+        (3, "2026-01-15T00:00:01+00:00", "newer"),   # kept
+    ])
+    dry_u = ustore.prune_older_than(CUTOFF, apply=False)
+    assert dry_u == {"posts": 1, "board_posts": 0, "thread_records": 0}, f"dry counts: {dry_u}"
+    assert [r["message_id"] for r in ustore.channel_posts(7601)] == [1, 2, 3], "apply=False must write nothing"
+    real_u = ustore.prune_older_than(CUTOFF, apply=True)
+    assert real_u["posts"] == 1 and [r["message_id"] for r in ustore.channel_posts(7601)] == [2, 3], real_u
+
+# end-to-end fixture: telegram channel straddling the cutoff + users-cache row + a written digest artifact;
+# board series with a mixed thread (record survives), an all-old thread and a FROZEN all-old thread (evicted);
+# one watch whose only post is old — lifecycle evicted, subscription row itself untouched.
+Path("cleancfg.toml").write_text("""\
+[paths]
+db = "cleanup.db"
+session = "cleanup.session"
+out_dir = "cleanup_out"
+credentials = "cleanup_creds.toml"
+""")
+now_cl = dt.datetime.now(dt.timezone.utc)
+
+
+def _old(days: int) -> str:
+    return (now_cl - dt.timedelta(days=days)).isoformat()
+
+
+Path("cleanup_out").mkdir(exist_ok=True)
+digest_artifact = Path("cleanup_out/telegram_clchan_2026-01-01.md")
+digest_artifact.write_text("# keep me — user artifact\n")
+
+with Store("cleanup.db") as cstore:
+    cstore.add_channel(7602, "clchanuser", "Cleanup Chan")
+    cstore.set_channel_alias(7602, "clchan")
+    cstore.insert_posts(7602, [
+        (101, _old(60), "old a"), (102, _old(45), "old b"),
+        (103, _old(3), "recent 1"), (104, _old(2), "recent 2"), (105, _old(1), "recent 3"),
+    ])
+    cstore.conn.execute("INSERT OR IGNORE INTO users (tg_id, username) VALUES (?, ?)", (99001, "cluser"))
+    cstore.conn.commit()   # cache-once residue: cleanup must leave the users table alone
+    cid_s = cstore.add_board_subscription("clboard", "cleanup thread", "clseries")
+    cstore.adopt_board_thread(cid_s, 41, "Mixed Thread", _old(50))
+    cstore.adopt_board_thread(cid_s, 42, "Dying Thread", _old(80))
+    cstore.adopt_board_thread(cid_s, 43, "Frozen Thread", _old(90))
+    cstore.set_board_thread_active(cid_s, 43, False)   # frozen + all-old: evicted just like any empty record
+    cstore.add_board_posts(cid_s, [
+        (41, 4101, _old(60), "old"), (41, 4102, _old(1), "recent"),
+        (42, 4201, _old(70), "old"), (42, 4202, _old(55), "old"),
+        (43, 4301, _old(85), "old"),
+    ])
+    cid_w = cstore.add_board_subscription("clboard", "44", "clwatch", thread_num=44)   # sentinel filter form
+    cstore.adopt_board_thread(cid_w, 44, "Watched Thread", _old(95))
+    cstore.add_board_posts(cid_w, [(44, 4401, _old(88), "old")])
+
+out_cl = io.StringIO()
+with contextlib.redirect_stdout(out_cl):
+    rc_cl = cli_mod.main(["cleanup", "--config", "cleancfg.toml"])
+assert rc_cl == 0, (rc_cl, out_cl.getvalue())
+o_cl = out_cl.getvalue()
+# expected: 2 old telegram posts; board prunes thread41's old + both of 42's + 43's + the watch's = 5;
+# records evicted = threads left empty = {42, 43} series + {44} watch = 3 (thread 41 keeps its recent post)
+assert "Pruned 2 telegram post(s) older than 30 days." in o_cl, o_cl
+assert "Pruned 5 board post(s) older than 30 days, evicting 3 empty thread record(s)." in o_cl, o_cl
+assert "Done: cleanup removed 7 post row(s); digests in out/ are untouched artifacts." in o_cl, o_cl
+
+with Store("cleanup.db") as cstore:
+    assert cstore.channel_alias(7602) == "clchan", "channel rows/tokens survive"
+    assert [r["message_id"] for r in cstore.channel_posts(7602)] == [103, 104, 105], "recent posts survive"
+    assert cstore.conn.execute("SELECT COUNT(*) FROM users WHERE tg_id = 99001").fetchone()[0] == 1, \
+        "users cache is untouched by cleanup"
+    survivors = {int(r["thread_num"]): str(r["subject"]) for r in cstore.list_board_threads(cid_s)}
+    assert survivors == {41: "Mixed Thread"}, f"only the thread with a recent post keeps its record: {survivors}"
+    aliases = {str(r["alias"]) for r in cstore.list_board_channels()}
+    assert aliases == {"clseries", "clwatch"}, f"board subscriptions/tokens untouched: {aliases}"
+assert digest_artifact.is_file(), "written digests are user artifacts — cleanup never touches them"
+
+# idempotent rerun over the pruned store: honest nothing-to-prune note, rc 0 (everything left is recent)
+out_cl2 = io.StringIO()
+with contextlib.redirect_stdout(out_cl2):
+    rc_cl2 = cli_mod.main(["cleanup", "--config", "cleancfg.toml"])
+assert rc_cl2 == 0 and "Nothing to prune" in out_cl2.getvalue(), (rc_cl2, out_cl2.getvalue())
+
+# CLI dry-run on a FRESH store with old data: exact preview counts (telegram + an evictable board thread)
+# and zero writes anywhere — the destructive-surface house rule.
+Path("cleandrycfg.toml").write_text("""\
+[paths]
+db = "cleanup_dry.db"
+session = "cleanup_dry.session"
+out_dir = "cleanup_dry_out"
+credentials = "cleanup_dry_creds.toml"
+""")
+with Store("cleanup_dry.db") as dstore:
+    dstore.add_channel(7603, None, "Dry Chan")
+    dstore.insert_posts(7603, [(201, _old(65), "old"), (202, _old(2), "recent")])
+    cid_d = dstore.add_board_subscription("clboard", "dry thread", "dryseries")
+    dstore.adopt_board_thread(cid_d, 45, "Dry Thread", _old(91))
+    dstore.add_board_posts(cid_d, [(45, 4501, _old(70), "old")])
+
+out_dr = io.StringIO()
+with contextlib.redirect_stdout(out_dr):
+    rc_dr = cli_mod.main(["cleanup", "--dry-run", "--config", "cleandrycfg.toml"])
+assert rc_dr == 0, (rc_dr, out_dr.getvalue())
+o_dr = out_dr.getvalue()
+assert "Would prune 1 telegram post(s) older than 30 days." in o_dr and \
+       "evicting 1 empty thread record(s)" in o_dr and "Dry run — nothing deleted." in o_dr, o_dr
+with Store("cleanup_dry.db") as dstore:
+    assert [r["message_id"] for r in dstore.channel_posts(7603)] == [201, 202], "dry-run wrote nothing"
+    assert {int(r["thread_num"]) for r in dstore.list_board_threads(cid_d)} == {45}, "nothing evicted in dry mode"
+
+# empty store honesty: the shared EMPTY config from section C — no rows to touch, clean rc-0 note
+out_cl3 = io.StringIO()
+with contextlib.redirect_stdout(out_cl3):
+    rc_cl3 = cli_mod.main(["cleanup", "--config", "emptycfg.toml"])
+assert rc_cl3 == 0 and "Nothing to prune" in out_cl3.getvalue(), (rc_cl3, out_cl3.getvalue())
+
+print("PASS cleanup: strictly-older-than-cutoff retention prune across both providers in one all-or-nothing"
+      " transaction (a post exactly AT the cutoff survives); emptied board thread records evicted — frozen and"
+      " watch threads alike — while mixed-thread survivors keep cached subject/OP-time; subscriptions, tokens,"
+      " users cache and out/ digest artifacts untouched; --dry-run previews exact counts with zero writes;"
+      " idempotent nothing-to-prune rerun + empty-store honesty")
+
 store.close()
 print("ALL SMOKE TESTS PASSED")

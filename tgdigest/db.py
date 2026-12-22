@@ -715,3 +715,39 @@ class Store:
         if not include_inactive:
             sql += " AND active = 1"
         return self._conn.execute(sql + " ORDER BY created_ts, thread_num", (channel_id,)).fetchall()
+
+    # -- retention pruning (`tgdigest cleanup`) ------------------------------------------
+
+    def prune_older_than(self, cutoff_iso: str, *, apply: bool = True) -> dict[str, int]:
+        """Retention sweep for `tgdigest cleanup`: delete posts STRICTLY older than *cutoff_iso* (UTC ISO text)
+        from both providers in ONE transaction — telegram `posts` and board `board_posts` — then evict every
+        board thread lifecycle record left with zero stored posts.
+
+        With apply=False nothing is written: the same counts come back for a dry-run preview instead — its
+        eviction count means records that WOULD be emptied by the prune (no post at/after the cutoff), not
+        ones already empty. Bookmarks/watermarks derive from remaining posts, so emptied scopes re-derive on
+        their next fetch (window bootstrap / watermark-less full-fetch top-up). Subscriptions, tokens,
+        users/topics caches and digests already written in out/ are never touched here."""
+        counts: dict[str, int] = {}
+        if apply:
+            counts["posts"] = self._conn.execute("DELETE FROM posts WHERE date < ?", (cutoff_iso,)).rowcount
+            counts["board_posts"] = self._conn.execute(
+                "DELETE FROM board_posts WHERE date < ?", (cutoff_iso,)).rowcount
+            # a lifecycle record is empty once no stored post carries its (channel_id, thread_num) pair —
+            # old posts are gone by now, so plain NOT EXISTS matches exactly the records emptied above
+            counts["thread_records"] = self._conn.execute(
+                "DELETE FROM board_threads WHERE NOT EXISTS ("
+                "SELECT 1 FROM board_posts bp WHERE bp.channel_id = board_threads.channel_id "
+                "AND bp.thread_num = board_threads.thread_num)").rowcount
+            self._conn.commit()   # one transaction for the whole sweep — all-or-nothing across providers
+        else:
+            counts["posts"] = self._conn.execute(
+                "SELECT COUNT(*) FROM posts WHERE date < ?", (cutoff_iso,)).fetchone()[0]
+            counts["board_posts"] = self._conn.execute(
+                "SELECT COUNT(*) FROM board_posts WHERE date < ?", (cutoff_iso,)).fetchone()[0]
+            # preview parity: evicted-after == records whose every post falls strictly before the cutoff
+            counts["thread_records"] = self._conn.execute(
+                "SELECT COUNT(*) FROM board_threads bt WHERE NOT EXISTS ("
+                "SELECT 1 FROM board_posts bp WHERE bp.channel_id = bt.channel_id "
+                "AND bp.thread_num = bt.thread_num AND bp.date >= ?)", (cutoff_iso,)).fetchone()[0]
+        return counts

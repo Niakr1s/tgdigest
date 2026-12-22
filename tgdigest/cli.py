@@ -11,6 +11,7 @@ import asyncio
 import datetime as dt
 import os
 import re
+import sqlite3
 import sys
 from collections.abc import Callable
 
@@ -53,6 +54,12 @@ def _env_epilog() -> str:
     width = max(len(name) for name, _ in _ENV_VARS) + 2
     rows = "\n".join(f"  {name:<{width}}{desc}" for name, desc in _ENV_VARS)
     return "environment variables (each overrides its config key for one run):\n" + rows
+
+
+# `tgdigest cleanup` retention window — hardcoded 30 days by design (v0.47); promoting it to a --days flag
+# later is one line. The cutoff is computed UTC-aware and compared against the ISO-UTC text format every
+# date column stores, strictly older than it.
+CLEANUP_RETENTION_DAYS = 30
 
 
 def _add_time_selectors(p: argparse.ArgumentParser) -> None:
@@ -184,6 +191,17 @@ def _build_parser() -> argparse.ArgumentParser:
               "zero writes",
     )
     gimp.add_argument("path", metavar="PATH", help="manifest file to read")
+
+    gclean = sub.add_parser(
+        "cleanup", parents=[cfg],
+        help="remove posts older than 30 days from the database — telegram and board in one pure-DB pass "
+             "(zero network). Emptied board thread records are evicted; a thread that reappears is "
+             "re-adopted fresh. Digests already written in out/ are never touched",
+    )
+    gclean.add_argument(
+        "--dry-run", action="store_true", dest="dry_run",
+        help="preview the exact prune counts with zero storage writes",
+    )
 
     tg = sub.add_parser(
         "telegram",
@@ -1754,6 +1772,8 @@ def _run_global(settings: Settings, args: argparse.Namespace) -> int:
         return _global_export(settings, args.path)
     if args.command == "import":
         return _global_import(settings, args.path)
+    if args.command == "cleanup":
+        return _global_cleanup(settings, dry_run=getattr(args, "dry_run", False))
     raise ConfigError(f"unknown global command {args.command!r}")  # argparse guards this; defensive only
 
 
@@ -1890,6 +1910,43 @@ def _global_import(settings: Settings, path: str) -> int:
         f"already stored (skipped): telegram {tg_skip}, board {bd_skip}.",
         flush=True,
     )
+    return 0
+
+
+def _global_cleanup(settings: Settings, *, dry_run: bool = False) -> int:
+    """Delete posts older than CLEANUP_RETENTION_DAYS from BOTH providers — pure DB, zero network.
+
+    One all-or-nothing transaction (rule 12's shape): `posts` and `board_posts` strictly older than the
+    UTC cutoff are pruned, then board thread lifecycle records left with ZERO stored posts are evicted —
+    a thread that reappears is simply re-adopted fresh. Emptied scopes never strand the catch-up machinery:
+    bookmarks/watermarks derive from remaining posts, so a postless channel window-bootstraps on its next
+    update and watermark-less board threads top up via full fetches. Subscriptions, tokens, the users cache
+    and digests already written in out/ are untouched artifacts; --dry-run previews identical counts with
+    zero writes (the destructive-surface house rule)."""
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=CLEANUP_RETENTION_DAYS)).isoformat()
+    try:
+        with Store(settings.paths.db) as store:
+            counts = store.prune_older_than(cutoff, apply=not dry_run)
+    except (sqlite3.Error, OSError) as exc:  # a locked/corrupt DB file is the only realistic failure — clean rc-1, never a traceback
+        print(f"ERROR cleanup: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    verb = "Would prune" if dry_run else "Pruned"
+    age = f"older than {CLEANUP_RETENTION_DAYS} days"
+    if not counts["posts"] and not counts["board_posts"]:
+        print(f"Nothing to prune — no posts {age}.", flush=True)
+        return 0
+    print(f"{verb} {counts['posts']} telegram post(s) {age}.", flush=True)
+    print(
+        f"{verb} {counts['board_posts']} board post(s) {age}, evicting "
+        f"{counts['thread_records']} empty thread record(s).",
+        flush=True,
+    )
+    if dry_run:
+        print("Dry run — nothing deleted.", flush=True)
+    else:
+        total = counts["posts"] + counts["board_posts"]
+        print(f"Done: cleanup removed {total} post row(s); digests in out/ are untouched artifacts.", flush=True)
     return 0
 
 
