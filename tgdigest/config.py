@@ -4,7 +4,9 @@ Config-file discovery order: explicit path > $TGDIGEST_CONFIG > ./config.toml in
 directory (project-local override) > ~/.config/tgdigest/config.toml (XDG default). Telegram API
 credentials never live in the config file: they come from a credentials file ([paths].credentials,
 default ~/.config/tgdigest/credentials.toml), with TGDIGEST_API_ID / TGDIGEST_API_HASH taking
-precedence. State defaults to the XDG data dir (~/.local/share/tgdigest/) and is kept owner-only.
+precedence. State defaults to the XDG data dir (~/.local/share/tgdigest/) and is kept owner-only;
+the [paths] keys themselves are overridable by environment too — TGDIGEST_DB, TGDIGEST_OUT_DIR,
+TGDIGEST_SESSION and TGDIGEST_CREDENTIALS beat the config file (empty value = not set).
 """
 
 from __future__ import annotations
@@ -124,6 +126,16 @@ def _get_path(section: dict, key: str, default: Path, section_name: str) -> Path
     return Path(value).expanduser()  # "~/.local/share/..." in a config file does what it looks like
 
 
+def _env_path(env_name: str, base: Path) -> Path:
+    """Env override for one [paths] key (v0.49): the TGDIGEST_* variable beats the config file.
+
+    Truthy check like the other overrides — an explicitly-empty value means "not set" and the
+    config-file/default path applies — and ~ expands exactly like a config-file path does; a
+    relative value stays cwd-relative, same semantics as writing it in the file."""
+    v = os.environ.get(env_name)
+    return Path(v).expanduser() if v else base
+
+
 _PROXY_SCHEMES = ("socks5", "socks4", "http")
 
 
@@ -241,7 +253,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
     # Credentials never come from the config file anymore — a leftover [telegram].api_id is a
     # migration error, not a silent fallback (one source of truth per run).
     pdefaults = PathSettings()
-    creds_path = _get_path(paths, "credentials", pdefaults.credentials, "paths")
+    # TGDIGEST_CREDENTIALS redirects WHICH file gets read (and is named in the leftover-api_id error),
+    # so it must be applied before both checks below.
+    creds_path = _env_path("TGDIGEST_CREDENTIALS", _get_path(paths, "credentials", pdefaults.credentials, "paths"))
     if "api_id" in tg or "api_hash" in tg:
         raise ConfigError(
             "[telegram].api_id / [telegram].api_hash no longer live in the config file — move them "
@@ -286,7 +300,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         telegram=TelegramSettings(
             api_id=api_id,
             api_hash=api_hash,
-            session=_get_path(paths, "session", _default_data_dir() / "tgdigest.session", "paths"),
+            session=_env_path("TGDIGEST_SESSION", _get_path(paths, "session", _default_data_dir() / "tgdigest.session", "paths")),
             proxy=parse_proxy(os.environ.get("TGDIGEST_PROXY") or _get_str(tg, "proxy", "", "telegram")),
         ),
         llm=LLMSettings(
@@ -308,8 +322,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
                       or DigestSettings.language),
         ),
         paths=PathSettings(
-            db=_get_path(paths, "db", pdefaults.db, "paths"),
-            out_dir=_get_path(paths, "out_dir", pdefaults.out_dir, "paths"),
+            db=_env_path("TGDIGEST_DB", _get_path(paths, "db", pdefaults.db, "paths")),
+            out_dir=_env_path("TGDIGEST_OUT_DIR", _get_path(paths, "out_dir", pdefaults.out_dir, "paths")),
             credentials=creds_path,
         ),
         config_path=config_path,

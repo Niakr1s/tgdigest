@@ -638,6 +638,30 @@ try:
         for _k in ("TGDIGEST_API_HASH", "TGDIGEST_LLM_BASE_URL", "TGDIGEST_MODEL"):
             os.environ.pop(_k)
 
+        # v0.49: [paths] keys get env overrides too — TGDIGEST_DB / OUT_DIR / SESSION / CREDENTIALS beat
+        # config-file values; explicitly-empty = unset; credentials REDIRECT which file is actually read
+        penv = _cases / "pathenv"
+        penv.mkdir(exist_ok=True)
+        (penv / "config.toml").write_text(
+            '[paths]\ndb = "cfg-db.sqlite"\nout_dir = "cfg-out"\nsession = "cfg-session"\ncredentials = "cfg-creds.toml"\n'
+        )
+        (penv / "env-creds.toml").write_text('[telegram]\napi_id = 778\napi_hash = "path-env-creds"\n')
+        os.chmod(penv / "env-creds.toml", 0o600)   # owner-only so no perms warning pollutes this section's stderr expectations
+        os.environ["TGDIGEST_DB"] = str(penv / "env-db.sqlite")
+        os.environ["TGDIGEST_OUT_DIR"] = str(penv / "env-out")
+        os.environ["TGDIGEST_SESSION"] = str(penv / "env-session")
+        os.environ["TGDIGEST_CREDENTIALS"] = str(penv / "env-creds.toml")
+        s_pe = load_settings(str(penv / "config.toml"))
+        assert s_pe.paths.db == penv / "env-db.sqlite", s_pe.paths.db
+        assert s_pe.paths.out_dir == penv / "env-out" and s_pe.telegram.session == penv / "env-session", \
+            (s_pe.paths.out_dir, s_pe.telegram.session)
+        assert s_pe.paths.credentials == penv / "env-creds.toml" and s_pe.telegram.api_id == 778, \
+            "TGDIGEST_CREDENTIALS must redirect the file actually read, not just rename it in Settings"
+        os.environ["TGDIGEST_DB"] = ""   # explicit empty means unset — the config-file value applies again
+        assert load_settings(str(penv / "config.toml")).paths.db == Path("cfg-db.sqlite")
+        for _k in ("TGDIGEST_DB", "TGDIGEST_OUT_DIR", "TGDIGEST_SESSION", "TGDIGEST_CREDENTIALS"):
+            os.environ.pop(_k)
+
         # [telegram].api_id left in the config file → migration error, never a silent fallback
         dep = _cases / "deprecated"
         dep.mkdir(exist_ok=True)
@@ -678,7 +702,8 @@ try:
         assert asyncio.run(create_client(s_sess)) is not None
         assert sess_p.stat().st_mode & 0o777 == 0o600, oct(sess_p.stat().st_mode & 0o777)
 
-        print("PASS config discovery + credentials layout (XDG defaults, per-field env precedence — API_ID/HASH/LLM_BASE_URL/MODEL, hardening)")
+        print("PASS config discovery + credentials layout (XDG defaults, per-field env precedence — API_ID/HASH/LLM_BASE_URL/MODEL"
+              " + [paths] DB/OUT_DIR/SESSION/CREDENTIALS overrides incl. credential-file redirection and empty=unset, hardening)")
     finally:
         os.chdir(_cwd_now)
         for _k, _v in _del_env.items():

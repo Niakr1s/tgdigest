@@ -40,6 +40,10 @@ _LEGACY_COMMANDS = {"subscribe": "sub", "subscriptions": "subs"}
 # name what config key it beats and any special value semantics inline; precedence is always env > file.
 _ENV_VARS: tuple[tuple[str, str], ...] = (
     ("TGDIGEST_CONFIG", "config file path — beats ./config.toml and the XDG default"),
+    ("TGDIGEST_DB", "SQLite store path — overrides [paths].db"),
+    ("TGDIGEST_OUT_DIR", "digest output directory — overrides [paths].out_dir (cwd-relative 'out' by default)"),
+    ("TGDIGEST_SESSION", "Telegram session file path — overrides [paths].session"),
+    ("TGDIGEST_CREDENTIALS", "credentials file path — overrides [paths].credentials (redirects which file is read)"),
     ("TGDIGEST_FETCH_LIMIT", "window depth for telegram sub/fetch + update's bootstrap; overrides [digest].fetch_limit; 0 = unlimited"),
     ("TGDIGEST_PROXY", "proxy override for Telegram traffic only — never routed through the LLM server"),
     ("TGDIGEST_API_ID", "telegram api_id (integer) — overrides the credentials file"),
