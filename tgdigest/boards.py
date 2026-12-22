@@ -233,17 +233,20 @@ def _is_dead_thread(exc: BaseException) -> bool:
     return False
 
 
-def _watch_meta(resp, thread_num: int) -> tuple[str, str]:
-    """(subject, OP-time ISO-UTC) from a full-thread fetch — watches have no listing entry to read.
+def _watch_meta(resp, thread_num: int) -> tuple[str, str | None]:
+    """(subject, OP-time ISO-UTC or None) from a full-thread fetch — watches have no listing entry to read.
 
     The subject is the response's own title; the OP time comes from the opening post (the one whose
-    num equals the thread number, falling back to the first post). Duck-typed getattr keeps fake
-    clients honest without a protocol class."""
+    num equals the thread number, falling back to the first post). A fabricated timestamp is NEVER
+    invented here: without opener evidence it is None and each caller decides its fallback explicitly —
+    add time may stamp "now" (nothing better exists yet), while the sync heal path must keep whatever
+    timestamp the row already carries so an absent response cannot loop the gate on made-up data.
+    Duck-typed getattr keeps fake clients honest without a protocol class."""
     subject = str(getattr(resp, "title", "") or "").strip()
     posts = list(getattr(resp, "posts", None) or [])
     opener = next((p for p in posts if int(p.num) == thread_num), posts[0] if posts else None)
     ts = getattr(opener, "timestamp", None) if opener is not None else None
-    created = _iso_utc(ts) if ts is not None else dt.datetime.now(dt.timezone.utc).isoformat()
+    created = _iso_utc(ts) if ts is not None else None
     return subject, created
 
 
@@ -258,8 +261,11 @@ async def _sync_watch(client, store: Store, row) -> BoardSyncResult:
     genuine-absence signals as series) freezes the watch TERMINALLY with a warning — stored history
     stays fully digestible and later passes do zero network work for it; every other error
     propagates (tolerance is reserved for absence). A missing lifecycle row or watermark is treated
-    defensively: the row gets adopted optimistically, an unmaintainable state tops up via a full
-    thread() fetch instead of polling None."""
+    defensively: the row gets adopted from stored-post evidence (OP time = MIN(post date), never a
+    fabricated "now" while posts exist) and an unmaintainable state tops up via a full thread() fetch
+    instead of polling None. That full-fetch path also HEALS imported watches: their lifecycle rows
+    are born absent (manifests are identity-only), so the first pass adopts optimistically and then
+    re-seeds subject/OP time from the response itself — see the need_meta gate below."""
     board = str(row["board"])
     cid = int(row["id"])
     tnum = int(row["thread_num"])
@@ -267,10 +273,13 @@ async def _sync_watch(client, store: Store, row) -> BoardSyncResult:
 
     life = {int(r["thread_num"]): r for r in store.list_board_threads(cid)}
     row_life = life.get(tnum)
+    first_date = store.thread_first_post_date(cid, tnum)  # oldest stored post — adoption seed AND heal-gate evidence
     if row_life is None:
-        # Defensive repair (hand-edited DB state): register the watch's thread optimistically, like
-        # the legacy backfill does — the add flow always adopts a real row otherwise.
-        store.adopt_board_thread(cid, tnum, "", now_iso)
+        # Defensive repair (hand-edited DB state / manifest import): register the watch's thread like
+        # the legacy backfill does — OP time derived from stored posts when any exist, now only for a
+        # truly postless one. The add flow always adopts a real row otherwise.
+        created = first_date or now_iso
+        store.adopt_board_thread(cid, tnum, "", created)
     elif not int(row_life["active"]):
         # Frozen (dead or closed): terminal for a watch — zero further polls, history stays digestible.
         store.touch_board_fetched(cid, now_iso)
@@ -278,12 +287,23 @@ async def _sync_watch(client, store: Store, row) -> BoardSyncResult:
             channel_id=cid, board=board, subject_filter=str(row["subject_filter"]), alias=str(row["alias"]),
             matched_threads=0, adopted_threads=[], deactivated=[], reactivated=[], new_posts=0,
         )
+    else:
+        created = str(row_life["created_ts"])
 
     tracked = store.board_thread_watermarks(cid)
     wm = tracked.get(tnum)
+    # Full-thread fetch when polling is impossible (no watermark yet — top-up), OR when the cached OP
+    # time cannot be true: an optimistic adoption stamped NOW, which manifest-imported watches land with
+    # by design (identity-only manifests never travel lifecycle rows, and a watch may legitimately never
+    # appear in any listing to re-seed it). The gate is self-limiting WITHOUT schema change: once the row's
+    # created_ts equals the opener post's own date — reseeded from the response below — later passes poll
+    # again. An empty subject alone NEVER triggers this: a genuinely title-less thread seeded correctly at
+    # add time stays on the cheap poll path forever. Dead threads during a heal attempt fall into the same
+    # 404/-3/-31 freeze handling as any other pass.
+    need_meta = wm is None or (first_date is not None and created > first_date)
     try:
-        if wm is None:
-            resp = await client.thread(board, tnum)  # no stored posts — a poll would be meaningless; full fetch instead
+        if need_meta:
+            resp = await client.thread(board, tnum)  # full fetch — the only path carrying .title/.op metadata
             items = _post_items(resp.posts, tnum)
         else:
             resp = await client.posts_after(board, tnum, wm)
@@ -305,6 +325,13 @@ async def _sync_watch(client, store: Store, row) -> BoardSyncResult:
         raise
 
     new_posts = store.add_board_posts(cid, items) if items else 0
+    if need_meta:
+        # Seed the lifecycle row from the response itself — subscribe_watch's exact move at add time, now
+        # also the top-up's repair and the imported-watch heal. Evidence order keeps the gate stable: the
+        # response's opener timestamp when it carries one, else the oldest STORED post date (never worse
+        # than a fabricated stamp), else whatever the row already had — a made-up "now" is never written.
+        subject, seed_created = _watch_meta(resp, tnum)
+        store.adopt_board_thread(cid, tnum, subject, seed_created or first_date or created)
     store.touch_board_fetched(cid, now_iso)
     return BoardSyncResult(
         channel_id=cid, board=board, subject_filter=str(row["subject_filter"]), alias=str(row["alias"]),
@@ -499,7 +526,9 @@ async def subscribe_watch(client, store: Store, board: str, thread_num: int, *, 
     try:
         new_posts = store.add_board_posts(cid, _post_items(resp.posts, thread_num))
         subject, created = _watch_meta(resp, thread_num)
-        store.adopt_board_thread(cid, thread_num, subject, created)  # active=1 unless the thread says closed
+        # Add-time fallback only: a fabricated stamp here is corrected by the sync heal gate on the first
+        # later pass (created > MIN(post date) can never be true once real opener evidence lands).
+        store.adopt_board_thread(cid, thread_num, subject, created or dt.datetime.now(dt.timezone.utc).isoformat())  # active=1 unless the thread says closed
         if getattr(resp, "is_closed", 0):
             # Closed at add: freeze immediately — history stays digestible, polling never starts.
             store.set_board_thread_active(cid, thread_num, False)

@@ -4110,12 +4110,130 @@ try:
 except Api2chHTTPError as exc:
     assert exc.code == 500
 wss.close(); wp.unlink()
+
+# --- watch lifecycle heal: MIN-date adoption, response re-seed on full fetches, imported-watch repair ----
+# The bug these pins guard against: manifests are identity-only BY DESIGN — posts and lifecycle rows never
+# travel — so an imported watch meets its first sync with no row at all. The old code adopted one
+# optimistically with subject '' AND created_ts = NOW, then threw the full-fetch response's real .title /
+# opener timestamp away; watches have no listing reconciliation to re-seed later, so the inverted
+# "op … → last …" stamps were permanent. Adoption now derives OP time from stored posts (the same MIN(date)
+# derivation as the legacy backfill) and every full-thread fetch re-seeds the lifecycle row from its own
+# response — ONCE, because created == MIN(post date) afterwards sends later passes back to cheap polling.
+
+from tgdigest import manifest as wmf  # noqa: E402 — same module the manifest section imports further down; cached here
+
+H_OP = EPOCH - 40 * 86400     # fixed opener epoch (2025-11-22T00:00:00Z) — distinct from every other seed's times
+H_REPLY = EPOCH - 12 * 86400  # a newer reply in the same thread, for watermark/seed pins
+
+hp = Path("boards_watchheal.db")
+whs = Store(hp)
+
+# H1 — missing row + stored posts ⇒ adoption uses MIN(post date), NEVER now; the gate then keeps it on polling
+cid_h1 = whs.add_board_subscription("bi", "1300714", "bike_newfags", thread_num=1300714)
+assert whs.thread_first_post_date(cid_h1, 1300714) is None            # accessor: no stored posts ⇒ no evidence (None)
+OLD_A, OLD_B = "2022-04-17T00:00:00+00:00", "2026-12-20T09:00:00+00:00"
+whs.add_board_posts(cid_h1, [(1300714, 1300714, OLD_A, "opener"), (1300714, 1300720, OLD_B, "reply")])
+assert whs.thread_first_post_date(cid_h1, 1300714) == OLD_A           # …and MIN(date) once posts exist
+cli_h1 = SeriesClient()   # watermark exists ⇒ poll path; adoption must not depend on the fetch at all
+cli_h1.after_posts[1300714] = [FakePost(1300720, 1300714, EPOCH - 86400, "redelivered boundary")]
+res_h1 = asyncio.run(bmod.sync_board(cli_h1, whs, whs.find_board_channel("bi", "1300714")))
+assert cli_h1.calls == [("posts_after", "bi", 1300714, 1300720)]      # polling only — created==MIN closes the gate
+_thr_h1 = whs.list_board_threads(cid_h1)
+assert len(_thr_h1) == 1 and _thr_h1[0]["created_ts"] == OLD_A        # adopted from stored evidence, not an adoption-time stamp
+
+# H2 — missing row + zero posts (the imported shape): one full fetch seeds the REAL subject + opener time; later passes poll
+cid_h2 = whs.add_board_subscription("wrk", "77", "healed_watch", thread_num=77)   # row only — nothing stored
+cli_h2 = SeriesClient()
+cli_h2.thread_titles[77] = "Healed Thread"
+cli_h2.thread_posts[77] = [FakePost(77, 77, H_OP, "true opener"), FakePost(88, 77, H_REPLY, "reply")]
+err_h2 = io.StringIO()
+with contextlib.redirect_stderr(err_h2):
+    res_h2 = asyncio.run(bmod.sync_board(cli_h2, whs, whs.find_board_channel("wrk", "77")))
+assert err_h2.getvalue() == "" and cli_h2.calls == [("thread", "wrk", 77)]        # exactly one full fetch — watermark was missing
+_thr_h2 = whs.list_board_threads(cid_h2)
+assert _thr_h2[0]["subject"] == "Healed Thread"                                   # .title from the response seeds the subject cache
+assert _thr_h2[0]["created_ts"] == bmod._iso_utc(H_OP)                            # opener timestamp — never an adoption-time stamp
+cli_h2.after_posts[77] = [FakePost(99, 77, EPOCH - 86400, "later reply")]
+res_h2b = asyncio.run(bmod.sync_board(cli_h2, whs, whs.find_board_channel("wrk", "77")))
+assert cli_h2.calls == [("thread", "wrk", 77), ("posts_after", "wrk", 77, 88)]    # the heal is ONE-SHOT — polling resumes at the watermark
+assert res_h2b.new_posts == 1 and whs.list_board_threads(cid_h2)[0]["created_ts"] == bmod._iso_utc(H_OP)
+
+# H3 — import-broken row (empty subject + now-ish created_ts + VALID watermark): gate fires anyway, heals once, then polls
+cid_h3 = whs.add_board_subscription("bi", "4906242", "nvidia_like", thread_num=4906242)
+whs.add_board_posts(cid_h3, [(4906242, 4906242, bmod._iso_utc(H_OP), "true opener"), (4906242, 4906250, bmod._iso_utc(H_REPLY), "stored reply")])
+bogus_now = dt.datetime.now(dt.timezone.utc).isoformat()           # exactly what the old optimistic adoption stamped
+whs.adopt_board_thread(cid_h3, 4906242, "", bogus_now)             # broken shape: '' subject + impossible OP time
+assert whs.thread_first_post_date(cid_h3, 4906242) < bogus_now     # sanity: the gate has older evidence to compare against
+cli_h3 = SeriesClient()   # watermark EXISTS ⇒ only the gate can force a full fetch here
+cli_h3.thread_titles[4906242] = "True Subject Restored"
+cli_h3.thread_posts[4906242] = [FakePost(4906242, 4906242, H_OP, "true opener"), FakePost(4906250, 4906242, H_REPLY, "stored reply")]
+res_h3 = asyncio.run(bmod.sync_board(cli_h3, whs, whs.find_board_channel("bi", "4906242")))
+assert cli_h3.calls == [("thread", "bi", 4906242)] and res_h3.new_posts == 0   # full fetch + re-seed; stored history deduped, not duplicated
+_thr_h3 = whs.list_board_threads(cid_h3)
+assert _thr_h3[0]["subject"] == "True Subject Restored" and _thr_h3[0]["created_ts"] == bmod._iso_utc(H_OP)
+cli_h3.after_posts[4906242] = [FakePost(4906251, 4906242, EPOCH - 86400, "new reply")]
+res_h3b = asyncio.run(bmod.sync_board(cli_h3, whs, whs.find_board_channel("bi", "4906242")))
+assert cli_h3.calls == [("thread", "bi", 4906242), ("posts_after", "bi", 4906242, 4906250)] and res_h3b.new_posts == 1
+
+# H4 — a correctly-seeded TITLE-LESS watch keeps polling forever: an empty subject alone NEVER triggers the heal
+cli_h4 = SeriesClient()   # no thread_titles entry ⇒ the response carries no .title ⇒ subject seeds as ''
+cli_h4.thread_posts[55] = [FakePost(55, 55, H_OP, "opener"), FakePost(60, 55, H_REPLY, "reply")]
+asyncio.run(bmod.subscribe_watch(cli_h4, whs, "pr", 55, alias="titleless"))
+cid_h4 = int(whs.find_board_channel("pr", "55")["id"])
+_thr_h4 = whs.list_board_threads(cid_h4)
+assert _thr_h4[0]["subject"] == "" and _thr_h4[0]["created_ts"] == bmod._iso_utc(H_OP)   # correct seed, empty title
+cli_h4.after_posts[55] = [FakePost(61, 55, EPOCH - 86400, "later reply")]
+res_h4 = asyncio.run(bmod.sync_board(cli_h4, whs, whs.find_board_channel("pr", "55")))
+assert cli_h4.calls == [("thread", "pr", 55), ("posts_after", "pr", 55, 60)]   # polls only — '' never loops the gate
+
+# H5 — death DURING a heal attempt freezes terminally like any other pass (the tolerance shape is fetch-mode-agnostic)
+cid_h5 = whs.add_board_subscription("hw", "999", "doomed_heal", thread_num=999)   # row only ⇒ adoption + need_meta full fetch…
+cli_h5d = SeriesClient()
+cli_h5d.thread_errors[999] = Api2chHTTPError("not found", code=404)               # …and that fetch dies 404
+err_h5 = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_h5):
+    res_h5 = asyncio.run(bmod.sync_board(cli_h5d, whs, whs.find_board_channel("hw", "999")))
+assert res_h5.deactivated == [999] and "watched thread #999" in err_h5.getvalue() and "gone" in err_h5.getvalue()
+assert int(whs.list_board_threads(cid_h5)[0]["active"]) == 0                      # frozen — stored history digestible, zero further polls
+
+# H6 — the live scenario end-to-end: engine add → export manifest → import into a fresh DB (identity-only) → first sync heals in place
+src_p = Path("boards_heal_src.db")
+dst_p = Path("boards_heal_dst.db")
+wss_src = Store(src_p)
+cli_h6 = SeriesClient()
+cli_h6.thread_titles[3754911] = "Imported Watch Thread"
+cli_h6.thread_posts[3754911] = [FakePost(3754911, 3754911, H_OP, "opener"), FakePost(3754920, 3754911, H_REPLY, "reply")]
+asyncio.run(bmod.subscribe_watch(cli_h6, wss_src, "s", 3754911, alias="imported_one"))
+manifest_data = wmf.build_manifest(wss_src)
+wss_dst = Store(dst_p)
+wmf.apply_manifest(wss_dst, manifest_data)                  # validation included — the watch entry must pass the v2 contract
+_row_dst = wss_dst.find_board_channel("s", "3754911")
+assert _row_dst is not None and int(_row_dst["thread_num"]) == 3754911   # identity landed…
+assert len(wss_dst.board_posts(int(_row_dst["id"]))) == 0                 # …but NO posts and NO lifecycle row traveled — the broken precondition, reproduced
+assert wss_dst.list_board_threads(int(_row_dst["id"])) == []
+cli_h6b = SeriesClient()   # first sync on the imported store: adoption (now-stamp, no evidence yet) + full-fetch heal in ONE pass
+cli_h6b.thread_titles[3754911] = "Imported Watch Thread"
+cli_h6b.thread_posts[3754911] = [FakePost(3754911, 3754911, H_OP, "opener"), FakePost(3754920, 3754911, H_REPLY, "reply")]
+res_h6 = asyncio.run(bmod.sync_board(cli_h6b, wss_dst, _row_dst))
+assert cli_h6b.calls == [("thread", "s", 3754911)] and res_h6.new_posts == 2    # wm missing ⇒ need_meta regardless of the gate; heal rides the same fetch
+_thr_dst = wss_dst.list_board_threads(int(_row_dst["id"]))
+assert len(_thr_dst) == 1 and _thr_dst[0]["subject"] == "Imported Watch Thread"
+assert _thr_dst[0]["created_ts"] == bmod._iso_utc(H_OP)      # true OP time — subs' "op … → last …" order can no longer invert
+cli_h6b.after_posts[3754911] = [FakePost(3754921, 3754911, EPOCH - 86400, "later reply")]
+res_h6b = asyncio.run(bmod.sync_board(cli_h6b, wss_dst, _row_dst))
+assert cli_h6b.calls == [("thread", "s", 3754911), ("posts_after", "s", 3754911, 3754920)] and res_h6b.new_posts == 1   # stable polling afterwards
+
+wss_src.close(); src_p.unlink()
+wss_dst.close(); dst_p.unlink()
+whs.close(); hp.unlink()
 print("PASS watch storage/add/sync semantics: thread_num column + partial unique index (legacy-DB migration), "
       "watch-spec parsing (URL forms, mirrors, anchors ignored, clean rejections), fetch-first retryable adds "
       "under user-chosen tokens (.title/.op lifecycle seeds, is_closed freeze-at-add), engine backstops refusing "
       "stored pairs zero-network + cross-kind pair collisions rejected the same way in both directions, row identity via describe_subscription,"
       " watermark-as-is polling with boundary dedupe, terminal death-freeze "
-      "with history kept + freshness stamps on no-ops, strict propagation of non-absence errors")
+      "with history kept + freshness stamps on no-ops, strict propagation of non-absence errors, lifecycle heal "
+      "(MIN-date adoption for missing rows, one-shot response re-seed when the cached OP time cannot be true, empty subject never loops, "
+      "death during a heal freezes terminally, export→import→sync reproducing and repairing the imported-watch scenario)")
 
 # --- board namespace end-to-end through cli_mod.main (stubbed client factory) --------------------------------
 Path("boardcfg.toml").write_text("""\

@@ -676,6 +676,18 @@ class Store:
         ).fetchall()
         return {int(r["thread_num"]): int(r["m"]) for r in rows}
 
+    def thread_first_post_date(self, channel_id: int, thread_num: int) -> str | None:
+        """MIN(date) over one thread's stored posts (ISO-UTC string), or None when nothing is stored.
+
+        The same derivation as the legacy lifecycle backfill — it serves watch adoption (a missing row's
+        OP time must never be "now" while real post evidence exists) and the sync heal gate that detects
+        an optimistic adoption stamped NOW for a thread whose posts are plainly older."""
+        row = self._conn.execute(
+            "SELECT MIN(date) AS d FROM board_posts WHERE channel_id = ? AND thread_num = ?",
+            (channel_id, thread_num),
+        ).fetchone()
+        return str(row["d"]) if row is not None and row["d"] is not None else None
+
     def board_posts_in_range(self, channel_id: int, start_iso: str, end_iso: str) -> list[sqlite3.Row]:
         """Posts with start_iso <= date < end_iso (UTC ISO strings), oldest first by post_num —
         the same half-open window contract as posts_in_range."""
