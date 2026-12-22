@@ -4257,12 +4257,15 @@ _report_touches.clear()
 with contextlib.redirect_stdout(out_rw), contextlib.redirect_stderr(err_rw):
     rc_rw = cli_mod.main(["board", "subscribe", "--config", "boardcfg.toml", "-s", "https://2ch.su/s/res/42.html"])
 assert rc_rw == 0 and _report_touches == [] and "already watched as watched_two" in out_rw.getvalue()   # URL form reaches the same watch
-# both kinds now show on `board subscriptions` — the watch's thread lines carry their derived browser URL
+# both kinds now show on `board subscriptions` — v0.49: kind markers [multi]/[single] replace [watch],
+# and thread lines carry NO browser URL (pure-DB inventory; `board list` is where URLs live)
 out_al2 = io.StringIO()
 with contextlib.redirect_stdout(out_al2):
     rc_al2 = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
-assert rc_al2 == 0 and "watched_two" in out_al2.getvalue() \
-    and bmod.thread_url("s", 42) in out_al2.getvalue(), out_al2.getvalue()
+assert rc_al2 == 0 and "watched_two" in out_al2.getvalue(), out_al2.getvalue()
+assert bmod.thread_url("s", 42) not in out_al2.getvalue()                  # URLs are gone from subs lines
+assert any(l.startswith("gnulinux") and "[multi]" in l for l in out_al2.getvalue().splitlines())    # series marker
+assert any(l.startswith("watched_two") and "s/42 [single]" in l for l in out_al2.getvalue().splitlines())   # watch marker
 
 # prompted watch add (no -a): shape garbage -> taken token re-ask naming its holder -> accepted token,
 # fetch-first add stores the row exactly like an explicit `-a` would have
@@ -4439,19 +4442,18 @@ out_sub = io.StringIO(); err_sub = io.StringIO()
 with contextlib.redirect_stdout(out_sub), contextlib.redirect_stderr(err_sub):
     rc_sub = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
 assert rc_sub == 0 and err_sub.getvalue() == ""
-assert "upd_series" in out_sub.getvalue() and "s/GNULinux thread" in out_sub.getvalue()   # alias header row carries spec + stats columns
-assert any(l.startswith("upd_series") and "[watch]" not in l for l in out_sub.getvalue().splitlines())   # series cells stay verbatim — no watch marker on regex-filter rows
+assert "upd_series" in out_sub.getvalue() and "s/GNULinux thread [multi]" in out_sub.getvalue()   # alias header row carries spec + kind marker + stats columns
+assert any(l.startswith("upd_series") and "[multi]" in l for l in out_sub.getvalue().splitlines())   # v0.49: series cells carry the [multi] kind marker
 assert "#702" not in out_sub.getvalue()                               # frozen threads stay hidden by default
 assert out_sub.getvalue().index("#901") < out_sub.getvalue().index("#701")   # OP time ascending (901 opened earliest)
-assert "GNULinux thread · op 2026-12-17 15:00 · 2 post(s) · https://2ch.su/s/res/901.html" in out_sub.getvalue()   # adopted thread: subject + system-local OP stamp + stored count + derived URL
+assert "op 2026-12-17 15:00 → last 2026-12-17 16:00 · 2 post(s)" in out_sub.getvalue()   # adopted thread: system-local OP stamp, latest-stored-post stamp, count — NO URL (v0.49)
 
-# --all adds the frozen one with its marker; an empty cached subject renders as a bare number — no duplicate token
+# --all adds the frozen one with its marker; an empty cached subject renders as "—" — no duplicate token
 out_suba = io.StringIO(); err_suba = io.StringIO()
 with contextlib.redirect_stdout(out_suba), contextlib.redirect_stderr(err_suba):
     rc_suba = cli_mod.main(["board", "subscriptions", "--all", "--config", "boardcfg.toml"])
-assert rc_suba == 0 and "#702 [inactive] · op" in out_suba.getvalue() and "[inactive]" in out_suba.getvalue()   # freeze marker rides right after the number
-assert "#702 · #702" not in out_suba.getvalue()
-assert "https://2ch.su/s/res/702.html" in out_suba.getvalue()                     # frozen threads carry their URL too
+assert rc_suba == 0 and "#702 [inactive]" in out_suba.getvalue() and "[inactive]" in out_suba.getvalue()   # freeze marker rides right after the number
+assert "https://2ch.su/s/res/702.html" not in out_suba.getvalue()                 # frozen threads carry NO URL either (v0.49)
 
 # resume pass: the frozen thread reappears — listing MEMBERSHIP is the switch; it resumes at its stored watermark.
 # Both spec forms of ONE subscription collapse into a single sync pass (alias + pair dedupe).
@@ -4491,7 +4493,7 @@ verify_rm.close()
 out_rm2 = io.StringIO(); err_rm2 = io.StringIO()
 with contextlib.redirect_stdout(out_rm2), contextlib.redirect_stderr(err_rm2):
     rc_rm2 = cli_mod.main(["board", "subscriptions", "--remove", "upd_series", "--config", "boardcfg.toml"])
-assert rc_rm2 == 0 and err_rm2.getvalue() == "" and "Removed s/GNULinux thread (alias upd_series)" in out_rm2.getvalue()
+assert rc_rm2 == 0 and err_rm2.getvalue() == "" and "Removed s/GNULinux thread [multi] (alias upd_series)" in out_rm2.getvalue()
 verify_rm2 = Store(Path("boards_cli.db"))
 assert verify_rm2.list_board_channels() == []                           # cascade removed the subscription…
 assert len(verify_rm2.board_posts(uid)) == 0 and verify_rm2.list_board_threads(uid) == []   # …posts AND thread rows with it
@@ -4505,7 +4507,8 @@ print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex tex
       " an omitted token prompts BEFORE the client factory with EOF degrading to rc-2 zero-touch, prompted adds re-ask on"
       " shape/collision naming the holder then store under the typed token, explicit shape/holder/mismatch rc-2s,"
       " report paths for both kinds, cross-kind pair collisions rejected in both directions, client close lifecycle);"
-      " `board subscriptions` doubling as the pure-DB directory (empty-store note; series pair spec on header rows, watch thread line carrying its derived URL);"
+      " `board subscriptions` doubling as the pure-DB directory (empty-store note; kind-aware [multi]/[single] spec cells on header rows,"
+      " thread lines with aligned subject column + op → last stamps and NO URLs);"
       " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
       " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + atomic removal cascade")
 
@@ -4575,7 +4578,7 @@ def board_chat_stub(settings_, sys_p, user_c):
 # ---- view: plain + markdown rendering (pure DB, never fetches) ------------------------------------
 rc_v, out_v, err_v = run_board("board", "view", "-m", "s_gnulinux_thread")
 assert rc_v == 0 and err_v == ""
-head_v = "s_gnulinux_thread (s/GNULinux thread) — 5 post(s), oldest first · 2 file-only skipped"
+head_v = "s_gnulinux_thread (s/GNULinux thread [multi]) — 5 post(s), oldest first · 2 file-only skipped"
 assert out_v.splitlines()[0] == head_v, out_v.splitlines()[0]
 # Thread-grouped view: one section per numbered thread ordered by OP datetime (the backfilled registry
 # time puts the 2025-era witness's thread first), each chronological inside. This seed caches no
@@ -4602,7 +4605,7 @@ assert "post seven body >>[#104](#104) and [#103](#103)" in out_vm   # both toke
 
 # Zero-post subscription hits its own honest note; unknown spec is a clean exit-2 before any output.
 rc_ve, out_ve, _ = run_board("board", "view", "-m", "s_other")
-assert rc_ve == 0 and "s_other (s/Other thread) — no posts stored" in out_ve
+assert rc_ve == 0 and "s_other (s/Other thread [multi]) — no posts stored" in out_ve
 rc_vu, out_vu, err_vu = run_board("board", "view", "-m", "ghost")
 assert rc_vu == 2 and out_vu == "" and "no such stored board subscription(s)" in err_vu
 # pair syntax no longer addresses series on this leaf: -m with a BOARD/SUBJECT-FILTER shape is guidance, not resolution
@@ -4791,9 +4794,10 @@ assert "(no active threads)" in out_c and "#7" not in out_c and "[inactive]" not
 rc_call, out_call, _ = run_board("board", "subscriptions", "--all")
 assert rc_call == 0 and "[inactive]" in out_call
 # frozen threads surface with their marker, OP-time order (thread numbers deliberately inverted vs OP dates),
-# empty cached subjects render as bare numbers — no duplicate token anywhere
-assert "#7 [inactive] · op 2025-01-01 03:00 · 5 post(s) · https://2ch.su/s/res/7.html" in out_call   # thread 7 carries posts 100–103 + the day-before witness 107; marker after the number, derived URL last
-assert "#8 [inactive] · op 2026-12-15 17:00 · 3 post(s) · https://2ch.su/s/res/8.html" in out_call   # system-local OP stamps; file-only posts count as stored
+# empty cached subjects render as "—" — no duplicate token anywhere; NO URLs on thread lines (v0.49)
+assert "#7 [inactive]  —  op 2025-01-01 03:00 → last 2026-12-15 13:00 · 5 post(s)" in out_call   # thread 7 carries posts 100–103 + the day-before witness 107; latest stored post is #103
+assert "#8 [inactive]  —  op 2026-12-15 17:00 → last 2026-12-15 18:00 · 3 post(s)" in out_call   # system-local stamps; file-only posts count as stored
+assert "https://2ch.su/s/res/7.html" not in out_call and "https://2ch.su/s/res/8.html" not in out_call
 assert out_call.index("#7") < out_call.index("#8")
 
 # One unknown spec among a known one: nothing is removed at all (atomicity, board analog of rule 12).
@@ -4801,7 +4805,7 @@ rc_r0, _, err_r0 = run_board("board", "subscriptions", "--remove", "s_gnulinux_t
 assert rc_r0 == 2 and bstore.find_board_channel("s", "GNULinux thread") is not None
 
 rc_r1, out_r1, _ = run_board("board", "subscriptions", "--remove", "s_other")
-assert rc_r1 == 0 and "Removed s/Other thread (alias s_other) — 0 post(s)" in out_r1
+assert rc_r1 == 0 and "Removed s/Other thread [multi] (alias s_other) — 0 post(s)" in out_r1
 assert bstore.find_board_channel("s", "Other thread") is None
 
 # Removing one subscription cascades only ITS posts; digests in out/ are user artifacts, never touched.
@@ -4838,12 +4842,12 @@ wstore.adopt_board_thread(watch_id, 424242, "Watched thread subject", "2026-12-1
 # view over the watch is pure DB — alias-addressed like every other surface. All three -s forms resolve to
 # the same row: stored alias, pair form (sentinel lookup) and a full thread URL (anchor-stripped by parse_watch_spec).
 rc_wv, out_wv, err_wv = run_board("board", "view", "-s", "s_424242")
-assert rc_wv == 0 and err_wv == "" and out_wv.splitlines()[0].startswith("s_424242 (s/424242 [watch])")   # kind-aware header: the sentinel spec carries the watch marker
+assert rc_wv == 0 and err_wv == "" and out_wv.splitlines()[0].startswith("s_424242 (s/424242 [single])")   # kind-aware header: the sentinel spec carries the [single] marker
 assert "watched opener" in out_wv and "Watched thread subject (#424242)" in out_wv
 rc_wp, out_wp, err_wp = run_board("board", "view", "-s", "s/424242")
-assert rc_wp == 0 and err_wp == "" and out_wp.splitlines()[0].startswith("s_424242 (s/424242 [watch])")   # kind-aware header: the sentinel spec carries the watch marker
+assert rc_wp == 0 and err_wp == "" and out_wp.splitlines()[0].startswith("s_424242 (s/424242 [single])")   # kind-aware header: the sentinel spec carries the [single] marker
 rc_wu, out_wu, err_wu = run_board("board", "view", "-s", "https://2ch.su/s/res/424242.html#post501")   # anchor accepted and dropped
-assert rc_wu == 0 and err_wu == "" and out_wu.splitlines()[0].startswith("s_424242 (s/424242 [watch])")   # kind-aware header: the sentinel spec carries the watch marker
+assert rc_wu == 0 and err_wu == "" and out_wu.splitlines()[0].startswith("s_424242 (s/424242 [single])")   # kind-aware header: the sentinel spec carries the [single] marker
 # wrong kind is strict: the watch alias under -m names the right flag (-s), exit 2, no output
 rc_wk, out_wk, err_wk = run_board("board", "view", "-m", "s_424242")
 assert rc_wk == 2 and out_wk == "" and "-s" in err_wk
@@ -4891,12 +4895,11 @@ assert rc_wg == 0 and gate_touches == [] and len(board_stub_calls) == n_stub_bef
 assert f"[s_424242] {watch_path} exists — skipping (-f to regenerate)" in out_wg
 
 # uniform participation: the subscriptions listing shows the watch like any subscription — alias row +
-# indented thread line ending with its display-time URL (watch rows have no listing entry; the thread
-# line comes from the lifecycle registry seeded at add time).
+# indented thread line from the lifecycle registry seeded at add time; NO URL on either (v0.49)
 rc_wsl, out_wsl, err_wsl = run_board("board", "subscriptions")
 assert rc_wsl == 0 and err_wsl == ""
-assert any(l.startswith("s_424242") and "s/424242 [watch]" in l for l in out_wsl.splitlines())   # alias header row — kind-aware spec cell (series cells carry no marker)
-assert "#424242" in out_wsl and "https://2ch.su/s/res/424242.html" in out_wsl             # thread line + derived URL
+assert any(l.startswith("s_424242") and "s/424242 [single]" in l for l in out_wsl.splitlines())   # alias header row — kind-aware spec cell
+assert "#424242" in out_wsl and "https://2ch.su/s/res/424242.html" not in out_wsl      # thread line present, NO URL (v0.49)
 assert "[inactive]" not in out_wsl                                                        # alive watch — no marker
 
 # atomic removal covers watches identically: posts AND lifecycle rows cascade; the written digest is a
@@ -5148,8 +5151,10 @@ credentials = "empty_creds.toml"
         assert token in tg_part, f"telegram listing missing {token}: {tg_part}"
     for token in ("gsub", "dup"):             # ...and the board section its own — same token twice proves independence
         assert token in board_part, f"board listing missing {token}: {board_part}"
-    assert bmod.thread_url("s", 2165) in board_part and bmod.thread_url("w", 3165) in board_part, \
-        f"thread lines must carry derived URLs: {board_part}"
+    # v0.49: the aggregated listing inherits the board subs format — thread lines carry kind-aware
+    # spec cells but NO derived URLs (pure-DB inventory; `board list` is where URLs live)
+    assert bmod.thread_url("s", 2165) not in board_part and bmod.thread_url("w", 3165) not in board_part, \
+        f"subs thread lines must NOT carry URLs anymore: {board_part}"
     assert "#3167" not in stdout_h and "[inactive]" not in stdout_h, \
         f"default run must hide frozen threads: {stdout_h}"
     outH2 = io.StringIO()
@@ -5560,7 +5565,7 @@ with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_u
     rc_u2 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--remove", "ghostchan9", "--dry-run"])
 assert rc_u2 == 2 and "nothing removed" in err_u2.getvalue(), (rc_u2, err_u2.getvalue())
 
-# board preview: kind-aware removal identities — the watch line carries [watch] exactly like listings/views;
+# board preview: kind-aware removal identities — the watch line carries [single] exactly like listings/views;
 # subscription row, posts AND lifecycle rows all survive a two-spec dry run
 out_dryb, err_dryb = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out_dryb), contextlib.redirect_stderr(err_dryb):
@@ -5568,8 +5573,8 @@ with contextlib.redirect_stdout(out_dryb), contextlib.redirect_stderr(err_dryb):
                             "--remove", "dryseries", "--remove", "drywatch", "--dry-run"])
 db_txt = out_dryb.getvalue()
 assert rc_dryb == 0 and err_dryb.getvalue() == "", (rc_dryb, db_txt[:300])
-assert "Would remove s/Dry thread (alias dryseries) — 1 post(s)" in db_txt, db_txt
-assert "Would remove s/7402 [watch] (alias drywatch)" in db_txt and "[inactive]" not in db_txt, db_txt
+assert "Would remove s/Dry thread [multi] (alias dryseries) — 1 post(s)" in db_txt, db_txt
+assert "Would remove s/7402 [single] (alias drywatch)" in db_txt and "[inactive]" not in db_txt, db_txt
 assert "Dry run — nothing removed" in db_txt, db_txt
 assert len(dstore.board_posts(bd_did)) == 1 and len(dstore.list_board_threads(bd_did)) == 1, \
     f"dry run must cascade nothing: {db_txt[:200]}"
@@ -5579,7 +5584,7 @@ assert dstore.find_board_channel("s", "7402") is not None   # the watch sentinel
 out_rm1 = io.StringIO()
 with contextlib.redirect_stdout(out_rm1):
     rc_rm1 = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml", "--remove", "dryseries"])
-assert rc_rm1 == 0 and "Removed s/Dry thread (alias dryseries) — 1 post(s)" in out_rm1.getvalue(), out_rm1.getvalue()
+assert rc_rm1 == 0 and "Removed s/Dry thread [multi] (alias dryseries) — 1 post(s)" in out_rm1.getvalue(), out_rm1.getvalue()
 assert dstore.board_posts(bd_did) == [], "posts must really cascade after the real removal"
 out_rm2 = io.StringIO()
 with contextlib.redirect_stdout(out_rm2):

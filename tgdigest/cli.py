@@ -1531,11 +1531,13 @@ def _resolve_watch_target(store: Store, raw: str):
 def _board_spec_cell(row) -> str:
     """One kind-aware spec rendering shared by the `board subs` cells and board view headers.
 
-    Series show their subject filter verbatim; WATCHES store their thread number as a sentinel
-    filter, so theirs carries an explicit [watch] marker — otherwise `s/3754911` is indistinguishable
-    from a series whose filter text happens to be digits (both are real variants in the wild)."""
+    Every cell carries its kind marker (v0.49: `[multi]` for series, `[single]` for watches — this
+    replaced the older watch-only `[watch]` tag). WATCHES store their thread number as a sentinel
+    filter, so without a marker `s/3754911` is indistinguishable from a series whose filter text
+    happens to be digits (both are real variants in the wild); symmetric markers also make the kind
+    legible on SERIES rows at a glance."""
     spec = f"{row['board']}/{row['subject_filter']}"
-    return spec if row["thread_num"] is None else f"{spec} [watch]"
+    return f"{spec} [single]" if row["thread_num"] is not None else f"{spec} [multi]"
 
 
 def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdown: bool = False) -> int:
@@ -1577,7 +1579,7 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
 
     for row in targets.values():
         cid = int(row["id"])
-        label = f"{row['alias']} ({_board_spec_cell(row)})"   # kind-aware — watch rows show [watch]
+        label = f"{row['alias']} ({_board_spec_cell(row)})"   # kind-aware cell — carries the [single]/[multi] marker
         rows = store.board_posts(cid)
         kept = [r for r in rows if (r["text"] or "").strip()]
         skipped = len(rows) - len(kept)
@@ -1617,9 +1619,9 @@ def _cmd_board_subscriptions(
     One header row per subscription (alias-sorted, carrying spec + post count + latest post + last
     fetch), followed by indented thread lines sorted by OP time — the same key view/digest sections
     use, never the thread number. Active threads only by default; `--all` adds frozen ones marked
-    `[inactive]`. Each thread line ends with its browser URL (derived display-time from board +
-    number via api2ch's link model — nothing is stored, so a mirror change can't stale it).
-    Unlike Telegram channels a board subscription always carries its deterministic
+    `[inactive]`. Thread lines are pure-DB inventory (v0.49: no browser URLs here — `board list` is
+    where they live), with an aligned ellipsized subject column and `op … → last …` stamps derived
+    from stored posts. Unlike Telegram channels a board subscription always carries its deterministic
     alias (assigned at subscribe time, never NULL), so there is no fill-hint footer here. `--remove`
     validates ALL specs before deleting anything — one unknown spec removes nothing at all — and
     relies on the FK cascade for posts AND thread rows; written digests in out/ are user artifacts
@@ -1629,7 +1631,7 @@ def _cmd_board_subscriptions(
         raise ConfigError("--dry-run needs at least one --remove SPEC — nothing to preview")
 
     def spec(r) -> str:
-        return _board_spec_cell(r)   # kind-aware cell — watch rows carry the [watch] marker here too
+        return _board_spec_cell(r)   # kind-aware cell — every row carries its [single]/[multi] marker
 
     with Store(settings.paths.db) as store:
         rows = store.list_board_channels()
@@ -1657,7 +1659,7 @@ def _cmd_board_subscriptions(
             for cid, row in targets.items():
                 if not dry_run:
                     store.remove_board_channel(cid)  # posts + thread rows cascade (FK ON DELETE CASCADE)
-                verb = "Would remove" if dry_run else "Removed"   # kind-aware identity — watch rows carry [watch] like every other surface
+                verb = "Would remove" if dry_run else "Removed"   # kind-aware identity — every row carries its [single]/[multi] marker
                 print(
                     f"{verb} {spec(row)} (alias {row['alias']}) "
                     f"— {row['post_count']} post(s)"
@@ -1673,26 +1675,40 @@ def _cmd_board_subscriptions(
 
         alias_w = max(len(str(r["alias"])) for r in rows) + 2
         spec_w = max(len(spec(r)) for r in rows) + 2
-        print(f"{'ALIAS':<{alias_w}} {'SPEC':<{spec_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
+
+        # Precompute every thread line before printing anything, so the subject column aligns across
+        # ALL subscriptions (v0.49). One pass per subscription over stored posts yields both the
+        # count and each thread's latest-post stamp — pure DB, no listings involved. v0.49 also drops
+        # the browser URL from these lines entirely (`board list` keeps it; nothing here is clickable
+        # anymore), and a missing subject renders as "—" like Telegram's title column does.
+        blocks: list[tuple[object, list[tuple[int, str, str, str, str, int]]]] = []
+        subj_w = 0
         for r in rows:
+            counts: dict[int, int] = {}
+            lasts: dict[int, str] = {}   # thread_num -> latest stored post date (ISO strings compare safely)
+            for p in store.board_posts(int(r["id"])):
+                tn = int(p["thread_num"])
+                counts[tn] = counts.get(tn, 0) + 1
+                d = str(p["date"] or "")
+                if d > lasts.get(tn, ""):
+                    lasts[tn] = d
+            items = []
+            for t in store.list_board_threads(int(r["id"]), include_inactive=show_all):
+                tn = int(t["thread_num"])
+                mark = "" if int(t["active"]) else " [inactive]"   # freeze marker rides right after the number
+                subject = _ellipsis(str(t["subject"]).strip() or "—")   # empty cached subject -> no duplicate token
+                subj_w = max(subj_w, len(subject))
+                items.append((tn, mark, subject, _fmt_ts(t["created_ts"]), _fmt_ts(lasts.get(tn)), counts.get(tn, 0)))
+            blocks.append((r, items))
+
+        print(f"{'ALIAS':<{alias_w}} {'SPEC':<{spec_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
+        for r, items in blocks:
             latest = _fmt_ts(r["latest_post"])
             fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
             print(f"{str(r['alias']):<{alias_w}} {spec(r):<{spec_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
-            # per-thread lines under their subscription, OP-time ascending (thread number never orders)
-            counts: dict[int, int] = {}
-            for p in store.board_posts(int(r["id"])):
-                counts[int(p["thread_num"])] = counts.get(int(p["thread_num"]), 0) + 1
-            threads = store.list_board_threads(int(r["id"]), include_inactive=show_all)
-            for t in threads:
-                mark = "" if int(t["active"]) else " [inactive]"   # freeze marker rides right after the number
-                subject = str(t["subject"]).strip()   # empty subject falls back to the bare number — no duplicate token
-                tail = f" · {subject}" if subject else ""
-                url = thread_url(str(r["board"]), int(t["thread_num"]))  # display-time derivation — never stored, can't stale
-                print(
-                    f"    #{t['thread_num']}{mark}{tail} · op {_fmt_ts(t['created_ts'])} · "
-                    f"{counts.get(int(t['thread_num']), 0)} post(s) · {url}"
-                )
-            if not threads and not show_all:
+            for tn, mark, subject, op_s, last_s, n in items:   # OP-time ascending (thread number never orders)
+                print(f"    #{tn}{mark}  {subject:<{subj_w}}  op {op_s} → last {last_s} · {n} post(s)")
+            if not items and not show_all:
                 print("    (no active threads)")
     return 0
 
