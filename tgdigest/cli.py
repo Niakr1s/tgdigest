@@ -174,10 +174,9 @@ def _build_parser() -> argparse.ArgumentParser:
     fetch = tg_sub.add_parser(
         "fetch", parents=[common],
         help="window refresh: re-download the newest posts of each STORED channel into the database "
-             "(size = --limit or [digest].fetch_limit; 0 = unlimited). New channels are added with `sub`",
+             "(depth = [digest].fetch_limit, override via TGDIGEST_FETCH_LIMIT; 0 = unlimited). "
+             "New channels are added with `sub`",
     )
-    fetch.add_argument("--limit", type=int, metavar="N",
-                       help="how many newest posts per channel for this run (overrides [digest].fetch_limit; 0 = unlimited)")
 
     tg_sub.add_parser(
         "update", parents=[common],
@@ -193,7 +192,8 @@ def _build_parser() -> argparse.ArgumentParser:
                "rows by hand to change scope later). Aliases are user-chosen, never generated; `-a` is "
                "optional on paper — omitting it prompts on stdin (blank adopts the channel's own "
                "@username when it has one). A token equal to ANOTHER entity's username/alias stays "
-               "refused. Re-registering an enrolled entity just reports its stored token",
+               "refused. Re-registering an enrolled entity just reports its stored token. First-window "
+               "depth comes from [digest].fetch_limit (TGDIGEST_FETCH_LIMIT override; 0 = unlimited)",
     )
     subsc.add_argument(
         "-c", "--channel", metavar="SPEC", dest="chan_spec", required=True,
@@ -204,10 +204,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "-a", "--alias", metavar="ALIAS", dest="alias",
         help="spec token [a-z0-9_], 2–40 chars, unique across the whole telegram namespace — optional "
              "on paper: omitting it prompts on stdin (blank input adopts a channel's own @username)",
-    )
-    subsc.add_argument(
-        "--limit", type=int, metavar="N",
-        help="first window import depth for this subscription (overrides [digest].fetch_limit; 0 = unlimited)",
     )
 
     view = tg_sub.add_parser(
@@ -700,8 +696,7 @@ def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -
     network work: token shape and namespace collisions against OTHER entities. Re-registering an
     enrolled entity is a pure report — zero network, zero writes. State-changing runs roll their storage
     back exactly on import failure (fetch.subscribe_channel keeps the pre-call state), so sub stays
-    retryable; the first window obeys rule 8's semantics (--limit or [digest].fetch_limit)."""
-    settings = _with_limit(settings, getattr(args, "limit", None))  # validates --limit >= 0; None keeps [digest].fetch_limit
+    retryable; the first window obeys rule 8's semantics ([digest].fetch_limit, overridable via TGDIGEST_FETCH_LIMIT)."""
     alias_raw = str(getattr(args, "alias") or "").strip()
     return _subscribe_channel_cli(settings, store, str(args.chan_spec), alias_raw)
 
@@ -824,16 +819,6 @@ def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | s
         line += f" · forum: {res.forum_topics} topic(s), {res.thread_stamped} post(s) stamped"
     print(line, flush=True)
     return 0
-
-
-def _with_limit(settings: Settings, limit: int | None) -> Settings:
-    if limit is None:
-        return settings
-    if limit < 0:
-        raise ConfigError("--limit must be >= 0 (0 = unlimited window)")
-    from dataclasses import replace
-
-    return replace(settings, digest=replace(settings.digest, fetch_limit=limit))
 
 
 def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
@@ -1920,7 +1905,6 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
         if args.command == "fetch":
             specs = getattr(args, "channel", None) or []
-            settings = _with_limit(settings, getattr(args, "limit", None))
             if not specs and not store.list_channels():
                 print("No channels stored yet — add one with:  tgdigest telegram sub -c @username -a <alias>")
                 return 0

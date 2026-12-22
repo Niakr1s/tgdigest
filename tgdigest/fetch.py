@@ -6,8 +6,8 @@ SUBSCRIBED channels only — adding one is `telegram sub`'s job. A CHANNEL/TOPIC
 spec scopes a refresh to that ONE forum topic via Telethon's reply_to anchor:
 
 - window   (`tgdigest telegram fetch`): the newest posts of a channel, regardless of
-  what is already stored. Upserts dedupe, so re-runs are safe. `--limit 0` means an
-  unlimited window (full history).
+  what is already stored. Upserts dedupe, so re-runs are safe. Depth comes from
+  [digest].fetch_limit (env override TGDIGEST_FETCH_LIMIT); `0` means an unlimited window.
 - catch-up (`tgdigest telegram update`): every post newer than what is already stored —
   the whole-channel bookmark, or a CHANNEL/TOPIC spec's per-topic watermark. Message ids
   are monotonic, so one successful catch-up made at/after a period's end guarantees that
@@ -591,8 +591,8 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
         # Empty-bookmark bootstrap (v0.44.0): newest fetch_limit posts in window shape, NOT uncapped —
         # rule 8's named exception for stored-but-postless channels; later passes are ordinary catch-up.
         limit = settings.digest.fetch_limit if settings.digest.fetch_limit > 0 else None
-        scope = (f"newest {settings.digest.fetch_limit} post(s) per fetch_limit; --limit 0 for full history"
-                 if limit is not None else "fetch_limit = 0 — unlimited window, full history")
+        scope = (f"newest {settings.digest.fetch_limit} post(s) per [digest].fetch_limit; TGDIGEST_FETCH_LIMIT=0 for full history"
+                 if limit is not None else "[digest].fetch_limit = 0 — unlimited window, full history")
         print(f"{label}: no stored posts — window bootstrap ({scope})", flush=True)
         new, topics_cached, stamped, senders_cached = await _download_newer(
             client, entity, store, tg_id, min_id=None, limit=limit)
@@ -615,8 +615,8 @@ class SubscribeResult:
 
 
 def _import_limit(settings: Settings) -> int | None:
-    """The window depth a subscribe first-import uses: [digest].fetch_limit, 0 = unlimited.
-    The CLI may have overridden it via --limit (replace on the settings object)."""
+    """The window depth a subscribe first-import uses: [digest].fetch_limit (env override
+    TGDIGEST_FETCH_LIMIT — applied in load_settings, so the value arrives ready here), 0 = unlimited."""
     limit = settings.digest.fetch_limit
     return limit if limit > 0 else None
 

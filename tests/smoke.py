@@ -1146,16 +1146,40 @@ try:
         rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "ghostchan"])
     assert rc == 2 and "not in the database" in err_buf4.getvalue(), (rc, err_buf4.getvalue())
 
-    # negative --limit -> clean ConfigError, exit 2
+    # v0.45: --limit is RETIRED — argparse rejects it outright on every leaf that ever carried one,
+    # and window depth has exactly ONE source now: [digest].fetch_limit, overridable per-invocation
+    # via TGDIGEST_FETCH_LIMIT (env wins; 0 = unlimited). Garbage/negative env values are clean rc-2.
     err_buf5 = io.StringIO()
-    with contextlib.redirect_stderr(err_buf5):
-        rc = cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", "@modetest", "--limit=-1"])
-    assert rc == 2 and "--limit" in err_buf5.getvalue(), (rc, err_buf5.getvalue())
+    try:
+        with contextlib.redirect_stderr(err_buf5):
+            cli_mod.main(["telegram", "fetch", "--config", "config.toml", "-c", "@modetest", "--limit", "5"])
+        raise AssertionError("--limit must be rejected by argparse outright (hard removal, no hidden alias)")
+    except SystemExit as exc:
+        assert exc.code == 2 and "unrecognized arguments" in err_buf5.getvalue(), (exc.code, err_buf5.getvalue())
+
+    lim_saved = os.environ.get("TGDIGEST_FETCH_LIMIT")
+    try:
+        os.environ["TGDIGEST_FETCH_LIMIT"] = "7"
+        assert load_settings("config.toml").digest.fetch_limit == 7, \
+            "TGDIGEST_FETCH_LIMIT must beat [digest].fetch_limit in the config file"
+        os.environ["TGDIGEST_FETCH_LIMIT"] = "0"
+        assert load_settings("config.toml").digest.fetch_limit == 0, "env value 0 (unlimited) must survive parsing"
+        for bad in ("-3", "abc"):
+            os.environ["TGDIGEST_FETCH_LIMIT"] = bad
+            err_bad = io.StringIO()
+            with contextlib.redirect_stderr(err_bad):
+                rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", "@modetest"])
+            assert rc == 2 and "TGDIGEST_FETCH_LIMIT" in err_bad.getvalue(), (bad, rc, err_bad.getvalue())
+    finally:
+        if lim_saved is None:
+            os.environ.pop("TGDIGEST_FETCH_LIMIT", None)
+        else:
+            os.environ["TGDIGEST_FETCH_LIMIT"] = lim_saved
 finally:
     fmod.resolve_channel = real_resolve
     cli_mod._fetch_phase = real_phase2
 
-print("PASS fetch/update modes: window kwargs, uncapped catch-up, empty-bookmark WINDOW bootstrap at fetch_limit (stdout narration; 0 = unlimited; resume uncapped, no re-bootstrap), limit-0 import, unknown-channel + topic-guard pins, CLI wiring")
+print("PASS fetch/update modes: window kwargs, uncapped catch-up, empty-bookmark WINDOW bootstrap at fetch_limit (stdout narration; 0 = unlimited; resume uncapped, no re-bootstrap), limit-0 import, unknown-channel + topic-guard pins, CLI wiring, --limit retired in argparse with TGDIGEST_FETCH_LIMIT as the single env knob (env beats config; garbage/negative rc 2)")
 
 # Provider namespaces: every command now lives under `tgdigest telegram ...`; the bare top-level
 # forms are a clean cut — argparse rejects each with usage + exit 2. The two GLOBAL top-level leaves (`update`, `summarize`)
@@ -2862,14 +2886,18 @@ async def fake_start_fc(*a, **kw):
 
 fmod.start_client = fake_start_fc
 try:
-    out_s = io.StringIO()
-    with contextlib.redirect_stdout(out_s):
-        rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@subtestnew", "-a", "subnews", "--limit", "5"])
-    assert rc == 0, (rc, out_s.getvalue())
-    assert "alias subnews" in out_s.getvalue() and "+2 new post(s)" in out_s.getvalue(), out_s.getvalue()
-    assert store.channel_whole(TG_SUB) == 1 and store.channel_alias(TG_SUB) == "subnews"
-    assert fc_sub.calls == [{"min_id": 0, "limit": 5}], f"first window must honour --limit: {fc_sub.calls}"
-    assert store.max_message_id(TG_SUB) == 22
+    os.environ["TGDIGEST_FETCH_LIMIT"] = "5"   # v0.45: window depth is config/env only now — no flag exists
+    try:
+        out_s = io.StringIO()
+        with contextlib.redirect_stdout(out_s):
+            rc = cli_mod.main(["telegram", "subscribe", "--config", "config.toml", "-c", "@subtestnew", "-a", "subnews"])
+        assert rc == 0, (rc, out_s.getvalue())
+        assert "alias subnews" in out_s.getvalue() and "+2 new post(s)" in out_s.getvalue(), out_s.getvalue()
+        assert store.channel_whole(TG_SUB) == 1 and store.channel_alias(TG_SUB) == "subnews"
+        assert fc_sub.calls == [{"min_id": 0, "limit": 5}], f"first window must honour TGDIGEST_FETCH_LIMIT: {fc_sub.calls}"
+        assert store.max_message_id(TG_SUB) == 22
+    finally:
+        os.environ.pop("TGDIGEST_FETCH_LIMIT", None)
 
     # -- re-registration is a report: zero network (boom start), also via either spec form ----
     fmod.start_client = boom_start

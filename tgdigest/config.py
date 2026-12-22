@@ -252,6 +252,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
     # Plain values first so environment overrides can be applied uniformly.
     base_url = _get_str(llm, "base_url", LLMSettings.base_url, "llm")
     model = _get_str(llm, "model", LLMSettings.model, "llm")
+    fetch_limit = _get_int(dig, "fetch_limit", DigestSettings.fetch_limit, "digest")
 
     env_api_id = os.environ.get("TGDIGEST_API_ID")
     if env_api_id:
@@ -265,6 +266,21 @@ def load_settings(path: str | Path | None = None) -> Settings:
         base_url = os.environ["TGDIGEST_LLM_BASE_URL"]
     if os.environ.get("TGDIGEST_MODEL"):
         model = os.environ["TGDIGEST_MODEL"]
+
+    # v0.45: the ONE window-depth knob — env beats [digest].fetch_limit for every consumer
+    # (sub's first import, telegram fetch, update's empty-bookmark bootstrap); 0 = unlimited.
+    # Truthy check like the other overrides: an explicitly-empty value means "not set".
+    env_fetch_limit = os.environ.get("TGDIGEST_FETCH_LIMIT")
+    if env_fetch_limit:
+        try:
+            fetch_limit = int(env_fetch_limit)
+        except ValueError:
+            raise ConfigError(
+                f"TGDIGEST_FETCH_LIMIT must be an integer (posts per window; 0 = unlimited), "
+                f"got {env_fetch_limit!r}"
+            ) from None
+        if fetch_limit < 0:
+            raise ConfigError(f"TGDIGEST_FETCH_LIMIT must be >= 0 (0 = unlimited window), got {fetch_limit}")
 
     return Settings(
         telegram=TelegramSettings(
@@ -286,7 +302,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             per_post_char_limit=_get_int(
                 dig, "per_post_char_limit", DigestSettings.per_post_char_limit, "digest"
             ),
-            fetch_limit=_get_int(dig, "fetch_limit", DigestSettings.fetch_limit, "digest"),
+            fetch_limit=fetch_limit,   # [digest].fetch_limit; TGDIGEST_FETCH_LIMIT env override (env wins)
             # free-form natural-language name; blank/whitespace falls back to the default ("auto")
             language=(_get_str(dig, "language", DigestSettings.language, "digest").strip()
                       or DigestSettings.language),
