@@ -1,6 +1,7 @@
-"""Command line interface — provider namespaces plus two global commands. Every targeted command
+"""Command line interface — provider namespaces plus global commands. Every targeted command
 lives under its provider (`tgdigest telegram ...`, `tgdigest board ...`); the top level spans both
-with `update` and `summarize` — no specifiers, always everything stored. Dispatch carries the
+with its global leaves — `update`/`summarize`/`subs` over everything stored, and `export`/`import`
+moving the whole subscription set between databases as one JSON manifest. Dispatch carries the
 provider next to the leaf command; the global leaves carry none (that absence is how they route)."""
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from .fetch import (
     normalize_channel_spec,
     parse_channel_topic,
 )
+from .manifest import apply_manifest, build_manifest, read_manifest_file, write_manifest_file
 from .periods import LAST_DAYS_CAP, PeriodError, resolve_periods
 
 # v0.41 leaf rename: `sub`/`subs` are the canonical spellings; the old long names keep working as
@@ -102,10 +104,10 @@ def _build_parser() -> argparse.ArgumentParser:
     # its own --config plus the global leaves inserted above.
     # Global (cross-provider) commands: top-level leaves with NO target specifiers by design —
     # `update` catches up everything stored, `summarize` digests everything stored over one period
-    # selection, `subs` lists everything stored read-only. Removal stays in the provider
+    # selection, `subs` lists everything stored read-only, and `export`/`import` move the whole
+    # subscription set between databases as one JSON manifest. Removal stays in the provider
     # namespaces, where bare tokens are unambiguous (the two alias pools are disjoint). They carry no
     # provider stamp; the namespaces below do, and that difference is exactly how _run() routes them.
-    # Provider-specific targeted forms keep living in their namespaces — these three just span them.
     sub.add_parser(
         "update", parents=[cfg],
         help="catch up EVERY stored subscription (telegram channels + board series/watches) — "
@@ -141,6 +143,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="include inactive (frozen) board threads in the listing — default shows active ones only "
               "(the telegram side has no frozen concept and is unaffected)",
     )
+
+    gexp = sub.add_parser(
+        "export", parents=[cfg],
+        help="write a JSON manifest of EVERY stored subscription to PATH — telegram channels and board "
+              "series/watches with their tokens and disabled-topic state. Posts/history are NOT "
+              "included: they re-download per subscription on the target machine (`import` first, "
+              "then `update`)",
+    )
+    gexp.add_argument("path", metavar="PATH", help="manifest file to write")
+
+    gimp = sub.add_parser(
+        "import", parents=[cfg],
+        help="merge a manifest written by `export` into this database — everything is validated and "
+              "collision-checked BEFORE any write; subscriptions already stored are skipped (never "
+              "patched), and a token/pair held by a different holder aborts the whole import with "
+              "zero writes",
+    )
+    gimp.add_argument("path", metavar="PATH", help="manifest file to read")
 
     tg = sub.add_parser(
         "telegram",
@@ -1715,13 +1735,17 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 # --- global (cross-provider) commands --------------------------------------------------
 
 def _run_global(settings: Settings, args: argparse.Namespace) -> int:
-    """Dispatch for the three top-level leaves — no provider stamp by construction."""
+    """Dispatch for the top-level global leaves — no provider stamp by construction."""
     if args.command == "update":
         return _global_update(settings)
     if args.command == "summarize":
         return _global_summarize(settings, args)
     if args.command == "subs":
         return _global_subscriptions(settings, show_all=getattr(args, "show_all", False))
+    if args.command == "export":
+        return _global_export(settings, args.path)
+    if args.command == "import":
+        return _global_import(settings, args.path)
     raise ConfigError(f"unknown global command {args.command!r}")  # argparse guards this; defensive only
 
 
@@ -1818,6 +1842,48 @@ def _global_subscriptions(settings: Settings, *, show_all: bool = False) -> int:
     return max(tg_rc, bd_rc)  # pure listings — a nonzero rc from either side still surfaces
 
 
+def _global_export(settings: Settings, path: str) -> int:
+    """Write the subs manifest for EVERYTHING stored — pure DB read, zero network.
+
+    Identity + tokens only (plus telegram disabled-topic state): posts/history, the users cache and
+    board lifecycle rows deliberately don't travel — they re-derive per subscription on first fetch/
+    catch-up on the target machine. Serialization is deterministic: same store ⇒ same bytes given
+    the same generated stamp; stored timestamps pass through verbatim."""
+    with Store(settings.paths.db) as store:
+        data = build_manifest(store)
+    write_manifest_file(path, data)
+    tg_n = len(data["telegram"]["channels"])
+    bd_n = len(data["boards"]["subscriptions"])
+    if not tg_n and not bd_n:
+        print(f"Nothing stored yet — wrote an empty manifest to {path}.", flush=True)
+        return 0
+    size = os.path.getsize(path)
+    print(
+        f"Wrote {path}: telegram {tg_n} channel(s), board {bd_n} subscription(s) ({size} bytes). "
+        "On the target machine, merge it in with:  tgdigest import <file>",
+        flush=True,
+    )
+    return 0
+
+
+def _global_import(settings: Settings, path: str) -> int:
+    """Merge a subs manifest into this database — atomic all-or-nothing (rule 12's pattern).
+
+    Everything is validated and collision-checked BEFORE any write: entities whose identity already
+    exists are skipped ("already stored", never patched), a token/pair held by a DIFFERENT holder
+    aborts the whole import with zero residue, and the insert phase runs in one transaction. Fresh-
+    machine story: `import`, then `tgdigest update` catches up every subscription from scratch."""
+    data = read_manifest_file(path)
+    with Store(settings.paths.db) as store:
+        tg_ins, tg_skip, bd_ins, bd_skip = apply_manifest(store, data)
+    print(
+        f"Imported {path}: telegram {tg_ins} channel(s), board {bd_ins} subscription(s); "
+        f"already stored (skipped): telegram {tg_skip}, board {bd_skip}.",
+        flush=True,
+    )
+    return 0
+
+
 def _run(args: argparse.Namespace) -> int:
     settings = load_settings(getattr(args, "config", None))
     # Provider dispatch: each namespace stamps its own `provider` via set_defaults while the leaf
@@ -1828,7 +1894,7 @@ def _run(args: argparse.Namespace) -> int:
         return _run_telegram(settings, args)
     if provider == "board":
         return _run_board(settings, args)
-    return _run_global(settings, args)  # top-level update/summarize/subscriptions — no provider stamp by construction
+    return _run_global(settings, args)  # top-level global leaves (update/summarize/subs/export/import) — no provider stamp by construction
 
 
 def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
