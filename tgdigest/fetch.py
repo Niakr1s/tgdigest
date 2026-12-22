@@ -280,14 +280,29 @@ async def cache_forum_topics(client, entity, store: Store) -> list | None:
 
 
 def _resolve_thread_stamps(store: Store, tg_id: int, items: list[tuple], topic_ids: set[int]) -> list[tuple]:
-    """Pure local reply-chain walk over one batch: [(mid, reply_to, thread_id | None)] per item.
+    """Pure local attribution over one batch: [(mid, reply_to, thread_id | None)] per item.
 
-    A post's thread follows its reply chain up until an ancestor points at a topic id (every message
-    in a topic chains there — verified against live data). Chain links come from this batch first,
-    then from stored rows (reply_to_msg_id/thread_id columns via `post_links`), so incremental
-    catch-ups resolve across runs too. Unresolvable posts get NULL — the "no topic" bucket that only
-    whole-channel digests include, and never a candidate for disabled-topic filtering."""
-    batch_replies = {int(mid): rep for mid, _date, _text, rep in items if rep is not None}
+    Three layers, strongest evidence first (v0.48 — probe-verified against live forum data):
+
+    1) WIRE ANCHOR — Telegram names the topic directly on threaded replies (`reply_to_top_id`),
+       and a topic-root message carries the topic id as its own reply target. Both candidates are
+       accepted ONLY when they are members of this channel's enumerated/cached topic set: live data
+       shows `reply_to_top_id` can carry non-topic thread roots (official chat #831507/#831508), so a
+       phantom id must never become a stamp — and the raw `forum_topic` flag proved unstable across
+       probes, so it informs nothing here. With an anchor present, attribution no longer depends on
+       any ancestor being stored (window limits, deletions and even our own never-store filter's id
+       gaps stop mattering).
+    2) CHAIN WALK — the legacy resolution: a post's thread follows its reply chain up until an
+       ancestor points at a topic id. Links come from this batch first, then stored rows (via
+       `post_links`), so incremental catch-ups resolve across runs too; still needed for messages
+       whose header carries no valid anchor.
+    3) GENERAL BUCKET — unanchored after both layers: forum-shaped chats park linkless/header-less
+       posts in the FIRST-created topic (verified live on every probed group — id-1 topics carry
+       exactly that traffic, matching what Telegram's own clients display). Stamp it when this
+       channel's topic set contains id 1; otherwise the stamp stays NULL — graceful degradation:
+       nothing is invented when no general topic can be identified. A NULL thread is the "no topic"
+       bucket whole-channel digests include, and never a candidate for disabled-topic filtering."""
+    batch_replies = {int(mid): rep for mid, _date, _text, rep, _top in items if rep is not None}
     # Cross-run fallback: chain links this run did not download itself. Queried lazily (and
     # memoized) so arbitrarily deep chains resolve with as few round-trips to SQLite as possible.
     links: dict[int, tuple[int | None, int | None]] = {}
@@ -329,7 +344,20 @@ def _resolve_thread_stamps(store: Store, tg_id: int, items: list[tuple], topic_i
         memo[reply_to] = result
         return result
 
-    return [(int(mid), rep, thread_of(rep)) for mid, _d, _t, rep in items]
+    # General-bucket heuristic (layer 3): id 1 is the first-created topic on every probed live forum.
+    general = 1 if 1 in topic_ids else None
+
+    out: list[tuple[int, int | None, int | None]] = []
+    for mid, _d, _t, rep, top in items:
+        thread = None
+        for cand in (top, rep):   # layer 1 — wire anchors, accepted only as KNOWN topic ids
+            if cand is not None and cand in topic_ids:
+                thread = cand
+                break
+        if thread is None:
+            thread = thread_of(rep)   # layer 2 — legacy chain walk (batch links + stored rows)
+        out.append((int(mid), rep, thread if thread is not None else general))
+    return out
 
 
 async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[tuple], *,
@@ -337,17 +365,17 @@ async def _stamp_threads(client, entity, store: Store, tg_id: int, items: list[t
     """Attribute forum-topic membership to the posts just downloaded. No-op for non-forums.
 
     Uses `_resolve_thread_stamps` — the same resolution the disabled-topic filter runs BEFORE insert;
-    see that helper for the chain-walk contract. `topics` reuses an enumeration the caller already
-    made (the filter resolves one per batch whenever anything is disabled), so a run never pays for
-    two listings; None — the hot path with nothing disabled — enumerates here as before. Returns
-    (topics_cached, posts_stamped).
+    see that helper for the three-layer attribution contract (wire anchors → chain walk → general
+    bucket). `topics` reuses an enumeration the caller already made (the filter resolves one per batch
+    whenever anything is disabled), so a run never pays for two listings; None — the hot path with
+    nothing disabled — enumerates here as before. Returns (topics_cached, posts_stamped).
     """
     if not getattr(entity, "forum", False):
         # Reply links are generic Telegram metadata: record them on every channel (view/summarizer
         # render `author → #target` for replies). Thread attribution stays forum-only — passing
         # thread=None is COALESCE-additive, so non-forum posts never gain a topic membership and
         # the returned stamp count keeps its "posts mapped to a topic" meaning (always 0 here).
-        store.record_thread_info(tg_id, [(int(mid), rep, None) for mid, _d, _t, rep in items])
+        store.record_thread_info(tg_id, [(int(mid), rep, None) for mid, _d, _t, rep, _top in items])
         return 0, 0
 
     if topics is None:
@@ -456,7 +484,7 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     reach SQLite, so view/digest cannot see them by construction. Unresolvable chains (and failed
     listings) default to stored/enabled — no silent data loss; with nothing disabled this whole
     branch is skipped and the hot path stays exactly as before."""
-    raw_items: list[tuple[int, str, str, int | None]] = []   # (mid, date_iso, text, reply_to)
+    raw_items: list[tuple[int, str, str, int | None, int | None]] = []  # (mid, date_iso, text, reply_to, top_id)
     # Poster peer ids kept parallel to items rather than a 5th tuple slot; messages without a sender
     # simply have no entry here. Normalized internal form for stamping — the RAW sign is recorded
     # alongside because it classifies: negative (external -100…/chat) senders are channel/chat peers
@@ -477,11 +505,16 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
         if getattr(msg, "id", None) is None:  # defensive: skip non-message items
             continue
         mid = int(msg.id)
+        hdr = getattr(msg, "reply_to", None)   # raw MessageReplyHeader — carries the wire topic anchors
+        rep = ((getattr(hdr, "reply_to_msg_id", None) if hdr is not None else None)
+               or getattr(msg, "reply_to_msg_id", None)) or None  # reply-chain link (or general chat: NULL)
+        top = (getattr(hdr, "reply_to_top_id", None) if hdr is not None else None) or None  # wire topic anchor
         raw_items.append((
             mid,
             _iso_utc(getattr(msg, "date", None)),
             _message_text(msg),
-            getattr(msg, "reply_to_msg_id", None) or None,  # forum reply-chain link (or general chat: NULL)
+            rep,
+            top,
         ))
         sid = getattr(msg, "sender_id", None) or None  # 0/absent → no attribution possible
         if sid is not None:
@@ -506,7 +539,7 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
             kept_mids = {it[0] for it, (_m, _r, th) in zip(raw_items, stamps) if th is None or th not in disabled}
 
     items = [it for it in raw_items if it[0] in kept_mids]
-    new = store.insert_posts(tg_id, [(mid, date_iso, text) for mid, date_iso, text, _rep in items]) if items else 0
+    new = store.insert_posts(tg_id, [(mid, date_iso, text) for mid, date_iso, text, _rep, _top in items]) if items else 0
     topics_cached, stamped = (await _stamp_threads(client, entity, store, tg_id, items, topics=topics_enum)) \
         if items else (len(topics_enum or []), 0)
 

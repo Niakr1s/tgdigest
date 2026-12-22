@@ -1515,9 +1515,13 @@ print("PASS record_thread_info: fresh links, no-op skips, additive (non-erasing)
 
 # -- fake Telethon pieces for forum fetching
 class ForumMsg(FakeMsg):
-    def __init__(self, mid, text="post", rep=None, sender_id=None):
+    def __init__(self, mid, text="post", rep=None, sender_id=None, top=None):
         super().__init__(mid, text)
         self.reply_to_msg_id = rep
+        if rep is not None or top is not None:
+            # Raw MessageReplyHeader shape (v0.48): reply_to_top_id is the WIRE topic anchor — live
+            # threaded replies carry it even when no ancestor exists in this batch or in the DB.
+            self.reply_to = SimpleNamespace(reply_to_msg_id=rep, reply_to_top_id=top)
         if sender_id is not None:
             self.sender_id = sender_id
 
@@ -1996,6 +2000,59 @@ try:
     assert 9 in {int(r["message_id"]) for r in store.channel_posts(TG_DIS)}, \
         "re-enabling must let the previously filtered posts import on the next pass"
 
+    # -- v0.48 wire-anchor attribution (probe-verified against live forum data) --------------------
+    TG_WIRE = 3021   # fresh ids; topics/posts are channel-scoped so small numbers never collide
+    WG_GEN, WG_B = 1, 421              # id 1 is the General bucket ("Общий чат" on live data)
+
+    # resolver unit pins first — pure function, no client at all ------------------------------------
+    st = {mid: th for mid, _r, th in fmod._resolve_thread_stamps(store, TG_WIRE, [
+        (701, "", "x", 999, 421),      # top_id anchors topic 421 directly — ancestor 999 stored NOWHERE
+        (702, "", "x", None, 831481),  # phantom top id (live oddity: non-topic thread root) -> rejected; NULL, never stamped AS the phantom
+        (703, "", "x", 431, None),     # direct anchor — the reply target IS topic 431
+        (704, "", "x", 705, None),     # batch chain: 704 -> 705 -> topic 421 via legacy walk
+        (705, "", "x", 421, None),     # root whose reply target is the topic id itself
+    ], {421, 431})}                    # NOTE: no id-1 topic here — general heuristic must stay silent
+    assert st == {701: 421, 702: None, 703: 431, 704: 421, 705: 421}, st
+
+    st2 = {mid: th for mid, _r, th in fmod._resolve_thread_stamps(store, TG_WIRE, [
+        (710, "", "x", None, None),    # no header at all -> General bucket (id-1 heuristic)
+        (711, "", "x", 998, None),     # reply whose chain dies and carries no anchor -> General too
+        (712, "", "x", None, 421),     # a VALID anchor wins over the general bucket
+    ], {1, 421})}
+    assert st2 == {710: 1, 711: 1, 712: 421}, st2
+
+    # end-to-end: dead-chain threaded replies resolve WITHOUT ancestors — the unofficial-chat leak case
+    fmod.resolve_channel = make_fake_entity(TG_WIRE, username="wirechan", title="Wire Group")
+    store.add_channel(TG_WIRE, "wirechan", "Wire Group")   # FK parent before any row lands
+    wire_topics = [SimpleNamespace(id=WG_GEN, title="General", top_message=None, closed=False),
+                   SimpleNamespace(id=WG_B, title="Beta", top_message=None, closed=False)]
+    fc_w = ForumClient([
+        ForumMsg(601, "dead-chain reply", rep=999, top=WG_B),  # parent 999 exists nowhere; the anchor does it
+        ForumMsg(602, "general chatter"),                       # no header at all -> General bucket (id 1)
+    ], topics=wire_topics)
+    res_w = asyncio.run(fmod.fetch_channel(fc_w, store, settings, "wirechan"))
+    w_rows = {int(r["message_id"]): r for r in store.channel_posts(TG_WIRE)}
+    assert set(w_rows) == {601, 602}, f"both posts must import: {w_rows.keys()}"
+    assert w_rows[601]["thread_id"] == WG_B and w_rows[602]["thread_id"] == WG_GEN, \
+        "top_id anchor + general-bucket heuristic must stamp without any stored ancestor"
+    assert res_w.thread_stamped == 2
+
+    # disabled GENERAL topic: the heuristic stamp makes unanchored traffic filterable too -------------
+    TG_WDIS = 3022
+    fmod.resolve_channel = make_fake_entity(TG_WDIS, username="wdisan", title="Wire Disable Group")
+    store.add_channel(TG_WDIS, "wdisan", "Wire Disable Group")
+    store.set_disabled_topics(TG_WDIS, [WG_GEN])   # General muted -> its (unanchored) traffic never imports
+    fc_wd = ForumClient([
+        ForumMsg(611, "general chatter"),                   # stamped 1 by the heuristic -> FILTERED out
+        ForumMsg(612, "beta post", rep=None, top=431),     # anchored to an enabled topic -> stored
+    ], topics=[SimpleNamespace(id=WG_GEN, title="General", top_message=None, closed=False),
+               SimpleNamespace(id=431, title="Beta", top_message=None, closed=False)])
+    res_wd = asyncio.run(fmod.fetch_channel(fc_wd, store, settings, "wdisan"))
+    assert len(fc_wd.topic_calls) == 1, f"one enumeration must serve filter + stamping: {fc_wd.topic_calls}"
+    wd_rows = {int(r["message_id"]): r for r in store.channel_posts(TG_WDIS)}
+    assert set(wd_rows) == {612} and wd_rows[612]["thread_id"] == 431, \
+        f"disabled-General heuristic stamps must filter like any other disabled topic: {wd_rows.keys()}"
+
     # empty store -> honest notes pointing at subscribe, zero network (checked before any client work)
     Path("emptycfg.toml").write_text("""\
 [paths]
@@ -2022,7 +2079,9 @@ print("PASS forum topics: stamping (batch + cross-run chains), non-forum/RPCErro
       " in isolation, grouped whole-channel output (view+prompt section order), NULL-bucket-first rule,"
       " view/summarize scoping, anchored composite refreshes (topic-watermark catch-up + reply_to windows),"
       " disabled-topic refusals rc-2 before any network, default-all whole-channel enumeration, [x]/[ ]"
-      " nested state listing, atomic plain-spec removal validation with composite refusal, empty-store notes")
+      " nested state listing, atomic plain-spec removal validation with composite refusal, v0.48 wire-anchor"
+      " stamps (reply_to_top_id resolves without any stored ancestor), phantom-top rejection,"
+      " general-bucket ⇒ id-1 heuristic incl. disabled-General filtering, empty-store notes")
 
 # ------------------------------------------------------ sender attribution ----
 from telethon.tl.functions.users import GetUsersRequest  # noqa: E402
