@@ -209,7 +209,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     tg = sub.add_parser(
         "telegram",
-        help="Telegram provider: login, sub, fetch, update, subs, view, summarize",
+        help="Telegram provider: login, sub, unsub, fetch, update, subs, view, summarize",
     )
     tg.set_defaults(provider="telegram")
     tg_sub = tg.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
@@ -302,20 +302,27 @@ def _build_parser() -> argparse.ArgumentParser:
     tsub = tg_sub.add_parser(
         "subs", parents=[cfg],
         help="list stored subscriptions with post counts and freshness — every channel, with all of "
-             "its forum topics nested underneath marked [x] enabled / [ ] disabled; --remove deletes "
-             "whole channels. Pure DB, never fetches",
+             "its forum topics nested underneath marked [x] enabled / [ ] disabled. Pure DB, never "
+             "fetches; removal lives in `telegram unsub`",
     )
-    tsub.add_argument(
-        "--remove", action="append", metavar="SPEC", dest="remove",
-        help="delete a stored subscription (repeatable). A plain CHANNEL spec removes the whole channel "
-             "with its posts and topics — individually-subscribed topics died with v0.40, so composite "
-             "specs no longer remove anything on their own. All specs are validated first: one unknown "
-             "spec removes nothing at all",
+
+    tg_unsub = tg_sub.add_parser(
+        "unsub", parents=[cfg],
+        help="delete stored subscriptions atomically — every spec is validated BEFORE anything is "
+              "deleted (one unknown spec removes nothing at all). A plain CHANNEL spec removes the "
+              "whole channel with its posts and topics; written digests in out/ are user artifacts "
+              "and are never touched. Pure DB, zero network",
     )
-    tsub.add_argument(
+    tg_unsub.add_argument(
+        "-c", "--channel", action="append", metavar="SPEC", dest="specs", required=True,
+        help="subscription to remove (numeric id, stored alias, @username or t.me link — usernames "
+              "need the @ prefix), repeatable; dedupes across spec forms of one channel. Composite "
+              "CHANNEL/TOPIC_ID specs are refused: topic-level removal died with v0.40",
+    )
+    tg_unsub.add_argument(
         "--dry-run", action="store_true",
-        help="with --remove: report what WOULD be deleted without deleting anything (the same atomic "
-             "validation runs first; storage stays untouched)",
+        help="report what WOULD be deleted without deleting anything (the same atomic validation "
+             "runs first; storage stays untouched)",
     )
 
     # Board provider namespace (2ch thread series via api2ch) — same dest="command" reuse and
@@ -448,22 +455,35 @@ def _build_parser() -> argparse.ArgumentParser:
         # deliberately not registered here, so `board channels` dies in argparse (exit 2).
         "subs", parents=[cfg],
         help="list subscriptions with post counts, freshness and the threads under each; "
-             "--remove deletes one",
+             "removal lives in `board unsub`",
     )
     bus.add_argument(
         "--all", action="store_true", dest="show_all",
         help="include inactive (frozen) threads in the listing — default shows active ones only",
     )
-    bus.add_argument(
-        "--remove", action="append", metavar="SPEC", dest="remove",
-        help="delete a subscription together with its posts and thread rows (repeatable). All specs "
-             "are validated first — an unknown spec removes nothing at all. Written digests in out/ "
-             "are user artifacts and are never touched",
+
+    bunsub = bd_sub.add_parser(
+        "unsub", parents=[cfg],
+        help="delete subscriptions atomically — every spec is validated BEFORE anything is deleted "
+              "(one unknown spec removes nothing at all). Targets are kind-addressed like view: -m "
+              "for series aliases, -s for watch specs (stored watch alias, 2ch URL or BOARD/THREAD-"
+              "NUM). Posts and thread rows cascade with the subscription; written digests in out/ "
+              "are user artifacts and are never touched. Pure DB, zero network",
     )
-    bus.add_argument(
+    bunsub.add_argument(
+        "-m", "--multi", action="append", dest="multis", metavar="SERIES-ALIAS",
+        help="thread-series target — a stored SERIES alias (see `board subs`), repeatable; pair/URL "
+              "syntax does NOT address series here (-s)",
+    )
+    bunsub.add_argument(
+        "-s", "--single", action="append", dest="singles", metavar="WATCH",
+        help="single-thread watch target — a stored WATCH alias, a 2ch thread URL or BOARD/THREAD-"
+              "NUM ('s/3754911'), repeatable; mixes with -m freely",
+    )
+    bunsub.add_argument(
         "--dry-run", action="store_true",
-        help="with --remove: report what WOULD be deleted without deleting anything (the same atomic "
-             "validation runs first; subscription, posts and thread rows stay untouched)",
+        help="report what WOULD be deleted without deleting anything (the same atomic validation "
+             "runs first; subscription, posts and thread rows stay untouched)",
     )
     # Hidden legacy aliases (v0.41): the old long leaf names keep parsing but never appear in help —
     # injected straight into _name_parser_map after registration, so argparse treats them as ordinary
@@ -573,24 +593,17 @@ def _ellipsis(text: str, width: int = 48) -> str:
     return text if len(text) <= width else text[:width - 1] + "…"
 
 
-def _cmd_subscriptions(
-    settings: Settings, remove_specs: list[str] | None = None, *, dry_run: bool = False
-) -> int:
-    """Subscription inventory in the shape of `board subs`, plus atomic removal (`--remove`).
+def _cmd_subscriptions(settings: Settings) -> int:
+    """Subscription inventory in the shape of `board subs` — pure DB, never fetches (v0.50: listing-only —
+    removal lives in `telegram unsub`; topic state stays in disabled_topics via the topics leaf).
 
-    Pure DB — never fetches. One header row per stored channel, alias-sorted; every topic of a forum
-    group nests under it as an indented line marked `[x]` enabled / `[ ]` disabled (v0.40 replaced
-    individually-subscribed topics with this enable/disable state). Topic ids come from the fetch-time
-    enumeration cache (every forum download refreshes titles via _stamp_threads) unioned with thread
-    stamps on stored posts, so closed/vanished topics stay visible too — their disable state lives in
-    disabled_topics and survives re-enumeration."""
-    if dry_run and not remove_specs:
-        raise ConfigError("--dry-run needs at least one --remove SPEC — nothing to preview")
-
+    One header row per stored channel, alias-sorted; every topic of a forum group nests under it as an
+    indented line marked `[x]` enabled / `[ ]` disabled (v0.40 replaced individually-subscribed topics
+    with this enable/disable state). Topic ids come from the fetch-time enumeration cache (every forum
+    download refreshes titles via _stamp_threads) unioned with thread stamps on stored posts, so
+    closed/vanished topics stay visible too — their disable state lives in disabled_topics and survives
+    re-enumeration."""
     with Store(settings.paths.db) as store:
-        if remove_specs:
-            _remove_tg_subs(store, remove_specs, dry_run=dry_run)
-
         entries = []
         for r in store.list_channels():
             entries.append({
@@ -1610,11 +1623,52 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
     return 0
 
 
-def _cmd_board_subscriptions(
-    settings: Settings, remove_specs: list[str] | None = None, show_all: bool = False,
-    *, dry_run: bool = False,
-) -> int:
-    """Subscription inventory with per-thread detail, plus atomic removal.
+def _remove_board_subs(store: Store, multis, singles, *, dry_run: bool = False) -> None:
+    """Delete stored subscriptions atomically (v0.50's `board unsub`).
+
+    Every spec is validated before anything is deleted — one unknown removes nothing at all (rule 12).
+    Targets are KIND-ADDRESSED like view/summarize (`_resolve_series_target` for -m, `_resolve_watch_target`
+    for -s): wrong-kind inputs raise strict ConfigErrors naming the right flag before any work. Targets
+    dedupe on channel id with insertion order preserved (-m ahead of -s; an alias and its pair form of one
+    subscription collapse to a single removal). `dry_run` performs the identical validation, then reports
+    each planned action prefixed 'Would remove' — subscription, posts and thread rows all stay put."""
+    targets: dict[int, object] = {}  # channel_id -> enriched row; insertion order preserved (-m ahead of -s)
+    unknown: list[str] = []
+    for resolver, raws in ((_resolve_series_target, multis), (_resolve_watch_target, singles)):
+        for raw in raws or ():
+            # wrong-kind inputs raise strict ConfigErrors here (exit 2 before anything is deleted); garbage
+            # watch syntax propagates from parse_watch_spec inside _resolve_watch_target the same way.
+            row = resolver(store, str(raw))
+            if row is None:
+                unknown.append(str(raw).strip())
+            else:
+                targets.setdefault(int(row["id"]), row)
+    if unknown:
+        raise ConfigError(
+            f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing removed "
+            "(see `tgdigest board subs` for what is stored)"
+        )
+
+    # The kind-addressed resolvers return bare table rows (SELECT *); the report line needs post_count,
+    # which only the listing query computes — re-read targets through it by id.
+    enriched = {int(r["id"]): r for r in store.list_board_channels()}
+    for cid in targets:
+        row = enriched[cid]
+        if not dry_run:
+            store.remove_board_channel(cid)  # posts + thread rows cascade (FK ON DELETE CASCADE)
+        verb = "Would remove" if dry_run else "Removed"   # kind-aware identity — every row carries its [single]/[multi] marker
+        print(
+            f"{verb} {_board_spec_cell(row)} (alias {row['alias']}) "
+            f"— {row['post_count']} post(s)"
+        )
+
+    if dry_run:
+        print("Dry run — nothing removed")
+
+
+def _cmd_board_subscriptions(settings: Settings, show_all: bool = False) -> int:
+    """Subscription inventory with per-thread detail — pure DB, zero network (v0.50: listing-only —
+    removal lives in `board unsub`).
 
     One header row per subscription (alias-sorted, carrying spec + post count + latest post + last
     fetch), followed by indented thread lines sorted by OP time — the same key view/digest sections
@@ -1622,52 +1676,12 @@ def _cmd_board_subscriptions(
     `[inactive]`. Thread lines are pure-DB inventory (v0.49: no browser URLs here — `board list` is
     where they live), with an aligned ellipsized subject column and `op … → last …` stamps derived
     from stored posts. Unlike Telegram channels a board subscription always carries its deterministic
-    alias (assigned at subscribe time, never NULL), so there is no fill-hint footer here. `--remove`
-    validates ALL specs before deleting anything — one unknown spec removes nothing at all — and
-    relies on the FK cascade for posts AND thread rows; written digests in out/ are user artifacts
-    and are never touched (rule 12). `--dry-run` runs the identical validation, then reports each
-    planned removal prefixed 'Would remove' — subscription, posts and thread rows all stay put."""
-    if dry_run and not remove_specs:
-        raise ConfigError("--dry-run needs at least one --remove SPEC — nothing to preview")
-
+    alias (assigned at subscribe time, never NULL), so there is no fill-hint footer here."""
     def spec(r) -> str:
         return _board_spec_cell(r)   # kind-aware cell — every row carries its [single]/[multi] marker
 
     with Store(settings.paths.db) as store:
         rows = store.list_board_channels()
-        if remove_specs:
-            by_alias = {str(r["alias"]).lower(): r for r in rows}
-            pairs = {(r["board"], r["subject_filter"]): r for r in rows}
-            targets: dict[int, object] = {}  # channel_id -> enriched row (dedupes alias/pair duplicates)
-            unknown: list[str] = []
-            for raw in remove_specs:
-                s = str(raw).strip()
-                if "/" not in s:
-                    row = by_alias.get(s.lower())
-                else:
-                    board, subject = parse_board_spec(s)  # ConfigError on garbage (exit 2, nothing removed)
-                    row = pairs.get((board, subject))
-                if row is None:
-                    unknown.append(str(raw).strip())
-                else:
-                    targets[int(row["id"])] = row
-            if unknown:
-                raise ConfigError(
-                    f"no such stored board subscription(s): {', '.join(sorted(set(unknown)))} — nothing removed "
-                    "(see `tgdigest board subs` for what is stored)"
-                )
-            for cid, row in targets.items():
-                if not dry_run:
-                    store.remove_board_channel(cid)  # posts + thread rows cascade (FK ON DELETE CASCADE)
-                verb = "Would remove" if dry_run else "Removed"   # kind-aware identity — every row carries its [single]/[multi] marker
-                print(
-                    f"{verb} {spec(row)} (alias {row['alias']}) "
-                    f"— {row['post_count']} post(s)"
-                )
-            if dry_run:
-                print("Dry run — nothing removed")
-            else:
-                rows = store.list_board_channels()  # re-read AFTER removals so the table reflects current state
 
         if not rows:
             print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board sub -m 's/GNULinux thread' -a <alias>")
@@ -2130,10 +2144,16 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
     """Dispatch for the telegram namespace — args.command is the leaf name (login/fetch/...)."""
 
     if args.command == "subs":
-        # opens its own Store (like board subs — remove+list share one connection there too)
-        return _cmd_subscriptions(
-            settings, getattr(args, "remove", None), dry_run=getattr(args, "dry_run", False)
-        )
+        # opens its own Store (like board subs — pure DB listing, zero network)
+        return _cmd_subscriptions(settings)
+
+    if args.command == "unsub":
+        specs = getattr(args, "specs", None) or []
+        if not specs:  # required=True normally guarantees this; belt-and-braces for direct calls
+            raise ConfigError("telegram unsub needs at least one -c SPEC — see `tgdigest telegram subs`")
+        with Store(settings.paths.db) as store:
+            _remove_tg_subs(store, specs, dry_run=getattr(args, "dry_run", False))
+        return 0
 
     if args.command == "login":
         asyncio.run(_login_async(settings))
@@ -2251,11 +2271,20 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         return 1 if failures else 0
 
     if cmd == "subs":
-        # opens its own Store (like its telegram sibling — remove+list share one connection)
-        return _cmd_board_subscriptions(
-            settings, getattr(args, "remove", None), show_all=getattr(args, "show_all", False),
-            dry_run=getattr(args, "dry_run", False),
-        )
+        # opens its own Store (like its telegram sibling — pure DB listing, zero network)
+        return _cmd_board_subscriptions(settings, show_all=getattr(args, "show_all", False))
+
+    if cmd == "unsub":
+        multis = getattr(args, "multis", None) or []
+        singles = getattr(args, "singles", None) or []
+        if not multis and not singles:  # argparse can't require at least one of two optional flags — mirror view/sub's guard (rule 10)
+            raise ConfigError(
+                "board unsub needs at least one target: -m/--multi SERIES-ALIAS and/or "
+                "-s/--single WATCH (stored watch alias, 2ch thread URL or BOARD/THREAD-NUM)"
+            )
+        with Store(settings.paths.db) as store:
+            _remove_board_subs(store, multis, singles, dry_run=getattr(args, "dry_run", False))
+        return 0
 
     if cmd == "view":
         # argparse can't require at least one of two optional flags — mirror subscribe's guard (rule 10).

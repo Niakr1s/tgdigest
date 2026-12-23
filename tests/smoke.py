@@ -1004,7 +1004,7 @@ assert cli_mod._fmt_ts("2026-12-18T21:41:50") == naive_expected, "legacy naive s
 assert cli_mod._fmt_ts("garbage") == "garbage", "unparseable values shown verbatim, never guessed at"
 print("PASS _fmt_ts renders stored timestamps system-local (UTC lives in the DB only)")
 
-# ------------------------------------------------- subscription removal -----
+# --------------------------------------------- subscription removal (`unsub`) ----
 TG6 = 1006
 store.add_channel(TG6, "removable", "Removable Channel")
 store.insert_posts(TG6, [(5, p_yest_real.start_utc.isoformat(), "doomed post")])
@@ -1012,7 +1012,7 @@ store.insert_posts(TG6, [(5, p_yest_real.start_utc.isoformat(), "doomed post")])
 # atomicity: unknown spec mixed with a valid one -> exit 2, NOTHING removed
 err_buf3 = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf3):
-    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "@removable", "--remove", "nosuchchan"])
+    rc = cli_mod.main(["telegram", "unsub", "--config", "config.toml", "-c", "@removable", "-c", "nosuchchan"])
 assert rc == 2, f"expected exit 2 for unknown removal spec, got {rc}"
 assert "nothing removed" in err_buf3.getvalue(), err_buf3.getvalue()
 assert any(r["tg_id"] == TG6 for r in store.list_channels()), "valid channel must survive when another spec fails"
@@ -1020,7 +1020,7 @@ assert any(r["tg_id"] == TG6 for r in store.list_channels()), "valid channel mus
 # dedupe across spec forms (@name + numeric id of same channel) -> one removal; posts cascade-delete
 out_buf3 = io.StringIO()
 with contextlib.redirect_stdout(out_buf3):
-    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", "@removable", "--remove", str(TG6)])
+    rc = cli_mod.main(["telegram", "unsub", "--config", "config.toml", "-c", "@removable", "-c", str(TG6)])
 assert rc == 0, f"expected exit 0, got {rc}"
 assert not any(r["tg_id"] == TG6 for r in store.list_channels()), "channel row must be gone"
 n_posts = store.conn.execute("SELECT COUNT(*) FROM posts WHERE channel_tg_id = ?", (TG6,)).fetchone()[0]
@@ -1036,11 +1036,11 @@ f5 = dg.summarize_channel(settings, store, TG5, "freshchan2", "Fresh Channel 2",
 dg._chat = dg_prev_chat
 assert f5 is not None and f5.is_file(), "fixture digest must exist before removal"
 with contextlib.redirect_stdout(io.StringIO()):
-    rc = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", str(TG5)])
+    rc = cli_mod.main(["telegram", "unsub", "--config", "config.toml", "-c", str(TG5)])
 assert rc == 0 and not any(r["tg_id"] == TG5 for r in store.list_channels()), "numeric-id removal failed"
 assert f5.is_file(), "removal must keep existing digests in out/"
 
-print("PASS subscription removal: atomic validation, FK cascade, spec dedupe, out/ preserved")
+print("PASS telegram unsub: atomic validation, FK cascade, spec dedupe, out/ preserved (subs --remove retired in argparse)")
 
 # ------------------------------------------- fetch window / update catch-up ----
 import tgdigest.fetch as fmod  # noqa: E402
@@ -1977,15 +1977,15 @@ try:
     # channel (forumgroup included) survives the failed run
     err_mx = io.StringIO()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_mx):
-        rc_mx = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml",
-                              "--remove", "@forumgroup", "--remove", "ghosttoken"])
+        rc_mx = cli_mod.main(["telegram", "unsub", "--config", "config.toml",
+                              "-c", "@forumgroup", "-c", "ghosttoken"])
     assert rc_mx == 2 and "nothing removed" in err_mx.getvalue(), (rc_mx, err_mx.getvalue())
     assert any(r["tg_id"] == TG_FORUM for r in store.list_channels()), "channel must survive a failed mixed removal"
 
     # composite specs are refused with guidance — topic-level removal died with v0.40; nothing removed
     err_cp = io.StringIO()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_cp):
-        rc_cp = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", f"@forumgroup/{TA}"])
+        rc_cp = cli_mod.main(["telegram", "unsub", "--config", "config.toml", "-c", f"@forumgroup/{TA}"])
     cp_txt = err_cp.getvalue()
     assert rc_cp == 2 and "no longer exists" in cp_txt and "v0.40" in cp_txt, (rc_cp, cp_txt)
     assert any(r["tg_id"] == TG_FORUM for r in store.list_channels()), "rejected composite removal must delete nothing"
@@ -2892,7 +2892,7 @@ store.remove_channel(TG_TF)   # cascade the fixture posts away; later listings s
 # remove confirmation carries the alias too — last, since it deletes TG_ID from the shared store
 out_dr = io.StringIO()
 with contextlib.redirect_stdout(out_dr):
-    rc_dr = cli_mod.main(["telegram", "subscriptions", "--config", "config.toml", "--remove", str(TG_ID)])
+    rc_dr = cli_mod.main(["telegram", "unsub", "--config", "config.toml", "-c", str(TG_ID)])
 assert rc_dr == 0 and "Removed nameless_group (" in out_dr.getvalue(), out_dr.getvalue()
 
 fmod.resolve_channel = disp_resolve
@@ -4603,11 +4603,11 @@ _thr_r = {int(r["thread_num"]): r for r in verify_u2.list_board_threads(uid)}
 assert int(_thr_r[702]["active"]) == 1 and _thr_r[702]["subject"] == "GNULinux thread (back)"   # reactivation refreshes cached metadata too
 verify_u2.close()
 
-# atomic removal through `subscriptions`: one unknown spec removes NOTHING at all; the valid one cascades posts AND thread rows
+# atomic removal through `unsub`: one unknown spec removes NOTHING at all; the valid one cascades posts AND thread rows
 out_rm = io.StringIO(); err_rm = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_rm), contextlib.redirect_stderr(err_rm):
-        rc_rm = cli_mod.main(["board", "subscriptions", "--remove", "upd_series", "--remove", "no_such_alias", "--config", "boardcfg.toml"])
+        rc_rm = cli_mod.main(["board", "unsub", "-m", "upd_series", "-m", "no_such_alias", "--config", "boardcfg.toml"])
 finally:
     pass
 assert rc_rm == 2 and "nothing removed" in err_rm.getvalue()
@@ -4617,7 +4617,7 @@ verify_rm.close()
 
 out_rm2 = io.StringIO(); err_rm2 = io.StringIO()
 with contextlib.redirect_stdout(out_rm2), contextlib.redirect_stderr(err_rm2):
-    rc_rm2 = cli_mod.main(["board", "subscriptions", "--remove", "upd_series", "--config", "boardcfg.toml"])
+    rc_rm2 = cli_mod.main(["board", "unsub", "-m", "upd_series", "--config", "boardcfg.toml"])
 assert rc_rm2 == 0 and err_rm2.getvalue() == "" and "Removed s/GNULinux thread [multi] (alias upd_series)" in out_rm2.getvalue()
 verify_rm2 = Store(Path("boards_cli.db"))
 assert verify_rm2.list_board_channels() == []                           # cascade removed the subscription…
@@ -4635,7 +4635,7 @@ print("PASS 2ch board fetch layer: spec parsing rejections (# is plain regex tex
       " `board subscriptions` doubling as the pure-DB directory (empty-store note; kind-aware [multi]/[single] spec cells on header rows,"
       " thread lines with aligned subject column + op → last stamps and NO URLs);"
       " `update` stored-only catch-up with freeze/resume narration + spec dedupe + zero-network unknown-spec guard,"
-      " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + atomic removal cascade")
+      " `subscriptions` listing (active-only default, --all markers, OP-time thread lines) + `unsub` atomic removal cascade")
 
 # --- reply-reference linkification units (board markdown surfaces only) -------------------------------
 assert dg._md_links(">>101 ok") == ">>101 ok", "Telegram linkify never sees >> refs — shared fn untouched"
@@ -4903,7 +4903,7 @@ finally:
     dg._chat = real_board_chat                                 # stub restored — later sections see the real call path again
     bmod.create_board_client = real_board_factory              # same for the client factory, every time
 
-# ---- subscriptions listing + atomic removal -----------------------------------------------------------
+# ---- subscriptions listing + unsub removal -----------------------------------------------------------------
 rc_c, out_c, err_c = run_board("board", "subscriptions")
 assert rc_c == 0 and err_c == ""
 c_lines = out_c.splitlines()
@@ -4926,10 +4926,10 @@ assert "https://2ch.su/s/res/7.html" not in out_call and "https://2ch.su/s/res/8
 assert out_call.index("#7") < out_call.index("#8")
 
 # One unknown spec among a known one: nothing is removed at all (atomicity, board analog of rule 12).
-rc_r0, _, err_r0 = run_board("board", "subscriptions", "--remove", "s_gnulinux_thread", "--remove", "ghost")
+rc_r0, _, err_r0 = run_board("board", "unsub", "-m", "s_gnulinux_thread", "-m", "ghost")
 assert rc_r0 == 2 and bstore.find_board_channel("s", "GNULinux thread") is not None
 
-rc_r1, out_r1, _ = run_board("board", "subscriptions", "--remove", "s_other")
+rc_r1, out_r1, _ = run_board("board", "unsub", "-m", "s_other")
 assert rc_r1 == 0 and "Removed s/Other thread [multi] (alias s_other) — 0 post(s)" in out_r1
 assert bstore.find_board_channel("s", "Other thread") is None
 
@@ -4939,7 +4939,7 @@ for artifact in (daily_path, day_before_path, merged_path):
     assert artifact.exists(), "written digests survive subscription removal"
 
 # Last subscription out → thread rows cascade with it too; the empty-state listing branch still works.
-rc_r2, _, _ = run_board("board", "subscriptions", "--remove", "s_gnulinux_thread")
+rc_r2, _, _ = run_board("board", "unsub", "-m", "s_gnulinux_thread")
 assert rc_r2 == 0 and bstore.find_board_channel("s", "GNULinux thread") is None
 assert bstore.list_board_threads(gnul_id) == []                # lifecycle rows cascade (FK ON DELETE CASCADE)
 rc_c_empty, out_c_empty, _ = run_board("board", "subscriptions")
@@ -4948,7 +4948,7 @@ assert rc_c_empty == 0 and "No board subscriptions stored yet" in out_c_empty
 print("PASS board view/summarize end-to-end: thread-grouped plain/-M rendering (OP-datetime section order regardless of thread numbers, bare-number labels on subject-less seeds, frozen history visible, file-only skipped+counted, two-segment no-author entries, italic local stamps, `>>` reply-ref anchors on -M/tails only — raw in plain view/prompt/summary body), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins (grouped sections, threads-in-period stat),"
       " skip-gate zero-network pins, -f regeneration, unknown-spec leniency (ERROR + exit 1, never auto-subscribed), un-syncable ERROR path,"
       " empty-period honest skip, merged rolling artifact at the out/ root, subscriptions listing (--all markers, OP-time thread lines) +"
-      " atomic removal with posts/thread-row cascade honesty and artifact survival")
+      " `unsub` removal with posts/thread-row cascade honesty and artifact survival")
 
 bstore.close()
 Path("boards_cli.db").unlink(missing_ok=True)
@@ -5027,9 +5027,9 @@ assert any(l.startswith("s_424242") and "s/424242 [single]" in l for l in out_ws
 assert "#424242" in out_wsl and "https://2ch.su/s/res/424242.html" not in out_wsl      # thread line present, NO URL (v0.49)
 assert "[inactive]" not in out_wsl                                                        # alive watch — no marker
 
-# atomic removal covers watches identically: posts AND lifecycle rows cascade; the written digest is a
+# unsub covers watches identically (`-s`): posts AND lifecycle rows cascade; the written digest is a
 # user artifact and survives (rule 12's board flavor).
-rc_wr, out_wr, err_wr = run_board("board", "subscriptions", "--remove", "s_424242")
+rc_wr, out_wr, err_wr = run_board("board", "unsub", "-s", "s_424242")
 assert rc_wr == 0 and err_wr == "" and watch_path.exists()      # removal never touches written artifacts
 wstore.close()
 _probe = Store(wdb)                                             # fresh reader: the watch row is gone, cascade included
@@ -5042,7 +5042,7 @@ _casc.close()
 wdb.unlink(missing_ok=True); watch_path.unlink(missing_ok=True)
 print("PASS watch digest end-to-end: alias-addressed view/summarize over a watch row, watermark-as-is catch-up with zero listing work,"
       " the `Board thread:` header variant replacing the series line, <alias>_<period>.md filename contract verbatim, file-only counting,"
-      " skip-gate/-f parity with series, subscriptions listing + atomic removal (posts/lifecycle cascade, digest artifact survives)")
+      " skip-gate/-f parity with series, subscriptions listing + `unsub` removal (posts/lifecycle cascade, digest artifact survives)")
 
 # --- board list: live discovery listing — fake client, zero network ---------------------------------
 # Oldest OP first regardless of thread numbers (the namespace-wide ordering key); listings repeat
@@ -5647,7 +5647,7 @@ with contextlib.redirect_stdout(out_ov):
     rc_ov = cli_mod.main(["--config", "emptycfg.toml", "subscriptions", "--config", "globalcfg.toml"])
 assert rc_ov == 0 and "gchan" in out_ov.getvalue(), f"leaf --config must win: {out_ov.getvalue()[:200]}"
 
-# D) --dry-run on both removal surfaces: identical atomic validation, 'Would remove' reports, storage untouched.
+# D) --dry-run on both unsub leaves: identical atomic validation, 'Would remove' reports, storage untouched.
 Path("drycfg.toml").write_text("""\
 [paths]
 db = "dry_cli.db"
@@ -5668,34 +5668,42 @@ dstore.add_board_subscription("s", "7402", "drywatch", thread_num=7402)
 # telegram preview: whole-channel report + summary line; every stored row/post must survive the dry run
 out_dryt, err_dryt = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out_dryt), contextlib.redirect_stderr(err_dryt):
-    rc_dryt = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml",
-                            "--remove", "drychan", "--dry-run"])
+    rc_dryt = cli_mod.main(["telegram", "unsub", "--config", "drycfg.toml",
+                            "-c", "drychan", "--dry-run"])
 dt_txt = out_dryt.getvalue()
 assert rc_dryt == 0 and err_dryt.getvalue() == "", (rc_dryt, dt_txt[:300])
 assert "Would remove drychan (1 post(s))" in dt_txt and "Dry run — nothing removed" in dt_txt, dt_txt
 rows_t = {int(r["tg_id"]): r for r in dstore.list_channels()}
 assert TG_D1 in rows_t and int(rows_t[TG_D1]["post_count"]) == 1, f"dry run must delete nothing: {rows_t}"
 
-# guards: --dry-run without --remove is a clean rc-2; unknown specs stay atomic IN DRY MODE too (both sides)
+# guards: bare unsub dies cleanly on BOTH sides (telegram in argparse — -c is required; board at
+# runtime mirroring view's two-optional-flags guard); unknown specs stay atomic IN DRY MODE too
 err_g = io.StringIO()
-with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g):
-    rc_g1 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--dry-run"])
-assert rc_g1 == 2 and "--remove" in err_g.getvalue(), (rc_g1, err_g.getvalue())
+try:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g):
+        cli_mod.main(["telegram", "unsub", "--config", "drycfg.toml", "--dry-run"])
+    raise AssertionError("bare telegram unsub must die in argparse — -c is required")
+except SystemExit as exc:
+    assert exc.code == 2, (exc.code, err_g.getvalue())
+err_g0 = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g0):
+    rc_g0 = cli_mod.main(["board", "unsub", "--config", "drycfg.toml"])
+assert rc_g0 == 2 and "-m" in err_g0.getvalue() and "-s" in err_g0.getvalue(), (rc_g0, err_g0.getvalue())
 err_u = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_u):
-    rc_u = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml", "--remove", "nope", "--dry-run"])
+    rc_u = cli_mod.main(["board", "unsub", "--config", "drycfg.toml", "-m", "nope", "--dry-run"])
 assert rc_u == 2 and "nothing removed" in err_u.getvalue(), (rc_u, err_u.getvalue())
 err_u2 = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_u2):
-    rc_u2 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--remove", "ghostchan9", "--dry-run"])
+    rc_u2 = cli_mod.main(["telegram", "unsub", "--config", "drycfg.toml", "-c", "ghostchan9", "--dry-run"])
 assert rc_u2 == 2 and "nothing removed" in err_u2.getvalue(), (rc_u2, err_u2.getvalue())
 
 # board preview: kind-aware removal identities — the watch line carries [single] exactly like listings/views;
 # subscription row, posts AND lifecycle rows all survive a two-spec dry run
 out_dryb, err_dryb = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out_dryb), contextlib.redirect_stderr(err_dryb):
-    rc_dryb = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml",
-                            "--remove", "dryseries", "--remove", "drywatch", "--dry-run"])
+    rc_dryb = cli_mod.main(["board", "unsub", "--config", "drycfg.toml",
+                            "-m", "dryseries", "-s", "drywatch", "--dry-run"])
 db_txt = out_dryb.getvalue()
 assert rc_dryb == 0 and err_dryb.getvalue() == "", (rc_dryb, db_txt[:300])
 assert "Would remove s/Dry thread [multi] (alias dryseries) — 1 post(s)" in db_txt, db_txt
@@ -5708,12 +5716,12 @@ assert dstore.find_board_channel("s", "7402") is not None   # the watch sentinel
 # real removals right after previews work unchanged — same kind-aware lines in REAL mode, honest cascades
 out_rm1 = io.StringIO()
 with contextlib.redirect_stdout(out_rm1):
-    rc_rm1 = cli_mod.main(["board", "subscriptions", "--config", "drycfg.toml", "--remove", "dryseries"])
+    rc_rm1 = cli_mod.main(["board", "unsub", "--config", "drycfg.toml", "-m", "dryseries"])
 assert rc_rm1 == 0 and "Removed s/Dry thread [multi] (alias dryseries) — 1 post(s)" in out_rm1.getvalue(), out_rm1.getvalue()
 assert dstore.board_posts(bd_did) == [], "posts must really cascade after the real removal"
 out_rm2 = io.StringIO()
 with contextlib.redirect_stdout(out_rm2):
-    rc_rm2 = cli_mod.main(["telegram", "subscriptions", "--config", "drycfg.toml", "--remove", "drychan"])
+    rc_rm2 = cli_mod.main(["telegram", "unsub", "--config", "drycfg.toml", "-c", "drychan"])
 assert rc_rm2 == 0 and "Removed drychan (1 post(s))" in out_rm2.getvalue(), out_rm2.getvalue()
 dstore.close()
 
@@ -5735,9 +5743,24 @@ try:
 except SystemExit as exc:
     assert exc.code == 2 and "4chan" in err_pb.getvalue(), (exc.code, err_pb.getvalue())
 
+# F) retired flags die in argparse outright — v0.50's unsub split took --remove/--dry-run off BOTH
+#    providers' subs leaves (canonical AND hidden-legacy spellings alike); zero work runs either way.
+for argv_dead in (["telegram", "subs", "--config", "drycfg.toml", "--remove", "x"],
+                  ["telegram", "subscriptions", "--config", "drycfg.toml", "--dry-run"],
+                  ["board", "subs", "--config", "drycfg.toml", "--remove", "x"],
+                  ["board", "subscriptions", "--config", "drycfg.toml", "--dry-run"]):
+    err_dead = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_dead):
+            cli_mod.main(argv_dead)
+        raise AssertionError(f"retired subs flag must die in argparse: {argv_dead}")
+    except SystemExit as exc:
+        assert exc.code == 2, (exc.code, err_dead.getvalue())
+
 print("PASS CLI ergonomics: bare invocations print namespace help (rc 0) while invalid choices stay rc 2;"
       " --config accepted top-level with leaf precedence and documented discovery order; --dry-run previews"
-      " both removal surfaces atomically ('Would remove' lines, kind-aware watch identities, storage untouched);"
+      " both unsub leaves atomically ('Would remove' lines, kind-aware watch identities, storage untouched);"
+      " retired `subs --remove/--dry-run` flags die in argparse outright on both providers;"
       " board -p/--provider is namespace-validated — explicit 2ch byte-identical to the default, unregistered sources rc 2;"
       " top-level help carries the env-var reference (every TGDIGEST_* override rendered from one table) with a"
       " source-scanning drift guard keeping future vars honest")
