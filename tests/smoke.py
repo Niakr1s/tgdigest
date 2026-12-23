@@ -3532,10 +3532,122 @@ print("PASS telegram filters (v0.52): renamed from topics — old name dies in a
       " ', channel FILTERED'); empty/EOF listing-only rc 0, garbage rc-2 zero-write for topics AND entity;"
       " read-time hiding confirmed on a freshly toggled row")
 
+# --------------------------------------------------- telegram filters bare (v0.53) ----
+# Bare `telegram filters` (NO -c): the all-channels top-level toggle — pure DB listing token-sorted like
+# subs ([pos] · [x]/[ ] · token «title» · N post(s)), positions/ranges flip channels.disabled atomically,
+# `@` is rejected pointing at -c, garbage rc-2 zero-write. Own scratch config + store throughout so every
+# listing position is deterministic; bare mode never creates a client (no network by construction).
+fb_p = Path("filters_cli.db")
+Path("filtcfg.toml").write_text("""\
+[paths]
+db = "filters_cli.db"
+session = "filters_cli.session"
+out_dir = "filters_out"
+credentials = "filters_creds.toml"    # absent — never touched; bare filters is pure DB anyway
+""")
+
+fb_store = Store(fb_p)
+# token-sorted listing order: alpha(1) / mid(2, pre-filtered) / zed(3); titles exercise the ellipsis cell
+fb_store.add_channel(9001, None, "Alpha Channel")
+fb_store.set_channel_alias(9001, "alpha")
+fb_store.insert_posts(9001, [(1, "2026-12-15T10:00:00+00:00", "one"), (2, "2026-12-15T11:00:00+00:00", "two")])
+fb_store.add_channel(9002, None, "Mid Channel")
+fb_store.set_channel_alias(9002, "mid")
+fb_store.insert_posts(9002, [(3, "2026-12-15T12:00:00+00:00", "three")])
+fb_store.set_channel_disabled(9002, True)      # one pre-filtered row to prove [ ] markers + header count
+fb_store.add_channel(9003, None, "")           # titleless row — the «…» cell must simply not appear
+fb_store.set_channel_alias(9003, "zed")
+
+def run_fb_filters(answer: str | None):
+    """Run bare `telegram filters` (no -c) against the scratch store; returns (rc, out, err)."""
+    _stdin_responses[:] = [] if answer is None else [answer]
+    _stdin_prompts.clear()
+    builtins.input = _fake_input          # the v0.52 section's finally restored the real input — reinstall here
+    out_f, err_f = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_f), contextlib.redirect_stderr(err_f):
+        rc = cli_mod.main(["telegram", "filters", "--config", "filtcfg.toml"])
+    builtins.input = _real_input
+    return rc, out_f.getvalue(), err_f.getvalue()
+
+# listing pins: token order regardless of tg_id insertion, [x]/[ ] markers, post counts, titleless row,
+# header narrates the filtered count; prompts recorded (input() writes at C level, never stdout)
+rc_fl, out_fl, _ = run_fb_filters("")
+assert rc_fl == 0 and "3 total, 1 FILTERED" in out_fl, out_fl
+assert "[1] · [x] · alpha · «Alpha Channel» · 2 post(s)" in out_fl, out_fl
+assert "[2] · [ ] · mid · «Mid Channel» · 1 post(s)" in out_fl, out_fl
+assert "[3] · [x] · zed · 0 post(s)" in out_fl and "«" not in out_fl.split("zed")[1].split("\n")[0], \
+    f"titleless row gets no «…» cell: {out_fl}"
+assert "Positions (1,3) or ranges (2..4) toggle channel filters; Enter changes nothing:" \
+    in _stdin_prompts[-1], _stdin_prompts
+
+def fb_flag(tg):
+    return fb_store.conn.execute("SELECT disabled FROM channels WHERE tg_id=?", (tg,)).fetchone()[0]
+
+# position toggle flips ONE entity and is instantly reversible — report line worded from the PRE-flip state
+rc_f1, out_f1, _ = run_fb_filters("3")
+assert rc_f1 == 0 and "zed — filtered" in out_f1 and "Toggled 1 channel(s)" in out_f1 \
+    and "FILTERED channels are skipped entirely by default-all summarize" in out_f1, out_f1
+assert fb_flag(9003) == 1
+rc_f2, out_f2, _ = run_fb_filters("3")
+assert rc_f2 == 0 and "zed — visible" in out_f2 and fb_flag(9003) == 0, (out_f2, fb_flag(9003))
+
+# range toggle flips several at once; the PRE-filtered row comes back enabled in the same pass
+rc_f3, out_f3, _ = run_fb_filters("1..2")
+assert rc_f3 == 0 and "alpha «Alpha Channel» — filtered" in out_f3 \
+    and "mid «Mid Channel» — visible" in out_f3 \
+    and "Toggled 2 channel(s)" in out_f3, out_f3
+assert fb_flag(9001) == 1 and fb_flag(9002) == 0
+
+# `@` is rejected here pointing at -c — rc-2 BEFORE any write, every flag exactly as it was
+rc_fa, _, err_fa = run_fb_filters("@")
+assert rc_fa == 2 and "-c" in err_fa and fb_flag(9001) == 1 and fb_flag(9003) == 0, (rc_fa, err_fa.getvalue())
+
+# garbage answers are clean rc-2 with ZERO residue — positions AND the existing flags untouched
+for bad in ("x", "4", "0", "2..1"):
+    rc_fg, _, err_fg = run_fb_filters(bad)
+    assert rc_fg == 2 and fb_flag(9001) == 1 and fb_flag(9002) == 0 and fb_flag(9003) == 0, \
+        (bad, rc_fg, err_fg.getvalue())
+
+# empty input and EOF are listing-only: rc 0, honest no-change note, zero state movement
+rc_fe, out_fe, _ = run_fb_filters("")
+assert rc_fe == 0 and "No change" in out_fe and fb_flag(9001) == 1, (rc_fe, out_fe)
+rc_ff, out_ff, _ = run_fb_filters(None)   # exhausted stdin ⇒ EOFError
+assert rc_ff == 0 and "No change" in out_ff and fb_flag(9001) == 1, (rc_ff, out_ff)
+
+# state after every pin above: alpha FILTERED (from 1..2), mid and zed visible — subs must reflect the same flags
+assert fb_flag(9001) == 1 and fb_flag(9002) == 0 and fb_flag(9003) == 0
+out_fs = io.StringIO()
+with contextlib.redirect_stdout(out_fs):
+    rc_fs = cli_mod.main(["telegram", "subs", "--config", "filtcfg.toml"])
+assert rc_fs == 0 and "[ ] alpha" in out_fs.getvalue() \
+    and "[x] mid" in out_fs.getvalue() and "[x] zed" in out_fs.getvalue(), out_fs.getvalue()
+
+# empty store: honest note naming sub, rc 0 — the prompt is never even reached (empty listing returns first)
+Path("filtempty.toml").write_text("""\
+[paths]
+db = "filters_empty.db"
+session = "filters_empty.session"
+out_dir = "filters_out"
+credentials = "filters_creds.toml"    # absent — pure-DB command never reads it
+""")
+_stdin_responses[:] = []
+_prompts_before = len(_stdin_prompts)
+out_fz, err_fz = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_fz), contextlib.redirect_stderr(err_fz):
+    rc_fz = cli_mod.main(["telegram", "filters", "--config", "filtempty.toml"])
+assert rc_fz == 0 and "No subscriptions stored yet" in out_fz.getvalue() \
+    and "tgdigest telegram sub" in out_fz.getvalue(), \
+    (rc_fz, out_fz.getvalue(), err_fz.getvalue())
+assert len(_stdin_prompts) == _prompts_before, "an empty store must never reach the prompt"
+
+print("PASS telegram filters bare (v0.53): all-channels top-level toggle — token-sorted listing like subs"
+      " with [x]/[ ] markers + post counts (titleless rows get no «…» cell), header narrates the filtered"
+      " count; position/range toggles flip channels.disabled atomically and reversibly with PRE-flip report"
+      " lines + rule-16 narration, `@` rejected rc-2 pointing at -c, garbage rc-2 zero-write for every flag,"
+      " empty/EOF listing-only rc 0, empty store honest note without reaching the prompt, subs reflects the"
+      " same flags topics-style")
+
 # --------------------------------------------------- 2ch board storage ----
-# Parallel provider tables (board_channels + board_posts + board_threads lifecycle registry), pure-DB —
-# the api2ch fetch layer lands on top in a later commit. Isolated scratch DBs keep every count exact,
-# like the alias-fill section.
 board_p = Path("boards_store.db")
 sb = Store(board_p)
 

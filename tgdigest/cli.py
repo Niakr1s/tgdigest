@@ -252,15 +252,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
     filtmg = tg_sub.add_parser(
         "filters", parents=[cfg],
-        help="manage one stored channel's visibility filters interactively (v0.52, renamed from `topics`): "
-             "the whole channel (@) plus — on forum groups — every topic with its [x] enabled / [ ] disabled "
-             "state and post count; type the entries to TOGGLE (each flips instantly, no confirmation). "
-             "Everything stays stored, so flipping back is lossless",
+        help="manage visibility filters interactively (v0.52, renamed from `topics`; v0.53 bare form): "
+             "with -c SPEC one channel — the whole channel (@) plus its topics; with NO -c every stored "
+             "channel as a numbered row toggled by position/range (pure DB, no network). Each entry "
+             "flips instantly [x] visible / [ ] filtered, no confirmation — everything stays stored, so "
+             "flipping back is lossless",
     )
     filtmg.add_argument(
-        "-c", "--channel", metavar="SPEC", dest="chan_spec", required=True,
-        help="channel to manage — numeric id, stored alias, @username or t.me link (whole channel "
-             "only; CHANNEL/TOPIC_ID composites are refused)",
+        "-c", "--channel", metavar="SPEC", dest="chan_spec", default=None,
+        help="one channel to manage — numeric id, stored alias, @username or t.me link (whole channel "
+             "only; CHANNEL/TOPIC_ID composites are refused); OMIT for the bare all-channels toggle",
     )
 
     view = tg_sub.add_parser(
@@ -702,13 +703,16 @@ def _prompt_alias(what: str, check: Callable[[str], None], *, adopt_username: st
 _DISABLE_RANGE_RE = re.compile(r"(\d+)\.\.(\d+)")
 
 
-def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int) -> tuple[set[int], bool]:
-    """Parse a filters-list answer into (topic ids to toggle, channel flip) — the `filters` command's
-    private grammar since v0.52. The user types LIST POSITIONS, not topic ids; accepted forms are
-    positions and inclusive `a..b` ranges mixed with commas/spaces ("1,3 5..7"), plus a literal `@`
-    token that flips the whole channel's visibility filter (repeats collapse to one flip). Garbage
-    (non-numeric token other than @, out-of-range position, reversed range) is a clean ConfigError —
-    callers run this BEFORE any write, so rc-2 leaves zero residue: neither topics nor entity move."""
+def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int, *,
+                            allow_entity: bool = True) -> tuple[set[int], bool]:
+    """Parse a filters-list answer into (ids to toggle, entity flip) — the `filters` command's private
+    grammar since v0.52. The user types LIST POSITIONS; accepted forms are positions and inclusive
+    `a..b` ranges mixed with commas/spaces ("1,3 5..7"), plus — on a single-channel listing only
+    (`allow_entity=True`) — a literal `@` token that flips the channel's visibility filter (repeats
+    collapse to one flip). The bare all-channels listing passes `allow_entity=False`: there is no single
+    entity for `@` to name, so it is garbage there pointing at `-c <spec>`. Garbage otherwise (unknown
+    token, out-of-range position, reversed range) is a clean ConfigError — callers run this BEFORE any
+    write, so rc-2 leaves zero residue: neither topics nor entities move."""
     picked: set[int] = set()
     channel_flip = False
     for token in re.split(r"[,\s]+", raw):
@@ -723,12 +727,17 @@ def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int) -> t
         elif token.isdigit():
             positions = [int(token)]
         elif token == "@":
+            if not allow_entity:
+                raise ConfigError(
+                    "`@` flips ONE channel's filter — pick it with `tgdigest telegram filters -c <spec>` "
+                    "(this listing toggles whole channels by position)"
+                )
             channel_flip = True
             continue
         else:
-            raise ConfigError(
-                f"cannot read {token!r} as an entry — positions like 1,3 / ranges like 2..4 / @ for the whole channel"
-            )
+            hint = ("positions like 1,3 / ranges like 2..4 / @ for the whole channel" if allow_entity
+                    else "positions like 1,3 or ranges like 2..4")
+            raise ConfigError(f"cannot read {token!r} as an entry — {hint}")
         for pos in positions:
             if pos < 1 or pos > total:
                 bound = "no topics to toggle" if total == 0 else f"1–{total}"
@@ -737,9 +746,81 @@ def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int) -> t
     return picked, channel_flip
 
 
-def _cmd_filters(settings: Settings, store: Store, chan_spec: str) -> int:
+def _cmd_filters_all(store: Store) -> int:
+    """Bare `telegram filters` (no -c): the top-level visibility toggle over EVERY stored channel (v0.53).
+
+    Pure DB like `subs` — zero network by construction, no topics anywhere: one row per stored channel
+    token-sorted exactly like `subs` lists them (`[pos] · [x]/[ ] · <token> «title» · N post(s)`), then a
+    single prompt for the positions/ranges to flip. Each named channel XOR-flips its entity filter and is
+    reported from the PRE-flip state; everything validates BEFORE any write, so garbage moves nothing
+    (rc-2 zero residue). `@` is rejected here pointing at `-c <spec>` — there is no single entity for it
+    to name in a multi-channel listing. Empty input/EOF just lists (rc 0); an empty store prints the
+    honest note and stops."""
+    entries = []
+    for r in store.list_channels():
+        entries.append({
+            "token": _tg_token(r),
+            "title": str(r["title"]) if r["title"] else "",
+            "posts": int(r["post_count"]),
+            "disabled": bool(int(r["disabled"])),
+            "tg": int(r["tg_id"]),
+        })
+    entries.sort(key=lambda e: str(e["token"]).lower())   # same order `subs` lists them
+
+    if not entries:
+        print("No subscriptions stored yet. Add one with e.g.:  tgdigest telegram sub -c @username -a <alias>")
+        return 0
+
+    n_filtered = sum(1 for e in entries if e["disabled"])
+    head = f"Stored channels — {len(entries)} total, {n_filtered} FILTERED" if n_filtered else \
+           f"Stored channels — {len(entries)} total, none filtered"
+    print(f"{head}:", flush=True)
+    for pos, e in enumerate(entries, 1):
+        mark = "[ ]" if e["disabled"] else "[x]"
+        bits = [f"[{pos}]", mark, str(e["token"])]
+        if e["title"]:
+            bits.append(f"«{_ellipsis(e['title'])}»")
+        bits.append(f"{e['posts']} post(s)")
+        print("  " + " · ".join(bits), flush=True)
+
+    try:
+        raw = input("Positions (1,3) or ranges (2..4) toggle channel filters; Enter changes nothing: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("No change — nothing toggled.")
+        return 0
+    if not raw:
+        print("No change — nothing toggled.")
+        return 0
+
+    n_by_pos = {pos: e["tg"] for pos, e in enumerate(entries, 1)}
+    picked, _ = _parse_filter_selection(raw, n_by_pos, len(entries), allow_entity=False)
+    if not picked:                       # e.g. only `@`-less whitespace reached here — defensive
+        print("No change — nothing toggled.")
+        return 0
+
+    by_tg = {e["tg"]: e for e in entries}   # PRE-flip states drive the report wording, as everywhere else
+    newly_filtered: list[int] = []
+    for tg in sorted(picked):
+        e = by_tg[tg]
+        store.set_channel_disabled(tg, not e["disabled"])   # XOR flip — instantly reversible
+        state = "filtered" if not e["disabled"] else "visible"
+        name = str(e["token"]) + (f" «{_ellipsis(e['title'])}»" if e["title"] else "")
+        print(f"  {name} — {state}", flush=True)
+        if not e["disabled"]:
+            newly_filtered.append(tg)
+
+    print(f"Toggled {len(picked)} channel(s).", flush=True)
+    if newly_filtered:
+        print("FILTERED channels are skipped entirely by default-all summarize until re-enabled — "
+              "stored content never changes either way.")
+    return 0
+
+
+def _cmd_filters(settings: Settings, store: Store, chan_spec: str | None) -> int:
     """Interactive visibility-filter management for ONE stored channel (v0.52's `telegram filters`,
-    renamed from v0.49's `topics` — the old name dies in argparse outright).
+    renamed from v0.49's `topics` — the old name dies in argparse outright). With NO `-c` (v0.53) it
+    becomes the top-level all-channels toggle instead (`_cmd_filters_all`) — no spec here, that path is
+    a pure-DB listing with position/range flips and never touches the network.
 
     Lists the whole channel first as an [@] row (entity filter state + total stored posts), then — on
     forum groups — every live topic with its [x]/[ ] state and post count, then prompts for the entries
@@ -754,6 +835,9 @@ def _cmd_filters(settings: Settings, store: Store, chan_spec: str) -> int:
     hidden from whole-channel view/summarize surfaces only while flagged, so flipping back is lossless.
     Specs are whole-channel only (numeric id, stored alias, @username or t.me link); a `/TOPIC_ID`
     composite is refused rc-2 naming `view`. Unknown channels need subscribing first."""
+    if chan_spec is None:                          # v0.53: bare invocation = the all-channels toggle
+        return _cmd_filters_all(store)
+
     from .fetch import cache_forum_topics, resolve_channel, start_client
 
     chan_part, tslot = parse_channel_topic(chan_spec)   # garbage slots raise ConfigError (exit 2)
