@@ -455,12 +455,31 @@ def _build_parser() -> argparse.ArgumentParser:
         # The `channels` name stays RESERVED for future single-thread subscription work — it is
         # deliberately not registered here, so `board channels` dies in argparse (exit 2).
         "subs", parents=[cfg],
-        help="list subscriptions with post counts, freshness and the threads under each; "
-             "removal lives in `board unsub`",
+        help="list subscriptions with post counts, freshness and the threads under each; removal lives "
+             "in `board unsub`. With -e the SAME listing becomes editable: type positions/ranges to "
+             "toggle subscriptions (no target) or one's whole entity (@) plus its threads (-m/-s). "
+             "Each entry flips instantly, no confirmation — everything stays stored and keeps syncing",
     )
     bus.add_argument(
         "--all", action="store_true", dest="show_all",
-        help="include inactive (frozen) threads in the listing — default shows active ones only",
+        help="include inactive (frozen) threads in the listing — default shows active ones only "
+             "(meaningless with -e: edit mode always lists every known thread, frozen marked [inactive])",
+    )
+    bus.add_argument(
+        "-e", "--edit", action="store_true", dest="edit",
+        help="interactive visibility-filter mode (v0.56: the board twin of `telegram subs -e`) — the "
+             "listing gains position numbers and a single prompt toggles what it names; plain `subs` "
+             "stays read-only and byte-identical",
+    )
+    bus.add_argument(
+        "-m", "--multi", action="append", dest="multis", metavar="SERIES-ALIAS",
+        help="with -e: ONE thread series to manage — its stored alias (see `board subs`), listed with "
+             "the entity [@] row plus every known thread. Requires -e; give exactly one of -m/-s",
+    )
+    bus.add_argument(
+        "-s", "--single", action="append", dest="singles", metavar="WATCH",
+        help="with -e: ONE watch to manage — stored watch alias, 2ch URL or BOARD/THREAD-NUM (entity "
+             "filter only; watches have no per-thread toggles). Requires -e; give exactly one of -m/-s",
     )
 
     bunsub = bd_sub.add_parser(
@@ -705,15 +724,21 @@ _DISABLE_RANGE_RE = re.compile(r"(\d+)\.\.(\d+)")
 
 
 def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int, *,
-                            allow_entity: bool = True) -> tuple[set[int], bool]:
+                            allow_entity: bool = True, entity_error: str | None = None,
+                            noun: str = "topics", entity_word: str = "channel") -> tuple[set[int], bool]:
     """Parse a toggle-list answer into (ids to toggle, entity flip) — `subs -e`'s private grammar since
-    v0.52. The user types LIST POSITIONS; accepted forms are positions and inclusive
-    `a..b` ranges mixed with commas/spaces ("1,3 5..7"), plus — on a single-channel listing only
-    (`allow_entity=True`) — a literal `@` token that flips the channel's visibility filter (repeats
-    collapse to one flip). The bare all-channels listing passes `allow_entity=False`: there is no single
-    entity for `@` to name, so it is garbage there pointing at `-c <spec>`. Garbage otherwise (unknown
-    token, out-of-range position, reversed range) is a clean ConfigError — callers run this BEFORE any
-    write, so rc-2 leaves zero residue: neither topics nor entities move."""
+    v0.52, board-reused verbatim by `board subs -e` since v0.56. The user types LIST POSITIONS; accepted
+    forms are positions and inclusive `a..b` ranges mixed with commas/spaces ("1,3 5..7"), plus — on a
+    single-entity listing only (`allow_entity=True`) — a literal `@` token that flips the entity's
+    visibility filter (repeats collapse to one flip). The bare all-entities listing passes
+    `allow_entity=False`: there is no single entity for `@` to name, so it is garbage there pointing at
+    the single-entity flags. Garbage otherwise (unknown token, out-of-range position, reversed range) is
+    a clean ConfigError — callers run this BEFORE any write, so rc-2 leaves zero residue: neither
+    sub-entries nor entities move. The three optional keywords carry provider-specific wording with the
+    TELEGRAM defaults kept byte-identical (`entity_error` replaces the whole `@` rejection message;
+    `noun` names the toggled entries in an empty-listing bound — "topics" there, "threads" on boards;
+    `entity_word` appears in the garbage-token hint) so both providers share one grammar without either
+    surface reading the other's vocabulary."""
     picked: set[int] = set()
     channel_flip = False
     for token in re.split(r"[,\s]+", raw):
@@ -729,19 +754,19 @@ def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int, *,
             positions = [int(token)]
         elif token == "@":
             if not allow_entity:
-                raise ConfigError(
+                raise ConfigError(entity_error or (
                     "`@` flips ONE channel's filter — pick it with `tgdigest telegram subs -e -c <spec>` "
                     "(this listing toggles whole channels by position)"
-                )
+                ))
             channel_flip = True
             continue
         else:
-            hint = ("positions like 1,3 / ranges like 2..4 / @ for the whole channel" if allow_entity
+            hint = (f"positions like 1,3 / ranges like 2..4 / @ for the whole {entity_word}" if allow_entity
                     else "positions like 1,3 or ranges like 2..4")
             raise ConfigError(f"cannot read {token!r} as an entry — {hint}")
         for pos in positions:
             if pos < 1 or pos > total:
-                bound = "no topics to toggle" if total == 0 else f"1–{total}"
+                bound = f"no {noun} to toggle" if total == 0 else f"1–{total}"
                 raise ConfigError(f"position {pos} is out of range — {bound}")
             picked.add(n_by_pos[pos])
     return picked, channel_flip
@@ -1889,6 +1914,221 @@ def _cmd_board_subscriptions(settings: Settings, show_all: bool = False) -> int:
     return 0
 
 
+_BOARD_ENTITY_ERROR_BARE = (
+    "`@` flips ONE subscription's filter — pick it with `tgdigest board subs -e -m <series alias>` or "
+    "`-s <watch spec>` (this listing toggles subscriptions by position)"
+)
+
+
+def _cmd_board_subs_edit(store: Store, spec: str | None, *, kind: str) -> int:
+    """`board subs -e`: the board counterpart of telegram's `subs -e` visibility-toggle surface (v0.56).
+
+    Kind-addressed like every other board target surface: `-m SERIES-ALIAS` resolves through
+    `_resolve_series_target`, `-s WATCH` through `_resolve_watch_target` — wrong-kind inputs raise strict
+    ConfigErrors naming the right flag in BOTH directions before any output, garbage pair/URL syntax
+    propagates from the parsers (exit 2), unknown specs rc-2 with subscribe hints. NO spec at all is the
+    bare all-subscriptions toggle (`_board_subs_toggle_all`, pure DB). The single-subscription surface
+    flips `board_channels.disabled` / `board_threads.disabled` instantly and reversibly — toggling never
+    touches stored posts, and COLLECTION never consults any flag (v0.55's rule-16 contract): filtered subs
+    still sync/catch up on every run, only their digests skip."""
+    if spec is None:
+        return _board_subs_toggle_all(store)
+    resolver = _resolve_series_target if kind == "series" else _resolve_watch_target
+    row = resolver(store, spec)   # wrong-kind/guidance ConfigErrors propagate (exit 2 before any work)
+    if row is None:
+        raise ConfigError(
+            f"{str(spec).strip()!r} is not a stored board {'series' if kind == 'series' else 'watch'} — "
+            "`board subs -e` manages stored subscriptions only; subscribe one with "
+            "`tgdigest board sub -m BOARD/SUBJECT-FILTER -a <alias>` (series) or "
+            "`-s 2ch thread URL / BOARD/THREAD-NUM -a <alias>` (watch)"
+        )
+    return _board_subs_toggle_one(store, row)
+
+
+def _board_subs_toggle_all(store: Store) -> int:
+    """Bare `board subs -e` (no target): the top-level visibility toggle over EVERY stored subscription —
+    the board twin of telegram's bare `-e` form.
+
+    Pure DB like `subs` — zero network by construction: one row per stored subscription in the SAME order
+    the plain listing prints (`list_board_channels`'s alias order), `[pos] · [x]/[ ] · <alias> (<spec cell>)
+    · N post(s)`, then a single prompt for positions/ranges to flip. Each named sub XOR-flips its entity
+    filter and is reported from the PRE-flip state; everything validates BEFORE any write, so garbage moves
+    nothing (rc-2 zero residue). `@` is rejected here pointing at -m/-s — no single subscription exists in
+    a multi-row listing. Empty input/EOF just lists (rc 0); an empty store prints the honest note and stops."""
+    entries = [{
+        "alias": str(r["alias"]),
+        "spec": _board_spec_cell(r),
+        "posts": int(r["post_count"]),
+        "disabled": bool(int(r["disabled"])),
+        "cid": int(r["id"]),
+    } for r in store.list_board_channels()]
+
+    if not entries:
+        print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board sub -m 's/GNULinux thread' -a <alias>")
+        return 0
+
+    n_filtered = sum(1 for e in entries if e["disabled"])
+    head = f"Stored subscriptions — {len(entries)} total, {n_filtered} FILTERED" if n_filtered else \
+           f"Stored subscriptions — {len(entries)} total, none filtered"
+    print(f"{head}:", flush=True)
+    for pos, e in enumerate(entries, 1):
+        mark = "[ ]" if e["disabled"] else "[x]"
+        print(f"  [{pos}] · {mark} · {e['alias']} ({e['spec']}) · {e['posts']} post(s)", flush=True)
+
+    try:
+        raw = input("Positions (1,3) or ranges (2..4) toggle subscription filters; Enter changes nothing: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("No change — nothing toggled.")
+        return 0
+    if not raw:
+        print("No change — nothing toggled.")
+        return 0
+
+    n_by_pos = {pos: e["cid"] for pos, e in enumerate(entries, 1)}
+    picked, _ = _parse_filter_selection(
+        raw, n_by_pos, len(entries), allow_entity=False, entity_error=_BOARD_ENTITY_ERROR_BARE)
+    if not picked:                       # e.g. only `@`-less whitespace reached here — defensive
+        print("No change — nothing toggled.")
+        return 0
+
+    by_cid = {e["cid"]: e for e in entries}   # PRE-flip states drive the report wording, as everywhere else
+    newly_filtered: list[int] = []
+    for cid in sorted(picked):
+        e = by_cid[cid]
+        store.set_board_channel_disabled(cid, not e["disabled"])   # XOR flip — instantly reversible
+        state = "filtered" if not e["disabled"] else "visible"
+        print(f"  {e['alias']} ({e['spec']}) — {state}", flush=True)
+        if not e["disabled"]:
+            newly_filtered.append(cid)
+
+    print(f"Toggled {len(picked)} subscription(s).", flush=True)
+    if newly_filtered:
+        print("FILTERED subscriptions still sync like any other; default-all summarize skips their "
+              "digests until re-enabled — stored content never changes either way.")
+    return 0
+
+
+def _board_subs_toggle_one(store: Store, row) -> int:
+    """One subscription's `board subs -e` toggle surface — the board twin of telegram's `-e -c SPEC`.
+
+    SERIES: leading [@] entity row (state + total posts), then every known thread — cached lifecycle rows
+    UNION distinct post-stamped nums, pure DB and ascending by thread number (deterministic position
+    identity; the plain listing orders threads by OP time instead, and telegram's edit mode diverges from
+    its own listing order the same way) as `[pos] · [x]/[ ] · #num «subject» [inactive]? · N post(s)` —
+    frozen threads stay visible and toggleable exactly like telegram keeps closed/vanished topics there.
+    WATCHES manage ENTITY-ONLY (rule 16: their entity flag alone decides — the watched thread never gets a
+    position, digits are honest garbage). Positions/ranges/`@` flip instantly and reversibly; validation
+    runs before ANY write, so garbage leaves threads AND entity untouched. Toggling never touches stored
+    posts and no collection path consults any flag (v0.55): flagged content stays in SQLite and keeps
+    syncing; a post-stamped num with no lifecycle row materializes one on flip via the same derivation as
+    the legacy backfill (empty subject, OP time = MIN(post date)) instead of fabricating "now"."""
+    cid = int(row["id"])
+    is_series = row["thread_num"] is None
+    label = str(row["alias"])
+    cell = _board_spec_cell(row)
+    channel_filtered = bool(int(row["disabled"]))     # the ENTITY filter state — PRE-flip wording below depends on it
+    filtered_note = ", subscription FILTERED" if channel_filtered else ""
+
+    # Post totals come from stored posts directly, never the resolver's row shape (the by-alias/pair
+    # lookups are plain SELECTs without inventory joins) — one pass serves both kinds.
+    all_posts = store.board_posts(cid)
+    total_posts = len(all_posts)
+
+    cached: dict[int, object] = {}
+    counts: dict[int, int] = {}
+    known: list[int] = []
+    if is_series:
+        for t in store.list_board_threads(cid):       # include_inactive defaults True — frozen ones toggle too
+            cached[int(t["thread_num"])] = t
+        for p in all_posts:
+            tn = int(p["thread_num"])
+            counts[tn] = counts.get(tn, 0) + 1
+        known = sorted(set(cached) | set(counts))     # ascending by thread number — stable list positions
+
+    if not is_series:
+        head = f"Watch {label} ({cell}) — no per-thread toggles, entity filter only{filtered_note}:"
+    elif known:
+        head = f"Series {label} ({cell}) — {len(known)} thread(s){filtered_note}:"
+    else:
+        head = f"Series {label} ({cell}) — no tracked threads{filtered_note}:"
+    print(head, flush=True)
+
+    # The entity row leads the list: `@` occupies the numeric-position slot and flips board_channels.disabled.
+    ent_mark = "[ ]" if channel_filtered else "[x]"
+    print(f"  [@] · {ent_mark} · whole subscription · {total_posts} post(s)", flush=True)
+
+    pre_disabled: dict[int, bool] = {}
+    n_by_pos: dict[int, int] = {}
+    for pos, tn in enumerate(known, 1):
+        n_by_pos[pos] = tn
+        t = cached.get(tn)
+        dis = bool(int(t["disabled"])) if t is not None else False   # absence of a lifecycle row = enabled (membership semantics)
+        pre_disabled[tn] = dis
+        mark = "[ ]" if dis else "[x]"
+        bits = [f"[{pos}]", mark, f"#{tn}"]
+        subject = str(t["subject"]).strip() if t is not None else ""
+        if subject:
+            bits.append(_ellipsis(subject))
+        if t is not None and not int(t["active"]):
+            bits.append("[inactive]")
+        bits.append(f"{counts.get(tn, 0)} post(s)")
+        print("  " + " · ".join(bits), flush=True)
+
+    prompt = ("Positions (1,3), ranges (2..4) or @ = whole subscription; Enter changes nothing: " if known
+              else "@ flips this subscription's filter; Enter changes nothing: ")
+    try:
+        raw = input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("No change — nothing toggled.")
+        return 0
+    if not raw:
+        print("No change — nothing toggled.")
+        return 0
+
+    # Everything validates BEFORE any write — garbage leaves threads AND entity exactly as they were.
+    picked, flip_entity = _parse_filter_selection(
+        raw, n_by_pos, len(known), noun="threads", entity_word="subscription")
+    new_filtered = (not channel_filtered) if flip_entity else channel_filtered
+
+    for tn in sorted(picked):
+        if tn not in cached:
+            # Post-stamped-only num with no lifecycle row (hand-edited-DB territory — sync always adopts):
+            # materialize one first so the flip has something to act on. set_board_thread_disabled is a bare
+            # UPDATE and would silently no-op against a missing row.
+            first = store.thread_first_post_date(cid, tn)
+            if not first:   # unreachable by union construction (a post-stamped num always has posts); refuse clean rather than corrupt created_ts
+                raise ConfigError(
+                    f"thread #{tn} has no lifecycle row and no stored-post evidence — cannot toggle it")
+            store.adopt_board_thread(cid, tn, "", first)
+        store.set_board_thread_disabled(cid, tn, not pre_disabled[tn])   # XOR flip — instantly reversible
+    if flip_entity:
+        store.set_board_channel_disabled(cid, new_filtered)
+
+    if flip_entity:
+        state = "filtered" if not channel_filtered else "visible"  # PRE-flip wording, as threads below
+        print(f"  whole subscription — {state}", flush=True)
+    for tn in sorted(picked):
+        state = "enabled" if pre_disabled[tn] else "disabled"   # the report names the NEW state: was dark ⇒ now lit, and vice versa
+        t = cached.get(tn)
+        subject = str(t["subject"]).strip() if t is not None else ""
+        name = f"#{tn}" + (f" «{_ellipsis(subject)}»" if subject else "")
+        print(f"  {name} — {state}", flush=True)
+
+    acted: list[str] = []
+    if picked:
+        acted.append(f"{len(picked)} thread(s)")
+    if flip_entity:
+        acted.append("the subscription filter")
+    print(f"Toggled {' + '.join(acted)}.", flush=True)
+    if flip_entity and new_filtered:
+        print("FILTERED subscriptions still sync like any other; default-all summarize skips their "
+              "digests until re-enabled — stored content never changes either way.")
+    elif picked:
+        print("Filtered threads' posts stay stored and hidden from view/summarize grouping until "
+              "re-enabled — run this command again to flip back.")
+    return 0
+
+
 def _print_board_listing(board_code: str, summaries) -> None:
     """Table rendering for `board list` — one row per listed thread, oldest OP first.
 
@@ -2468,6 +2708,34 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
         return 1 if failures else 0
 
     if cmd == "subs":
+        # v0.56: `-e` folds the board twin of telegram's `subs -e` visibility toggles into this leaf —
+        # kind-addressed targets (-m series alias / -s watch spec, resolvers shared with view/unsub),
+        # exactly-one enforced at runtime (argparse can't do it for two optionals), all guards BEFORE any
+        # work. No target = the bare all-subscriptions toggle (pure DB); no `-e` = the read-only listing.
+        edit = getattr(args, "edit", False)
+        multis = getattr(args, "multis", None) or []
+        singles = getattr(args, "singles", None) or []
+        if not edit and (multis or singles):
+            raise ConfigError(
+                "-m/--multi / -s/--single need --edit — plain `board subs` is a read-only listing"
+            )
+        if edit:
+            if multis and singles:
+                raise ConfigError(
+                    "board subs -e manages ONE subscription — give either -m SERIES-ALIAS or "
+                    "-s WATCH, not both"
+                )
+            for flag_name, vals in (("-m", multis), ("-s", singles)):
+                if len(vals) > 1:
+                    raise ConfigError(
+                        f"{flag_name} was given {len(vals)} times — board subs -e manages ONE "
+                        "subscription; pass exactly one target"
+                    )
+            with Store(settings.paths.db) as store:
+                if not multis and not singles:
+                    return _cmd_board_subs_edit(store, None, kind="series")   # bare all-subscriptions toggle
+                spec = (multis or singles)[0]
+                return _cmd_board_subs_edit(store, str(spec), kind=("series" if multis else "watch"))
         # opens its own Store (like its telegram sibling — pure DB listing, zero network)
         return _cmd_board_subscriptions(settings, show_all=getattr(args, "show_all", False))
 

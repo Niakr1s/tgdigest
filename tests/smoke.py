@@ -3654,6 +3654,223 @@ print("PASS telegram subs -e bare mode (v0.54, was v0.53): all-channels top-leve
       " empty/EOF listing-only rc 0, empty store honest note without reaching the prompt, subs reflects the"
       " same flags topics-style")
 
+# ------------------------------- board subs -e (v0.56) ----
+# The board twin of telegram's edit mode: `board subs [-e] [-m SERIES-ALIAS | -s WATCH]` — bare form
+# toggles every subscription by position, kind-addressed forms manage ONE series' entity+threads or a
+# watch's entity alone. Pure DB throughout (a client-factory tripwire proves it), shared grammar from
+# `telegram subs -e`, validate-before-write atomicity everywhere. Own scratch config + store so listing
+# positions are deterministic; fixture exercises frozen+filtered threads, a post-stamped thread with NO
+# lifecycle row (materializes on flip) and an entity-filtered watch at the end of the run.
+bse_p = Path("boardsubs_ed.db")
+Path("bsedcfg.toml").write_text("""\
+[paths]
+db = "boardsubs_ed.db"
+session = "boardsubs_ed.session"
+out_dir = "boardsubs_out"
+credentials = "bsed_creds.toml"    # absent — subs -e is pure DB by construction; never touched
+""")
+
+bse_store = Store(bse_p)
+cid_a = bse_store.add_board_subscription("s", "GNULinux thread", "a_series")
+bse_store.adopt_board_thread(cid_a, 401, "GNU/Linux discussion", "2026-12-19T00:00:00+00:00")
+bse_store.add_board_posts(cid_a, [
+    (401, 701, "2026-12-19T01:00:00+00:00", "one"),
+    (401, 702, "2026-12-19T02:00:00+00:00", "two"),
+])
+bse_store.adopt_board_thread(cid_a, 402, "Old thread", "2026-12-18T00:00:00+00:00")
+bse_store.add_board_posts(cid_a, [(402, 703, "2026-12-18T05:00:00+00:00", "old body")])
+bse_store.set_board_thread_active(cid_a, 402, False)          # frozen history ...
+bse_store.set_board_thread_disabled(cid_a, 402, True)         # ... AND filtered — the combined-marker case
+# thread 403 is post-stamped only: stored posts know it, no lifecycle row exists yet (hand-edited-DB shape;
+# sync would adopt it — a flip here must materialize one instead of silently no-op'ing)
+bse_store.add_board_posts(cid_a, [(403, 704, "2026-12-21T05:00:00+00:00", "stray one")])
+cid_w = bse_store.add_board_subscription("s", "4242", "m_watch", thread_num=4242)
+bse_store.add_board_posts(cid_w, [(4242, 90, "2026-12-20T10:00:00+00:00", "watch body")])
+
+def run_bs(args_extra, answer: str | None = ""):
+    """Run `board subs` + the given leaf flags against the scratch store; returns (rc, out, err)."""
+    _stdin_responses[:] = [] if answer is None else [answer]
+    _stdin_prompts.clear()
+    builtins.input = _fake_input          # reinstall after earlier sections restored the real input
+    out_b, err_b = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_b), contextlib.redirect_stderr(err_b):
+        rc_b = cli_mod.main(["board", "subs"] + args_extra + ["--config", "bsedcfg.toml"])
+    builtins.input = _real_input
+    return rc_b, out_b.getvalue(), err_b.getvalue()
+
+def bs_flag(alias: str) -> int:
+    return bse_store.board_channel_by_alias(alias)["disabled"]
+
+# ---- guards BEFORE any store work (rc-2s never reach the DB or stdin) ---------------------------
+for argv, needle in ((["board", "subs", "-m", "a_series"], "--edit"),          # -m without -e: plain subs stays read-only
+                     (["board", "subs", "-s", "m_watch"], "--edit"),           # same for -s
+                     (["board", "subs", "-e", "-m", "a_series", "-s", "m_watch"], "both"),
+                     (["board", "subs", "-e", "-m", "a_series", "-m", "m_watch"], "2 times")):
+    err_g = io.StringIO()
+    with contextlib.redirect_stderr(err_g):
+        rc_g = cli_mod.main(argv + ["--config", "bsedcfg.toml"])
+    assert rc_g == 2 and needle in err_g.getvalue(), (argv, rc_g, err_g.getvalue())
+
+# ---- zero-network tripwire: EVERY -e path below runs with a factory that records any touch --------
+from tgdigest import boards as bmod_bse                          # noqa: E402 — mid-suite import like the rest of the harness
+_orig_factory_bse = bmod_bse.create_board_client
+bmod_bse.create_board_client = lambda: _bse_client_touches.append(1)
+_bse_client_touches: list[int] = []
+
+# ---- bare -e listing pins (no target): alias order like the plain listing, positions + markers ----
+rc_bl, out_bl, err_bl = run_bs(["-e"])
+assert rc_bl == 0 and _bse_client_touches == [], (err_bl, _bse_client_touches)
+assert "Stored subscriptions — 2 total, none filtered" in out_bl, out_bl
+assert "[1] · [x] · a_series (s/GNULinux thread [multi]) · 4 post(s)" in out_bl, out_bl
+assert "[2] · [x] · m_watch (s/4242 [single]) · 1 post(s)" in out_bl, out_bl
+assert "Positions (1,3) or ranges (2..4) toggle subscription filters; Enter changes nothing:" \
+    in _stdin_prompts[-1], _stdin_prompts
+
+# position toggle flips ONE entity, reports from the PRE-flip state, and is instantly reversible
+rc_b1, out_b1, _ = run_bs(["-e"], "1")
+assert rc_b1 == 0 and bs_flag("a_series") == 1 \
+    and "a_series (s/GNULinux thread [multi]) — filtered" in out_b1 \
+    and "still sync like any other" in out_b1, out_b1
+rc_b2, out_b2, _ = run_bs(["-e"], "1")
+assert rc_b2 == 0 and bs_flag("a_series") == 0 and "a_series (s/GNULinux thread [multi]) — visible" \
+    in out_b2, out_b2
+
+# leaving the watch filtered lets the header count + plain-listing markers reflect it later
+rc_b3, _, _ = run_bs(["-e"], "2")
+assert rc_b3 == 0 and bs_flag("m_watch") == 1
+rc_b4, out_b4, _ = run_bs(["-e"])
+assert "Stored subscriptions — 2 total, 1 FILTERED" in out_b4 \
+    and "[ ] · m_watch (s/4242 [single])" in out_b4, out_b4
+
+# `@` is rejected here naming the kind-addressed flags — rc-2 BEFORE any write, zero residue
+rc_ba, _, err_ba = run_bs(["-e"], "@")
+assert rc_ba == 2 and "-m" in err_ba and "-s" in err_ba \
+    and bs_flag("a_series") == 0 and bs_flag("m_watch") == 1, (rc_ba, err_ba)
+
+# garbage answers are clean rc-2 with ZERO residue — the watch's filter is untouched by every attempt
+for bad in ("x", "3", "0", "2..1"):
+    rc_bg, _, err_bg = run_bs(["-e"], bad)
+    assert rc_bg == 2 and bs_flag("m_watch") == 1, (bad, rc_bg, err_bg.getvalue())
+
+# empty input and EOF are listing-only: rc 0, honest no-change note, zero state movement
+rc_be, out_be, _ = run_bs(["-e"], "")
+assert rc_be == 0 and "No change" in out_be and bs_flag("m_watch") == 1, (rc_be, out_be)
+rc_bf, out_bf, _ = run_bs(["-e"], None)   # exhausted stdin ⇒ EOFError
+assert rc_bf == 0 and "No change" in out_bf, (rc_bf, out_bf)
+
+# ---- single-series surface: `-e -m a_series` — [@] row + thread union ascending by num ------------
+rc_s0, out_s0, _ = run_bs(["-e", "-m", "a_series"])
+assert rc_s0 == 0 and "Series a_series (s/GNULinux thread [multi]) — 3 thread(s):" in out_s0, out_s0
+assert "[@] · [x] · whole subscription · 4 post(s)" in out_s0, out_s0
+# ascending by THREAD NUMBER (deterministic positions), NOT the listing's OP-time order:
+# 401 cached+active first, then frozen+filtered 402 with BOTH markers, then stamp-only 403 bare-labeled
+assert "[1] · [x] · #401 · GNU/Linux discussion · 2 post(s)" in out_s0, out_s0
+assert "[2] · [ ] · #402 · Old thread · [inactive] · 1 post(s)" in out_s0, out_s0
+assert "[3] · [x] · #403 · 1 post(s)" in out_s0, out_s0     # no lifecycle row ⇒ bare number, no subject cell
+assert "Positions (1,3), ranges (2..4) or @ = whole subscription; Enter changes nothing:" \
+    in _stdin_prompts[-1], _stdin_prompts
+
+# thread toggle on a CACHED frozen+filtered row: flips disabled while active stays 0 (orthogonality pin)
+rc_s1, out_s1, _ = run_bs(["-e", "-m", "a_series"], "2")
+row_402 = bse_store.conn.execute(
+    "SELECT active, disabled FROM board_threads WHERE channel_id=? AND thread_num=402", (cid_a,),
+).fetchone()
+assert rc_s1 == 0 and tuple(row_402) == (0, 0) \
+    and "#402 «Old thread» — enabled" in out_s1 and "Toggled 1 thread(s)" in out_s1, (out_s1, tuple(row_402))
+
+# toggle on the STAMP-ONLY num materializes a lifecycle row: empty subject + OP time = MIN(post date)
+rc_s2, out_s2, _ = run_bs(["-e", "-m", "a_series"], "3")
+row_403 = bse_store.conn.execute(
+    "SELECT subject, created_ts, disabled FROM board_threads WHERE channel_id=? AND thread_num=403", (cid_a,),
+).fetchone()
+assert rc_s2 == 0 and row_403 is not None \
+    and row_403["subject"] == "" and row_403["created_ts"] == "2026-12-21T05:00:00+00:00" \
+    and row_403["disabled"] == 1, (out_s2, dict(row_403) if row_403 else None)
+
+# mixed atomic pass "@,3": entity + thread flip in ONE validated run; both revert independently after
+rc_s3, out_s3, _ = run_bs(["-e", "-m", "a_series"], "@,1")   # 401 flips too (lifecycle row exists)
+assert rc_s3 == 0 and bs_flag("a_series") == 1 \
+    and "Toggled 1 thread(s) + the subscription filter." in out_s3 \
+    and "whole subscription — filtered" in out_s3, out_s3
+row_401 = bse_store.conn.execute(
+    "SELECT disabled FROM board_threads WHERE channel_id=? AND thread_num=401", (cid_a,),
+).fetchone()
+assert row_401["disabled"] == 1
+rc_s4, _, _ = run_bs(["-e", "-m", "a_series"], "@")     # entity back to visible
+rc_s5, _, _ = run_bs(["-e", "-m", "a_series"], "1")     # thread back to enabled
+assert bs_flag("a_series") == 0 \
+    and bse_store.conn.execute(
+        "SELECT disabled FROM board_threads WHERE channel_id=? AND thread_num=401", (cid_a,),
+    ).fetchone()["disabled"] == 0
+
+# `--all` is meaningless with -e but harmless: frozen threads show regardless, rc 0 zero writes
+rc_s6, out_s6, _ = run_bs(["-e", "--all", "-m", "a_series"])
+assert rc_s6 == 0 and "#402 · Old thread · [inactive]" in out_s6, out_s6
+
+# unknown series alias: clean rc-2 with the subscribe hint, zero writes trivially implied
+rc_su, _, err_su = run_bs(["-e", "-m", "nosuchalias"])
+assert rc_su == 2 and "not a stored board series" in err_su and "board sub -m" in err_su, (err_su,)
+
+# ---- wrong-kind resolver pins through the edit surface (shared resolvers, both directions) -------
+rc_wk1, _, err_wk1 = run_bs(["-e", "-s", "a_series"])   # series alias under -s ⇒ names -m
+assert rc_wk1 == 2 and "target it with -m a_series" in err_wk1, (rc_wk1, err_wk1.getvalue())
+rc_wk2, _, err_wk2 = run_bs(["-e", "-m", "m_watch"])    # watch alias under -m ⇒ names -s
+assert rc_wk2 == 2 and "-s" in err_wk2 and "single-thread watch" in err_wk2, (rc_wk2, err_wk2.getvalue())
+
+# ---- watch surface: `-e -s m_watch` — ENTITY-ONLY (rule 16: no per-thread meaning) ----------------
+# the fixture left it filtered at the end of the bare pins, so the head narrates that state
+rc_e0, out_e0, _ = run_bs(["-e", "-s", "m_watch"])
+assert rc_e0 == 0 and "Watch m_watch (s/4242 [single]) — no per-thread toggles, entity filter only," \
+    in out_e0 and ", subscription FILTERED:" in out_e0, out_e0
+assert "[@] · [ ] · whole subscription · 1 post(s)" in out_e0, out_e0
+assert "@ flips this subscription's filter; Enter changes nothing:" in _stdin_prompts[-1], _stdin_prompts
+
+# digits are honest garbage on a watch — rc-2 zero-write (the plain-channel "no topics to toggle" bound)
+rc_e1, _, err_e1 = run_bs(["-e", "-s", "m_watch"], "1")
+assert rc_e1 == 2 and "no threads to toggle" in err_e1 and bs_flag("m_watch") == 1, (err_e1,)
+
+# `@` flips the entity off FILTERED — report + v0.55 collection narration on re-filter paths alike
+rc_e2, out_e2, _ = run_bs(["-e", "-s", "m_watch"], "@")
+assert rc_e2 == 0 and bs_flag("m_watch") == 0 \
+    and "whole subscription — visible" in out_e2 and "Toggled the subscription filter." in out_e2, out_e2
+rc_e3, out_e3, _ = run_bs(["-e", "-s", "m_watch"], "@")   # and back on: narration fires on flips TO filtered
+assert rc_e3 == 0 and bs_flag("m_watch") == 1 \
+    and "whole subscription — filtered" in out_e3 and "still sync like any other" in out_e3, out_e3
+rc_e4, _, _ = run_bs(["-e", "-s", "m_watch"], "@")       # leave it visible for the plain-listing pin below
+
+# ---- the flags reach the read-only listing (plain subs stays byte-shape, markers included) -------
+bmod_bse.create_board_client = _orig_factory_bse          # tripwire off — restore before later sections reuse it
+rc_pl, out_pl, _ = run_bs([], None)                       # plain `board subs`, no -e: stdin never asked
+assert rc_pl == 0 and len(_stdin_prompts) == 0 and "[multi]" in out_pl and "m_watch" in out_pl, out_pl
+
+# empty store: honest note naming board sub, rc 0 — the prompt is never even reached
+Path("bsedempty.toml").write_text("""\
+[paths]
+db = "boardsubs_ed_empty.db"
+session = "boardsubs_ed_empty.session"
+out_dir = "boardsubs_out"
+credentials = "bsed_creds.toml"    # absent — pure-DB command never reads it
+""")
+_stdin_responses[:] = []
+_prompts_before_bse = len(_stdin_prompts)
+out_z, err_z = io.StringIO(), io.StringIO()
+builtins.input = _fake_input
+with contextlib.redirect_stdout(out_z), contextlib.redirect_stderr(err_z):
+    rc_z = cli_mod.main(["board", "subs", "-e", "--config", "bsedempty.toml"])
+builtins.input = _real_input
+assert rc_z == 0 and "No board subscriptions stored yet" in out_z.getvalue() \
+    and "board sub -m" in out_z.getvalue(), (rc_z, out_z.getvalue(), err_z.getvalue())
+assert len(_stdin_prompts) == _prompts_before_bse, "an empty store must never reach the prompt"
+
+print("PASS board subs -e (v0.56): bare all-subscriptions toggle + kind-addressed `-m`/`-s` single-edit"
+      " surfaces — pure DB with a client-factory tripwire, shared grammar (positions/ranges/@), guards rc-2"
+      " before any work (-m/-s need -e; exactly one target; repeats rejected), alias-order bare listing with"
+      " [x]/[ ] markers + header filter count, series edit over the cached∪post-stamped thread union in"
+      " ascending-num order (frozen+filtered combined marker; stamp-only num materializes a lifecycle row on"
+      " flip; mixed `@,pos` atomic pass), watch edit entity-only with digit-garbage bound, wrong-kind pins in"
+      " both directions via the shared resolvers, PRE-flip report wording + v0.55 collection narration,"
+      " garbage rc-2 zero-write everywhere, empty/EOF listing-only rc 0, plain subs untouched + markers")
+
 # --------------------------------------------------- 2ch board storage ----
 board_p = Path("boards_store.db")
 sb = Store(board_p)
