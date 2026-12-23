@@ -266,7 +266,7 @@ async def cache_forum_topics(client, entity, store: Store) -> list | None:
 
     Returns the topic objects, or None when the chat is not a forum (server RPC error).
     Network problems propagate — callers decide whether that is fatal. Shared by fetch-time
-    thread stamping and the `topics` command so both paths cache identically.
+    thread stamping and the `filters` command so both paths cache identically.
     """
     topics = await enumerate_forum_topics(client, entity)
     if topics is None:
@@ -634,7 +634,6 @@ class SubscribeResult:
     new_posts: int = 0
     forum_topics: int = 0       # topics cached during this run's import (0 for non-forums)
     thread_stamped: int = 0     # posts mapped to a topic during this run
-    disabled_topics: int = 0    # topics the user disabled at registration — posts ARE stored (v0.49 store-all); they stay hidden from view/digest until re-enabled
 
 
 def _import_limit(settings: Settings) -> int | None:
@@ -646,8 +645,7 @@ def _import_limit(settings: Settings) -> int | None:
 
 async def subscribe_channel(client, store: Store, settings: Settings, spec: int | str, *,
                             alias: str | None = None,
-                            alias_prompt: Callable[[str | None], str] | None = None,
-                            disable_prompt: Callable[[list], set[int]] | None = None) -> SubscribeResult:
+                            alias_prompt: Callable[[str | None], str] | None = None) -> SubscribeResult:
     """Register a whole-channel subscription and run its first window import.
 
     An explicit `alias` has already been validated by the caller for shape + namespace pool before any
@@ -658,21 +656,15 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     generated on its own. A token equal to the channel's OWN @username stores fine — pool checks
     exclude the entity's own reservations; only another holder collides.
 
-    v0.40 topic scoping happens HERE, at registration time and BEFORE any write: on a forum channel
-    its topics are listed live (raw enumeration — nothing cached yet) and `disable_prompt` decides
-    which ones stay out of scope; the chosen ids are stored as disabled_topics rows next to the
-    enrollment. Since v0.49 those topics' posts ARE imported like everyone else's — the flag is
-    read-time only (view/digest skip them, an explicit target includes them narrated), so toggling
-    state later is lossless and needs no backfill. A garbage answer raises ConfigError before the
-    first write (retryable with zero residue); a listing failure simply skips the prompt — every
-    topic starts enabled and import-time stamping warns honestly if topics still cannot be listed.
-    Non-forum channels skip both.
+    Topic state is NEVER touched here (v0.52): forum groups enroll whole with every topic enabled —
+    enabling/disabling topics and the channel itself lives in `telegram filters` alone, which store-all
+    makes lossless at any later point (nothing about importing depends on the flag).
 
     Storage happens only after the decisions, and ANY import failure rolls the row back to its exact
-    pre-call state (a created row is removed — cascading any disabled-topic rows with it; an existing
-    legacy row gets its previous whole-channel enrollment, alias and disable list restored), keeping
-    `sub` fully retryable — same contract as board series subscribe. ConfigErrors (resolution failures,
-    missing decision inputs) raise before the first write: nothing stored by construction."""
+    pre-call state (a created row is removed; an existing legacy row gets its previous whole-channel
+    enrollment and alias restored), keeping `sub` fully retryable — same contract as board series
+    subscribe. ConfigErrors (resolution failures, missing decision inputs) raise before the first
+    write: nothing stored by construction."""
     entity = await resolve_channel(client, spec)
     tg_id = int(entity.id)
     username = getattr(entity, "username", None)
@@ -691,14 +683,6 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
                 "is legal since v0.41)"
             )
         alias = str(alias_prompt(username))
-    disabled_ids: list[int] = []
-    if disable_prompt is not None and getattr(entity, "forum", False):
-        topics = await enumerate_forum_topics(client, entity)   # raw listing — no cache writes before enrollment
-        if topics:
-            picked = {int(t) for t in (disable_prompt(topics) or ())}
-            known = {int(t.id) for t in topics}
-            disabled_ids = sorted(picked & known)   # unknown ids simply cannot name a real topic
-    prior_disabled = store.disabled_topic_ids(tg_id) if disable_prompt is not None else set()
     assigned_new_alias = False
     try:
         store.add_channel(tg_id, username, title, whole=True)  # metadata upsert (never touches alias/whole of existing rows)
@@ -713,23 +697,22 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
                     "held by another entity; pick a different one"
                 ) from exc
             assigned_new_alias = True
-        store.set_disabled_topics(tg_id, disabled_ids)          # absence of a row means ENABLED (atomic replace)
         limit = _import_limit(settings)
         new, topics_cached, stamped, _senders = await _download_newer(
             client, entity, store, tg_id, min_id=None, limit=limit,
         )
     except Exception:
         # Roll back to the exact pre-call state so a retry starts from scratch (rule-8 window semantics).
+        # Topic/entity filter state is never written here at all (v0.52), so there is nothing to restore.
         if prior_whole is None:
-            store.remove_channel(tg_id)  # row created by this call — cascade-safe (posts/topics/disabled_topics with it)
+            store.remove_channel(tg_id)  # row created by this call — cascade-safe (posts/topics with it)
         else:
             store.set_channel_whole(tg_id, bool(prior_whole))
             if assigned_new_alias:
                 store.set_channel_alias(tg_id, prior_alias)
-            store.set_disabled_topics(tg_id, sorted(prior_disabled))
         raise
     return SubscribeResult(tg_id=tg_id, username=username, title=title, alias=want, new_posts=new,
-                           forum_topics=topics_cached, thread_stamped=stamped, disabled_topics=len(disabled_ids))
+                           forum_topics=topics_cached, thread_stamped=stamped)
 
 
 async def _run_targets(client, store: Store, settings: Settings, tasks, worker, verb: str):

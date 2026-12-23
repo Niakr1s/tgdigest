@@ -520,7 +520,7 @@ def summarize_channel(
     if not rows:
         if excluded:
             print(f"[{scope_label}] {excluded} post(s) in period, all inside disabled topic(s) — "
-                  f"enable them (`tgdigest telegram topics -c <spec>`) to digest them")
+                  f"enable them (`tgdigest telegram filters -c <spec>`) to digest them")
         else:
             print(f"[{scope_label}] no posts in period ({period.description})")
         return None
