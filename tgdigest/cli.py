@@ -233,7 +233,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "sub", parents=[cfg],
         help="register one channel under a user-chosen alias and import its first window. Forum groups "
                "enroll whole — every topic starts enabled; toggle the channel (@) or topics afterwards "
-               "with `telegram filters -c <spec>`. Aliases are user-chosen, never generated; `-a` is "
+               "with `telegram subs -e -c <spec>`. Aliases are user-chosen, never generated; `-a` is "
                "optional on paper — omitting it prompts on stdin (blank adopts the channel's own "
                "@username when it has one). A token equal to ANOTHER entity's username/alias stays "
                "refused. Re-registering an enrolled entity just reports its stored token. First-window "
@@ -248,20 +248,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "-a", "--alias", metavar="ALIAS", dest="alias",
         help="spec token [a-z0-9_], 2–40 chars, unique across the whole telegram namespace — optional "
              "on paper: omitting it prompts on stdin (blank input adopts a channel's own @username)",
-    )
-
-    filtmg = tg_sub.add_parser(
-        "filters", parents=[cfg],
-        help="manage visibility filters interactively (v0.52, renamed from `topics`; v0.53 bare form): "
-             "with -c SPEC one channel — the whole channel (@) plus its topics; with NO -c every stored "
-             "channel as a numbered row toggled by position/range (pure DB, no network). Each entry "
-             "flips instantly [x] visible / [ ] filtered, no confirmation — everything stays stored, so "
-             "flipping back is lossless",
-    )
-    filtmg.add_argument(
-        "-c", "--channel", metavar="SPEC", dest="chan_spec", default=None,
-        help="one channel to manage — numeric id, stored alias, @username or t.me link (whole channel "
-             "only; CHANNEL/TOPIC_ID composites are refused); OMIT for the bare all-channels toggle",
     )
 
     view = tg_sub.add_parser(
@@ -302,8 +288,23 @@ def _build_parser() -> argparse.ArgumentParser:
     tsub = tg_sub.add_parser(
         "subs", parents=[cfg],
         help="list stored subscriptions with post counts and freshness — every channel, with all of "
-             "its forum topics nested underneath marked [x] enabled / [ ] disabled. Pure DB, never "
-             "fetches; removal lives in `telegram unsub`",
+             "its forum topics nested underneath marked [x] enabled / [ ] disabled. Pure DB listing; "
+             "removal lives in `telegram unsub`. With -e the SAME listing becomes editable: type "
+             "positions/ranges to toggle channels (no -c) or one channel's whole entity (@) plus its "
+             "topics (-c SPEC). Each entry flips instantly, no confirmation — everything stays stored, "
+             "so flipping back is lossless",
+    )
+    tsub.add_argument(
+        "-e", "--edit", action="store_true", dest="edit",
+        help="interactive visibility-filter mode (v0.54: the old `telegram filters` leaf folded in here) — "
+             "the listing gains position numbers and a single prompt toggles what it names; plain `subs` "
+             "stays read-only and byte-identical",
+    )
+    tsub.add_argument(
+        "-c", "--channel", metavar="SPEC", dest="chan_spec", default=None,
+        help="with -e: ONE channel to manage — numeric id, stored alias, @username or t.me link (whole "
+             "channel only; CHANNEL/TOPIC_ID composites are refused), listed with every topic under it. "
+             "OMIT for the bare all-channels toggle (pure DB). Requires -e",
     )
 
     tg_unsub = tg_sub.add_parser(
@@ -558,7 +559,7 @@ def _remove_tg_subs(store: Store, specs: list[str], *, dry_run: bool = False) ->
         if tid is not None:
             raise ConfigError(
                 f"topic-level removal ({s}) no longer exists — individually-subscribed topics died with "
-                f"v0.40 (forum topic visibility is managed later by `tgdigest telegram filters`); a plain channel spec "
+                f"v0.40 (forum topic visibility is managed later by `tgdigest telegram subs -e`); a plain channel spec "
                 f"removes the whole channel including all of its topics"
             )
         row = _resolve_row(normalize_channel_spec(chan_part), by_id, by_user, by_alias)
@@ -595,7 +596,7 @@ def _ellipsis(text: str, width: int = 48) -> str:
 
 def _cmd_subscriptions(settings: Settings) -> int:
     """Subscription inventory in the shape of `board subs` — pure DB, never fetches (v0.50: listing-only —
-    removal lives in `telegram unsub`; topic state stays in disabled_topics via the filters leaf).
+    removal lives in `telegram unsub`; topic state stays in disabled_topics via the `-e` edit mode).
 
     One header row per stored channel, alias-sorted; every topic of a forum group nests under it as an
     indented line marked `[x]` enabled / `[ ]` disabled (v0.40 replaced individually-subscribed topics
@@ -705,8 +706,8 @@ _DISABLE_RANGE_RE = re.compile(r"(\d+)\.\.(\d+)")
 
 def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int, *,
                             allow_entity: bool = True) -> tuple[set[int], bool]:
-    """Parse a filters-list answer into (ids to toggle, entity flip) — the `filters` command's private
-    grammar since v0.52. The user types LIST POSITIONS; accepted forms are positions and inclusive
+    """Parse a toggle-list answer into (ids to toggle, entity flip) — `subs -e`'s private grammar since
+    v0.52. The user types LIST POSITIONS; accepted forms are positions and inclusive
     `a..b` ranges mixed with commas/spaces ("1,3 5..7"), plus — on a single-channel listing only
     (`allow_entity=True`) — a literal `@` token that flips the channel's visibility filter (repeats
     collapse to one flip). The bare all-channels listing passes `allow_entity=False`: there is no single
@@ -729,7 +730,7 @@ def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int, *,
         elif token == "@":
             if not allow_entity:
                 raise ConfigError(
-                    "`@` flips ONE channel's filter — pick it with `tgdigest telegram filters -c <spec>` "
+                    "`@` flips ONE channel's filter — pick it with `tgdigest telegram subs -e -c <spec>` "
                     "(this listing toggles whole channels by position)"
                 )
             channel_flip = True
@@ -747,7 +748,8 @@ def _parse_filter_selection(raw: str, n_by_pos: dict[int, int], total: int, *,
 
 
 def _cmd_filters_all(store: Store) -> int:
-    """Bare `telegram filters` (no -c): the top-level visibility toggle over EVERY stored channel (v0.53).
+    """Bare `telegram subs -e` (no -c): the top-level visibility toggle over EVERY stored channel —
+    v0.53's bare filters form, folded into the subs leaf in v0.54.
 
     Pure DB like `subs` — zero network by construction, no topics anywhere: one row per stored channel
     token-sorted exactly like `subs` lists them (`[pos] · [x]/[ ] · <token> «title» · N post(s)`), then a
@@ -817,9 +819,9 @@ def _cmd_filters_all(store: Store) -> int:
 
 
 def _cmd_filters(settings: Settings, store: Store, chan_spec: str | None) -> int:
-    """Interactive visibility-filter management for ONE stored channel (v0.52's `telegram filters`,
-    renamed from v0.49's `topics` — the old name dies in argparse outright). With NO `-c` (v0.53) it
-    becomes the top-level all-channels toggle instead (`_cmd_filters_all`) — no spec here, that path is
+    """Interactive visibility-filter management for ONE stored channel — v0.52's `telegram filters`
+    (renamed from v0.49's `topics`), folded into the subs leaf as `-e -c SPEC` in v0.54; that leaf died
+    in argparse outright. With NO `-c` it becomes the top-level all-channels toggle instead (`_cmd_filters_all`) — no spec here, that path is
     a pure-DB listing with position/range flips and never touches the network.
 
     Lists the whole channel first as an [@] row (entity filter state + total stored posts), then — on
@@ -843,7 +845,7 @@ def _cmd_filters(settings: Settings, store: Store, chan_spec: str | None) -> int
     chan_part, tslot = parse_channel_topic(chan_spec)   # garbage slots raise ConfigError (exit 2)
     if tslot is not None:
         raise ConfigError(
-            "`telegram filters` manages whole channels only — drop the /TOPIC_ID slot "
+            "`telegram subs -e` manages whole channels only — drop the /TOPIC_ID slot "
             "(to look at one topic use `tgdigest telegram view -c <spec>/<topic>`)"
         )
     spec = normalize_channel_spec(chan_part)
@@ -853,7 +855,7 @@ def _cmd_filters(settings: Settings, store: Store, chan_spec: str | None) -> int
     if row is None:
         raise ConfigError(
             f"{str(chan_spec).strip()} is not in the database — subscribe it first with "
-            "`tgdigest telegram sub -c <spec> -a <alias>` (filters manages stored channels only)"
+            "`tgdigest telegram sub -c <spec> -a <alias>` (subs -e manages stored channels only)"
         )
     tg = int(row["tg_id"])
     label = _tg_token(row)
@@ -972,7 +974,7 @@ def _cmd_subscribe(settings: Settings, store: Store, args: argparse.Namespace) -
 
     `-c CHANNEL` is required (argparse enforces it — the whole channel IS the only subscription entity
     since v0.40; topic state is NEVER touched here since v0.52 — every forum topic starts enabled and
-    `telegram filters -c <spec>` toggles channels/topics later). `-a` is
+    `telegram subs -e -c <spec>` toggles channels/topics later). `-a` is
     optional on paper: omitting it prompts on stdin (`_prompt_alias`) before any network work for stored
     rows, and blank input adopts a channel's own @username when it has one (legal since v0.41); nothing
     else is ever generated or derived. Everything the database already knows is validated BEFORE any
@@ -1069,7 +1071,7 @@ def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | s
     first window import run inside fetch.subscribe_channel; ONE decision happens there — right after
     live resolution, where the channel's username is first known: the token via the
     `alias_prompt(username)` callback (blank stdin input adopts that @username since v0.41). Topic state
-    is never consulted or written at subscribe time anymore (v0.52) — `telegram filters` owns it. An
+    is never consulted or written at subscribe time anymore (v0.52) — `telegram subs -e` owns it. An
     import failure has already rolled back to the exact pre-call state there, so it surfaces as ERROR +
     exit 1 while ConfigErrors stay clean rc-2."""
     from .fetch import start_client, subscribe_channel
@@ -1157,7 +1159,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             print(
                 f"warning: topic #{tid} of {_tg_token(row)} is DISABLED — its posts are stored but "
                 f"hidden from whole-channel surfaces; included here because explicitly targeted "
-                f"(toggle state with `tgdigest telegram filters -c <spec>`)",
+                f"(toggle state with `tgdigest telegram subs -e -c <spec>`)",
                 file=sys.stderr,
             )
         targets.setdefault((tg, tid), row)
@@ -1358,7 +1360,7 @@ def _refresh_tasks(store: Store, specs: list[str]) -> tuple[list[tuple[int | str
             print(
                 f"warning: topic #{tslot} of {_tg_token(row)} is DISABLED — its posts are stored "
                 f"regardless (v0.49 store-all), so the anchored catch-up keeps them fresh; whole-channel "
-                f"surfaces stay hidden until it is re-enabled (`tgdigest telegram filters -c <spec>`)",
+                f"surfaces stay hidden until it is re-enabled (`tgdigest telegram subs -e -c <spec>`)",
                 file=sys.stderr,
             )
         task = (live(row), tslot)   # numeric slots pass through unvalidated, as in summarize
@@ -1457,7 +1459,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 print(
                     f"warning: topic #{tslot} of {_tg_token(row)} is DISABLED — its posts are stored "
                     f"(v0.49 store-all) and included here because explicitly targeted; whole-channel "
-                    f"digests keep hiding them until it is re-enabled (`tgdigest telegram filters -c <spec>`)",
+                    f"digests keep hiding them until it is re-enabled (`tgdigest telegram subs -e -c <spec>`)",
                     file=sys.stderr,
                 )
             queue_channel(row, tslot)   # numeric slots pass through unvalidated; None = whole channel
@@ -2310,6 +2312,13 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
     """Dispatch for the telegram namespace — args.command is the leaf name (login/fetch/...)."""
 
     if args.command == "subs":
+        chan_spec = getattr(args, "chan_spec", None)
+        if chan_spec is not None and not getattr(args, "edit", False):
+            raise ConfigError("-c/--channel needs --edit — plain `telegram subs` is a read-only listing")
+        if getattr(args, "edit", False):
+            # v0.54: the old `filters` leaf folded into subs -e (chan_spec None = bare all-channels toggle)
+            with Store(settings.paths.db) as store:
+                return _cmd_filters(settings, store, chan_spec)
         # opens its own Store (like board subs — pure DB listing, zero network)
         return _cmd_subscriptions(settings)
 
@@ -2369,9 +2378,6 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
 
         if args.command == "sub":
             return _cmd_subscribe(settings, store, args)
-
-        if args.command == "filters":
-            return _cmd_filters(settings, store, args.chan_spec)
 
         # summarize (default command path)
         return _run_summarize(settings, store, args)

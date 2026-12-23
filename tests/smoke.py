@@ -1234,17 +1234,23 @@ print("PASS provider namespaces: targeted commands nested under `telegram`; bare
 
 # Removed listing commands are a clean cut too: telegram aliases/channels and board aliases no longer
 # exist — argparse rejects each leaf with usage + exit 2 (no deprecation shims). v0.52 renamed the
-# telegram `topics` manager to `filters` and took the old name down the same path (pinned here as
-# removed; the new leaf is pinned in its own section below); the BARE top-level forms stay rejected like
-# every other targeted command.
-for removed in (("telegram", "aliases"), ("telegram", "channels"), ("telegram", "topics"), ("board", "aliases")):
+# telegram `topics` manager and v0.54 folded the resulting `filters` leaf into `telegram subs -e`,
+# taking BOTH old names down the same path (pinned here as removed; the edit mode is pinned in its own
+# section below); the BARE top-level forms stay rejected like every other targeted command.
+for removed in (("telegram", "aliases"), ("telegram", "channels"), ("telegram", "topics"), ("telegram", "filters"), ("board", "aliases")):
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             cli_mod.main([*removed, "--config", "config.toml"])
         raise AssertionError(f"`{' '.join(removed)}` must be gone after the cleanup")
     except SystemExit as exc:
         assert exc.code == 2, (removed, exc.code)
-print("PASS removed commands: telegram aliases/channels/topics + board aliases exit 2 at argparse")
+print("PASS removed commands: telegram aliases/channels/topics/filters + board aliases exit 2 at argparse")
+
+# v0.54 guard: `-c SPEC` without `-e` is refused before any work — plain subs stays a read-only listing
+err_ge = io.StringIO()
+with contextlib.redirect_stderr(err_ge):
+    rc_ge = cli_mod.main(["telegram", "subs", "--config", "config.toml", "-c", "topman"])
+assert rc_ge == 2 and "--edit" in err_ge.getvalue(), (rc_ge, err_ge.getvalue())
 
 # ---------------------------------------------------------- spec resolution ----
 # Numeric specs are ambiguous in Telethon (a bare int is only ever PeerUser), so resolve probes
@@ -1867,7 +1873,7 @@ try:
         rc = cli_mod.main(["telegram", "update", "--config", "config.toml", "-c", f"@forumgroup/{TB}"])
     bd_txt = err_bd.getvalue()
     assert rc == 0 and ac4.calls == [{"min_id": 302, "limit": None, "reply_to": TB}], (rc, ac4.calls)
-    assert "DISABLED" in bd_txt and "#502" in bd_txt and "telegram filters" in bd_txt, (rc, bd_txt)
+    assert "DISABLED" in bd_txt and "#502" in bd_txt and "telegram subs -e" in bd_txt, (rc, bd_txt)
     store.set_disabled_topics(TG_FORUM, [])   # restore enabled state for the pins below
     fmod.start_client = boom_start            # invalid-spec pins below must stay network-free again
 
@@ -2715,7 +2721,7 @@ with contextlib.redirect_stdout(out_vd), contextlib.redirect_stderr(err_vd):
     rc_vd = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "aliasview/711"])
 vd_txt = out_vd.getvalue() + err_vd.getvalue()
 assert rc_vd == 0 and "beta one" in out_vd.getvalue(), (rc_vd, vd_txt)
-assert "DISABLED" in err_vd.getvalue() and "#711" in err_vd.getvalue() and "telegram filters" in err_vd.getvalue(), \
+assert "DISABLED" in err_vd.getvalue() and "#711" in err_vd.getvalue() and "telegram subs -e" in err_vd.getvalue(), \
     (rc_vd, err_vd.getvalue())
 print("PASS view via aliases: bare channel + numeric composite scoping; alias slots die with v0.40;"
       " whole-channel views hide disabled topics' posts at read time; explicit disabled targets allowed"
@@ -2783,7 +2789,7 @@ with contextlib.redirect_stdout(out_cd), contextlib.redirect_stderr(err_cd):
 cd_out, cd_err = out_cd.getvalue(), err_cd.getvalue()
 cli_digest_d = settings.paths.out_dir / day_label / f"telegram_aliasview_t711_{day_label}.md"
 assert rc_cd == 0 and cli_digest_d.is_file() and "DISABLED" in cd_err and "#711" in cd_err \
-    and "telegram filters" in cd_err, (rc_cd, cd_out, cd_err)
+    and "telegram subs -e" in cd_err, (rc_cd, cd_out, cd_err)
 # non-numeric slot garbage dies in parse — exit 2 before any resolution or refresh (topic aliases are gone)
 out_ce = io.StringIO(); err_ce = io.StringIO()
 with contextlib.redirect_stdout(out_ce), contextlib.redirect_stderr(err_ce):
@@ -3318,15 +3324,16 @@ print("PASS telegram sub: -c argparse-required (no -t anymore), pool/shape valid
       " adopts it lowercased — including stored tokenless rows whose own username reservation never reads as a"
       " collision), optional -a (stdin prompt loops that re-ask on shape/collision problems naming the holder;"
       " EOF degrades to rc-2 with zero writes), v0.52 enrollment asks NOTHING about topics (every forum topic"
-      " starts enabled; toggling lives in `telegram filters` alone), first-window import kwargs,"
+      " starts enabled; toggling lives in `telegram subs -e` alone), first-window import kwargs,"
       " exact rollback on failure (fresh rows cascade away entirely; existing rows restore whole/alias while"
       " topic state stays untouched by construction), zero-network pure-report re-registration, and an adopted"
       " token reachable through BOTH spec forms (bare alias and @username)")
 
-# --------------------------------------------------- telegram filters (v0.52) ----
-# Interactive visibility-filter management on ONE stored channel: the [@] entity row leads (state + total
-# posts), forum topics follow with [x]/[ ] state + post-count, positions/ranges/`@` toggles flip instantly
-# and atomically, garbage answers rc-2 BEFORE any write — plain channels manage entity-only since v0.52.
+# ------------------------------- telegram subs edit mode (v0.54, was filters v0.52) ----
+# `telegram subs -e -c SPEC`: interactive visibility-filter management on ONE stored channel (v0.52's
+# filters leaf folded into subs in v0.54): the [@] entity row leads (state + total posts), forum topics
+# follow with [x]/[ ] state + post-count, positions/ranges/`@` toggles flip instantly and atomically,
+# garbage answers rc-2 BEFORE any write — plain channels manage entity-only since v0.52.
 TG_TM = 6130
 TM_1, TM_2, TM_STRAY = 901, 902, 903     # TM_STRAY is stamp-only: stored posts know it, enumeration does not
 store.add_channel(TG_TM, "topman", "Topic Mgmt")
@@ -3358,7 +3365,7 @@ builtins.input = _fake_input
 
 
 def run_filters(answer: str | None, client, tg: int = TG_TM, spec: str = "topman"):
-    """Run `telegram filters -c <spec>` with one canned stdin answer (None ⇒ EOF); returns (rc, out, err).
+    """Run `telegram subs -e -c <spec>` with one canned stdin answer (None ⇒ EOF); returns (rc, out, err).
     The prompt text itself lands in `_stdin_prompts` (CPython writes input() prompts at the C level, so
     redirect_stdout never sees them) — callers pin wording from there."""
     fmod.resolve_channel = make_fake_entity(tg)
@@ -3371,7 +3378,7 @@ def run_filters(answer: str | None, client, tg: int = TG_TM, spec: str = "topman
     _stdin_prompts.clear()
     out_t, err_t = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out_t), contextlib.redirect_stderr(err_t):
-        rc = cli_mod.main(["telegram", "filters", "--config", "config.toml", "-c", spec])
+        rc = cli_mod.main(["telegram", "subs", "--config", "config.toml", "-e", "-c", spec])
     return rc, out_t.getvalue(), err_t.getvalue()
 
 
@@ -3403,16 +3410,16 @@ try:
     fmod.start_client = tm_boom_start
     err_tc = io.StringIO()
     with contextlib.redirect_stderr(err_tc):
-        rc_tc = cli_mod.main(["telegram", "filters", "--config", "config.toml", "-c", f"topman/{TM_1}"])
-    assert rc_tc == 2 and "whole channels only" in err_tc.getvalue() and "telegram filters" in err_tc.getvalue() \
+        rc_tc = cli_mod.main(["telegram", "subs", "--config", "config.toml", "-e", "-c", f"topman/{TM_1}"])
+    assert rc_tc == 2 and "whole channels only" in err_tc.getvalue() and "subs -e" in err_tc.getvalue() \
         and not tm_boom, (rc_tc, err_tc.getvalue())
 
-    # unknown channel → rc-2 naming subscribe + the new leaf name, still zero network
+    # unknown channel → rc-2 naming subscribe + the edit-mode hint, still zero network
     err_tu = io.StringIO()
     with contextlib.redirect_stderr(err_tu):
-        rc_tu = cli_mod.main(["telegram", "filters", "--config", "config.toml", "-c", "nosuchtopman"])
+        rc_tu = cli_mod.main(["telegram", "subs", "--config", "config.toml", "-e", "-c", "nosuchtopman"])
     assert rc_tu == 2 and "not in the database" in err_tu.getvalue() and "tgdigest telegram sub" in err_tu.getvalue() \
-        and "filters manages stored channels only" in err_tu.getvalue() and not tm_boom, (rc_tu, err_tu.getvalue())
+        and "subs -e manages stored channels only" in err_tu.getvalue() and not tm_boom, (rc_tu, err_tu.getvalue())
 
     # PLAIN channel (enumeration answers RPCError ⇒ not a forum): entity-only management since v0.52 —
     # header + [@] row + @-only prompt, no more clean refusal; '@' flips channels.disabled end-to-end
@@ -3522,9 +3529,9 @@ finally:
     if real_tm_start is not None:
         fmod.start_client = real_tm_start
 
-print("PASS telegram filters (v0.52): renamed from topics — old name dies in argparse (pinned in the removed-"
-      "commands section); grammar units incl. the '@' entity token and every garbage shape; whole-channel-only"
-      " rc-2 before any client + unknown-spec/sub hint naming the new leaf; [@] entity row leads with state +"
+print("PASS telegram subs -e edit mode (v0.54, was `filters` v0.52): both retired names die in argparse "
+      "(pinned in the removed-commands section); grammar units incl. the '@' entity token and every garbage shape; whole-channel-only"
+      " rc-2 before any client + unknown-spec/sub hint naming subs -e; [@] entity row leads with state +"
       " total posts on both surface kinds; PLAIN channels manage entity-only now (no refusal — @ flips"
       " channels.disabled end-to-end with rule-16 narration, digits honest garbage); empty forum groups keep an"
       " honest note + toggleable entity row; [x]/[ ] topic listing incl. stamp-only topics, instant reversible"
@@ -3532,8 +3539,8 @@ print("PASS telegram filters (v0.52): renamed from topics — old name dies in a
       " ', channel FILTERED'); empty/EOF listing-only rc 0, garbage rc-2 zero-write for topics AND entity;"
       " read-time hiding confirmed on a freshly toggled row")
 
-# --------------------------------------------------- telegram filters bare (v0.53) ----
-# Bare `telegram filters` (NO -c): the all-channels top-level toggle — pure DB listing token-sorted like
+# --------------------------- telegram subs -e bare mode (v0.54, was filters-bare v0.53) ----
+# Bare `telegram subs -e` (NO -c): the all-channels top-level toggle — pure DB listing token-sorted like
 # subs ([pos] · [x]/[ ] · token «title» · N post(s)), positions/ranges flip channels.disabled atomically,
 # `@` is rejected pointing at -c, garbage rc-2 zero-write. Own scratch config + store throughout so every
 # listing position is deterministic; bare mode never creates a client (no network by construction).
@@ -3559,13 +3566,13 @@ fb_store.add_channel(9003, None, "")           # titleless row — the «…» c
 fb_store.set_channel_alias(9003, "zed")
 
 def run_fb_filters(answer: str | None):
-    """Run bare `telegram filters` (no -c) against the scratch store; returns (rc, out, err)."""
+    """Run bare `telegram subs -e` (no -c) against the scratch store; returns (rc, out, err)."""
     _stdin_responses[:] = [] if answer is None else [answer]
     _stdin_prompts.clear()
     builtins.input = _fake_input          # the v0.52 section's finally restored the real input — reinstall here
     out_f, err_f = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out_f), contextlib.redirect_stderr(err_f):
-        rc = cli_mod.main(["telegram", "filters", "--config", "filtcfg.toml"])
+        rc = cli_mod.main(["telegram", "subs", "-e", "--config", "filtcfg.toml"])
     builtins.input = _real_input
     return rc, out_f.getvalue(), err_f.getvalue()
 
@@ -3634,13 +3641,13 @@ _stdin_responses[:] = []
 _prompts_before = len(_stdin_prompts)
 out_fz, err_fz = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out_fz), contextlib.redirect_stderr(err_fz):
-    rc_fz = cli_mod.main(["telegram", "filters", "--config", "filtempty.toml"])
+    rc_fz = cli_mod.main(["telegram", "subs", "-e", "--config", "filtempty.toml"])
 assert rc_fz == 0 and "No subscriptions stored yet" in out_fz.getvalue() \
     and "tgdigest telegram sub" in out_fz.getvalue(), \
     (rc_fz, out_fz.getvalue(), err_fz.getvalue())
 assert len(_stdin_prompts) == _prompts_before, "an empty store must never reach the prompt"
 
-print("PASS telegram filters bare (v0.53): all-channels top-level toggle — token-sorted listing like subs"
+print("PASS telegram subs -e bare mode (v0.54, was v0.53): all-channels top-level toggle — token-sorted listing like subs"
       " with [x]/[ ] markers + post counts (titleless rows get no «…» cell), header narrates the filtered"
       " count; position/range toggles flip channels.disabled atomically and reversibly with PRE-flip report"
       " lines + rule-16 narration, `@` rejected rc-2 pointing at -c, garbage rc-2 zero-write for every flag,"

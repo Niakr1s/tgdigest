@@ -657,7 +657,7 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
     exclude the entity's own reservations; only another holder collides.
 
     Topic state is NEVER touched here (v0.52): forum groups enroll whole with every topic enabled —
-    enabling/disabling topics and the channel itself lives in `telegram filters` alone, which store-all
+    enabling/disabling topics and the channel itself lives in `telegram subs -e` alone, which store-all
     makes lossless at any later point (nothing about importing depends on the flag).
 
     Storage happens only after the decisions, and ANY import failure rolls the row back to its exact

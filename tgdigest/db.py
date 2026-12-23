@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS topics (
 -- subscribed WHOLE and its topics are all enabled unless listed here. One row per DISABLED topic;
 -- absence means enabled, so legacy channels need no backfill. v0.49 store-all: this is a READ-TIME
 -- flag only (view/summarize skip disabled topics' posts; everything is imported regardless), and the
--- `telegram filters` command toggles it at any later point (v0.52); FK-cascaded with the channel like
+-- `telegram subs -e` edit mode toggles it at any later point (v0.52, folded into subs in v0.54); FK-cascaded with the channel like
 -- everything else.
 CREATE TABLE IF NOT EXISTS disabled_topics (
     tg_id     INTEGER NOT NULL REFERENCES channels(tg_id) ON DELETE CASCADE,
