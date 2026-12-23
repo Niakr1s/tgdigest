@@ -813,8 +813,8 @@ def _cmd_filters_all(store: Store) -> int:
 
     print(f"Toggled {len(picked)} channel(s).", flush=True)
     if newly_filtered:
-        print("FILTERED channels are skipped entirely by default-all summarize until re-enabled — "
-              "stored content never changes either way.")
+        print("FILTERED channels still catch up like any other subscription; default-all summarize skips "
+              "their digests until re-enabled — stored content never changes either way.")
     return 0
 
 
@@ -961,8 +961,8 @@ def _cmd_filters(settings: Settings, store: Store, chan_spec: str | None) -> int
         acted.append("the channel filter")
     print(f"Toggled {' + '.join(acted)}.", flush=True)
     if flip_channel and new_filtered:
-        print("FILTERED channels are skipped entirely by default-all summarize until re-enabled — "
-              "stored content never changes either way.")
+        print("FILTERED channels still catch up like any other subscription; default-all summarize skips "
+              "their digests until re-enabled — stored content never changes either way.")
     elif picked:
         print("Disabled topics' posts stay stored and hidden from whole-channel view/summarize until "
               "re-enabled — run this command again to flip back.")
@@ -1111,7 +1111,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     topic is allowed (its posts are stored) with a stderr narration, while whole-channel views hide
     disabled topics' sections at read time; targets dedupe on (channel, resolved topic id). v0.51: an
     explicit target on a FILTERED channel is likewise allowed — its posts show with a stderr bypass
-    narration (the flag gates default-all summarize only).
+    narration (filters gate digests and read surfaces, never collection).
     Media-only posts are skipped (stored but never shown, like in digests) and counted in the
     header so nothing hides silently. Channel specs resolve numeric ids first, then stored aliases;
     @username addressing requires its prefix since v0.39 (rule 15), and headers lead with the alias when one exists.
@@ -1151,7 +1151,7 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         tid: int | None = tslot   # numeric ids need no existence check (empty scope just prints a note)
         if int(row["disabled"]):
             print(
-                f"warning: {_tg_token(row)} is FILTERED — default-all `summarize` skips it entirely; "
+                f"warning: {_tg_token(row)} is FILTERED — default-all `summarize` skips its digest; "
                 f"shown here because explicitly targeted",
                 file=sys.stderr,
             )
@@ -1399,9 +1399,10 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     summarize_channel); there is deliberately no `chan/general` pseudo-spec: NULL-thread posts only
     appear here, as the leading "No topic" section. With no specs at all, EVERY stored channel is
     digested whole — v0.49 store-all: disabled topics' posts ARE stored, so a whole-channel digest
-    hides their sections/posts at read time instead of relying on import-time absence. v0.51 adds an
-    entity-level FILTERED flag: default-all runs skip filtered channels ENTIRELY (no catch-up, no
-    LLM — one honest stdout line each), while explicit targets bypass with a stderr narration.
+    hides their sections/posts at read time instead of relying on import-time absence. The entity-level
+    FILTERED flag shapes READ output only (v0.55): default-all runs still catch every filtered channel
+    up — ungated, so its data never goes stale — but skip its digest (one honest stdout line each),
+    while explicit targets bypass with a stderr narration.
     """
     from .digest import output_path, summarize_channel
 
@@ -1426,15 +1427,18 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     # an int = one forum topic). Materialized below into fetch-phase tasks once every scope is seen.
     needs: dict[int, set[int | None]] = {}
     live_of: dict[int, int | str] = {}  # tg_id -> spec Telethon can resolve live (never an alias)
-    filtered = 0   # v0.51: default-all skips of FILTERED channels — reported once each at queue time
+    filtered = 0   # v0.55: default-path FILTERED scopes whose DIGEST is skipped — catch-up still runs, reported once each at queue time
 
-    def queue_channel(row, tid: int | None) -> None:
-        """Skip-gate one scope; record its channel for catch-up while anything is missing."""
+    def queue_channel(row, tid: int | None, *, always: bool = False) -> None:
+        """Skip-gate one scope; record its channel for catch-up while anything is missing.
+
+        `always=True` bypasses the file-existence gate (v0.55: FILTERED scopes must keep catching up
+        regardless of digest state — collection never consults a filter)."""
         tg_id = int(row["tg_id"])
         # v0.41: only ALIASED scopes can ever have a digest file to skip — an unnameable legacy row
         # (no stored token) always needs work and surfaces the refusal in the digest loop itself,
         # per-target with rule 10's leniency (never here, or one bad row would sink the whole run).
-        if not force and store.channel_alias(tg_id):
+        if not always and not force and store.channel_alias(tg_id):
             if all(
                 output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
                 for pe in periods
@@ -1451,8 +1455,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             tg = int(row["tg_id"])
             if int(row["disabled"]):
                 print(
-                    f"warning: {_tg_token(row)} is FILTERED — default-all runs skip it entirely "
-                    f"(no catch-up, no digest); included here because explicitly targeted",
+                    f"warning: {_tg_token(row)} is FILTERED — default-all runs still catch it up but skip "
+                    f"its digest; included here because explicitly targeted",
                     file=sys.stderr,
                 )
             if tslot is not None and tslot in store.disabled_topic_ids(tg):
@@ -1465,14 +1469,16 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             queue_channel(row, tslot)   # numeric slots pass through unvalidated; None = whole channel
     else:
         # Default: every stored channel — v0.49 store-all keeps disabled topics' posts in storage;
-        # summarize_channel hides them at read time for whole-channel scopes. v0.51 additionally
-        # skips FILTERED channels entirely (no catch-up, no LLM), reported once each here.
+        # summarize_channel hides them at read time for whole-channel scopes. v0.55: FILTERED channels
+        # join the catch-up queue too, WITHOUT the file-existence gate (collection is unconditional);
+        # only their digest is skipped, reported once each here.
         for r in by_id.values():
             if int(r["disabled"]):
                 filtered += 1
-                print(f"[{_tg_token(r)}] FILTERED — skipping entirely (no catch-up, no digest)", flush=True)
-                continue
-            queue_channel(r, None)
+                print(f"[{_tg_token(r)}] FILTERED — catching up; digest skipped", flush=True)
+                queue_channel(r, None, always=True)
+            else:
+                queue_channel(r, None)
 
     # Materialize the plan: a whole-channel need collapses to ONE plain-spec catch-up that covers
     # every topic scope of that channel; explicitly requested topic scopes refresh ANCHORED to their
@@ -1528,21 +1534,25 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 continue
             add_target((int(row["tg_id"]), tslot), row)   # numeric slots pass through unvalidated — empty scope prints a note
     else:
-        # Default enumeration mirrors the queue side: every stored channel that is not FILTERED
-        # (stored order) — a filtered scope was already reported at queue time and stays out here too.
+        # Default enumeration mirrors the queue side: EVERY stored channel (v0.55 — FILTERED rows are
+        # caught up ungated too, so they land here as well); the digest loop below skips them before
+        # any LLM call, after counting a refresh failure exactly like any other scope's would be.
         for row in by_id2.values():
-            if int(row["disabled"]):
-                continue
             add_target((int(row["tg_id"]), None), row)
 
     for period in periods:  # chronological; split mode yields one period per selected day
         for tg_id, tid, row in targets:
+            # v0.55: a default-path FILTERED scope never digests — its one report already went out at
+            # queue time. It still runs the refresh gate below (a failed catch-up counts exactly like
+            # any other target's — filters are cosmetic and cut both ways), but skips the existence
+            # gate too: an "exists — skipping" line would describe a digest that can never happen.
+            filtered_scope = not explicit_specs and int(row["disabled"])
             # Existence gate again at write time, per period: a channel enters catch-up when ANY of
             # its scopes misses ANY period, so each scope's own file still gets its individual check —
             # a default run never overwrites anything without -f, and the rolling `_merged.md` name
             # gates exactly like a period-dated one. Only ALIASED scopes gate at all (v0.41: an
             # unnameable legacy row falls through to the digest loop, which refuses it per-target).
-            if not force and store.channel_alias(tg_id):
+            if not filtered_scope and not force and store.channel_alias(tg_id):
                 existing = output_path(settings, store, tg_id, row["username"], tid, period, merged=merged)
                 if existing.exists():
                     skipped += 1
@@ -1557,6 +1567,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                     file=sys.stderr,
                 )
                 continue
+            if filtered_scope:
+                continue   # caught up but never digested on the default path (v0.55)
             try:
                 topic_title = store.topic_title(tg_id, tid) if tid is not None else None
                 path = summarize_channel(
@@ -1717,7 +1729,7 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
         label = f"{row['alias']} ({_board_spec_cell(row)})"   # kind-aware cell — carries the [single]/[multi] marker
         if int(row["disabled"]):
             print(
-                f"warning: {row['alias']} is FILTERED — default-all `summarize` skips it entirely; "
+                f"warning: {row['alias']} is FILTERED — default-all `summarize` skips its digest; "
                 f"shown here because explicitly targeted",
                 file=sys.stderr,
             )
@@ -1989,9 +2001,10 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     report ERROR lines immediately and count as failures (never auto-subscribed), known ones queue for
     catch-up while ANY selected period still lacks their file. One successful uncapped sync per
     subscription then covers the whole window; a subscription whose sync fails is skipped — summarizing
-    stale or partial data would be misleading. v0.51: FILTERED subscriptions drop out of the default
-    enumeration entirely (no sync, no digest, one honest stdout line each); explicit -m/-s targets
-    bypass with a stderr narration."""
+    stale or partial data would be misleading. The entity-level FILTERED flag shapes READ output only
+    (v0.55): default-all runs still SYNC every filtered subscription — ungated, so its data never goes
+    stale — but skip its digest (one honest stdout line each); explicit -m/-s targets bypass with a
+    stderr narration."""
     from .digest import board_output_path, summarize_board
 
     periods = resolve_periods(args)
@@ -2007,9 +2020,10 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     candidates: list[object] = []
     seen_ids: set[int] = set()
     failures = 0
-    filtered = 0   # v0.51: default-all skips of FILTERED subscriptions — reported once each below
+    filtered = 0   # v0.55: default-path FILTERED subs whose DIGEST is skipped — sync still runs, reported once each below
     multis = getattr(args, "multis", None) or []
     singles = getattr(args, "singles", None) or []
+    default_path = not (multis or singles)   # no targets given: every stored subscription (v0.55 collection contract)
     if multis or singles:
         for resolver, raws in ((_resolve_series_target, multis), (_resolve_watch_target, singles)):
             for raw in raws:
@@ -2025,8 +2039,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                     continue
                 if int(row["disabled"]):
                     print(
-                        f"warning: {row['alias']} is FILTERED — default-all runs skip it entirely "
-                        f"(no sync, no digest); included here because explicitly targeted",
+                        f"warning: {row['alias']} is FILTERED — default-all runs still sync it but skip "
+                        f"its digest; included here because explicitly targeted",
                         file=sys.stderr,
                     )
                 cid = int(row["id"])
@@ -2034,21 +2048,24 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                     seen_ids.add(cid)
                     candidates.append(row)
     else:
-        # v0.51: FILTERED subscriptions drop out of the default enumeration entirely — no sync,
-        # no digest, reported once each (explicit -m/-s targets still bypass with narration above).
+        # v0.55: EVERY stored subscription joins the default enumeration — FILTERED ones still SYNC
+        # (the gate below never applies to them); only their digest is skipped in the loop, reported
+        # once each here (explicit -m/-s targets bypass with narration above).
         for r in store.list_board_channels():
             if int(r["disabled"]):
                 filtered += 1
-                print(f"[{r['alias']}] FILTERED — skipping entirely (no sync, no digest)", flush=True)
-                continue
+                print(f"[{r['alias']}] FILTERED — catching up; digest skipped", flush=True)
             candidates.append(r)
 
     # Skip gate: a subscription is caught up only while SOME selected period still lacks its digest
     # file (multi-day backfill syncs once and digests only the missing days). Board aliases are fixed,
-    # so every path is definite here — no deferred resolution like Telegram's topic slots.
+    # so every path is definite here — no deferred resolution like Telegram's topic slots. v0.55:
+    # default-path FILTERED scopes bypass this gate entirely — their data keeps flowing in regardless
+    # of digest state (collection never consults a filter).
     to_sync = []
     for row in candidates:
-        if not force and all(
+        ungated = default_path and int(row["disabled"])
+        if not ungated and not force and all(
             board_output_path(settings, str(row["alias"]), pe, merged=merged).exists() for pe in periods
         ):
             continue  # every selected day already digested — nothing to sync or regenerate
@@ -2073,8 +2090,14 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
         for row in candidates:
             cid = int(row["id"])
             alias = str(row["alias"])
+            # v0.55: a default-path FILTERED scope never digests — its one report already went out at
+            # enumeration time. It still runs the sync-failure gate below (a failed catch-up counts
+            # exactly like any other subscription's — filters are cosmetic and cut both ways), but
+            # skips the existence gate too: an "exists — skipping" line would describe a digest that
+            # can never happen. Explicit -m/-s targets bypass everything here, as always.
+            filtered_scope = default_path and int(row["disabled"])
             existing = board_output_path(settings, alias, period, merged=merged)
-            if not force and existing.exists():
+            if not filtered_scope and not force and existing.exists():
                 skipped += 1
                 print(f"[{alias}] {existing} exists — skipping (-f to regenerate)", flush=True)
                 continue
@@ -2086,6 +2109,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                     file=sys.stderr,
                 )
                 continue
+            if filtered_scope:
+                continue   # caught up but never digested on the default path (v0.55)
             try:
                 path = summarize_board(settings, store, row, period, merged=merged)
                 if path:

@@ -3430,7 +3430,7 @@ try:
 
     rc_np2, out_np2, _ = run_filters("@", ForumClient([], topics=[], rpc_error=True), tg=TG_PLAIN, spec="plainy")
     assert rc_np2 == 0 and "whole channel — filtered" in out_np2 \
-        and "FILTERED channels are skipped entirely by default-all summarize" in out_np2, out_np2
+        and "default-all summarize skips their digests" in out_np2, out_np2
     assert store.conn.execute("SELECT disabled FROM channels WHERE tg_id=?", (TG_PLAIN,)).fetchone()[0] == 1
 
     rc_np3, out_np3, _ = run_filters("@", ForumClient([], topics=[], rpc_error=True), tg=TG_PLAIN, spec="plainy")
@@ -3472,7 +3472,7 @@ try:
     # narration; topics are untouched by an @-only answer; the header narrates it on the next listing
     rc_e1, out_e1, _ = run_filters("@", ForumClient([], topics=tm_topics))
     assert rc_e1 == 0 and "whole channel — filtered" in out_e1 \
-        and "FILTERED channels are skipped entirely by default-all summarize" in out_e1, out_e1
+        and "default-all summarize skips their digests" in out_e1, out_e1
     assert store.conn.execute("SELECT disabled FROM channels WHERE tg_id=?", (TG_TM,)).fetchone()[0] == 1
     assert store.disabled_topic_ids(TG_TM) == {TM_STRAY}, "an @-only answer must not touch topics"
 
@@ -3593,7 +3593,7 @@ def fb_flag(tg):
 # position toggle flips ONE entity and is instantly reversible — report line worded from the PRE-flip state
 rc_f1, out_f1, _ = run_fb_filters("3")
 assert rc_f1 == 0 and "zed — filtered" in out_f1 and "Toggled 1 channel(s)" in out_f1 \
-    and "FILTERED channels are skipped entirely by default-all summarize" in out_f1, out_f1
+    and "default-all summarize skips their digests" in out_f1, out_f1
 assert fb_flag(9003) == 1
 rc_f2, out_f2, _ = run_fb_filters("3")
 assert rc_f2 == 0 and "zed — visible" in out_f2 and fb_flag(9003) == 0, (out_f2, fb_flag(9003))
@@ -5822,8 +5822,8 @@ fg_txt = out_fg.getvalue()
 assert rc_fg == 0 and "[ ] filtchan" in fg_txt.partition("Board subscriptions:")[0] \
     and "[ ] bskip" in fg_txt.partition("Board subscriptions:")[2], fg_txt
 
-# D) telegram summarize — default-all skips FILTERED channels ENTIRELY (no catch-up task, no LLM call),
-#    one honest stdout line each; explicit targets bypass with a stderr narration.
+# D) telegram summarize — v0.55: default-all CATCHES filtered channels up ungated (collection never
+#    consults a filter) but NEVER digests them on that path; explicit targets bypass with narration.
 real_fetch_v51 = cli_mod._fetch_phase
 real_chat_v51 = dg._chat
 v51_tasks: list = []
@@ -5853,9 +5853,10 @@ try:
         rc_s1 = cli_mod.main(["telegram", "summarize", "--config", "filter_a.toml", "--day", D1])
     stdout_s1 = out_s1.getvalue()
     assert rc_s1 == 0, (rc_s1, stdout_s1)
-    assert "[filtchan] FILTERED — skipping entirely (no catch-up, no digest)" in stdout_s1, stdout_s1
+    assert "[filtchan] FILTERED — catching up; digest skipped" in stdout_s1, stdout_s1
     assert ", 1 filtered" in stdout_s1 and "Done: 1 digest(s) written" in stdout_s1, stdout_s1
-    assert v51_tasks[-1] == [TG_VIS], f"default-all must not queue the filtered channel: {v51_tasks}"
+    assert v51_tasks[-1] == [TG_FILT, TG_VIS], \
+        f"default-all must queue EVERY stored channel — the FILTERED one included (ungated catch-up): {v51_tasks}"
     f_vis = set_fa.paths.out_dir / D1 / f"telegram_vischan_{D1}.md"
     f_filt = set_fa.paths.out_dir / D1 / f"telegram_filtchan_{D1}.md"
     assert f_vis.is_file() and "Filter digest body." in f_vis.read_text(), f"visible channel digested: {f_vis}"
@@ -5872,6 +5873,18 @@ try:
         err_s2.getvalue()
     assert f_filt.is_file() and "filtered channel post one" in f_filt.read_text(), f"bypass digest missing: {f_filt}"
 
+    # v0.55 gate bypass: filtchan's digest file now exists (the explicit run above), yet a default-all
+    # re-run STILL catches it up — the existence gate never applies to filtered scopes — while vischan,
+    # whose file also exists and which is visible, drops out of the queue; nothing new is written.
+    v51_tasks.clear()
+    out_s3 = io.StringIO()
+    with contextlib.redirect_stdout(out_s3):
+        rc_s3 = cli_mod.main(["telegram", "summarize", "--config", "filter_a.toml", "--day", D1])
+    stdout_s3 = out_s3.getvalue()
+    assert rc_s3 == 0 and v51_tasks[-1] == [TG_FILT], (rc_s3, v51_tasks)
+    assert "[filtchan] FILTERED — catching up; digest skipped" in stdout_s3 \
+        and "Done: 0 digest(s) written" in stdout_s3, stdout_s3
+
     # view on a filtered channel: shown (pure-DB, explicit target) with the bypass narration on stderr
     err_v = io.StringIO()
     out_v = io.StringIO()
@@ -5884,10 +5897,11 @@ finally:
     cli_mod._fetch_phase = real_fetch_v51
     dg._chat = real_chat_v51
 
-# E) board summarize — default-all skips entity-FILTERED subscriptions (no sync, no digest); SERIES thread
-#    gating drops filtered threads from prompt and tail with annotations; an all-filtered period is an
-#    honest note with NO file and zero LLM calls; explicit -m bypasses the ENTITY gate only (thread gates
-#    have no bypass — pinned by bskip's unfiltered thread rendering normally under its bypass run).
+# E) board summarize — v0.55: default-all SYNs entity-FILTERED subscriptions ungated (collection never
+#    consults a filter) but NEVER digests them on that path; SERIES thread gating drops filtered threads
+#    from prompt and tail with annotations; an all-filtered period is an honest note with NO file and
+#    zero LLM calls; explicit -m bypasses the ENTITY gate only (thread gates have no bypass — pinned by
+#    bskip's unfiltered thread rendering normally under its bypass run).
 real_sync_v51 = cli_mod._board_sync_phase
 sync_calls: list[list[int]] = []
 bvis_llm: list = []
@@ -5908,9 +5922,10 @@ try:
         rc_b1 = cli_mod.main(["board", "summarize", "--config", "filter_a.toml", "--day", D1])
     stdout_b1 = out_b1.getvalue()
     assert rc_b1 == 0, (rc_b1, stdout_b1)
-    assert "[bskip] FILTERED — skipping entirely (no sync, no digest)" in stdout_b1, stdout_b1
+    assert "[bskip] FILTERED — catching up; digest skipped" in stdout_b1, stdout_b1
     assert ", 1 filtered" in stdout_b1, stdout_b1
-    assert sorted(sync_calls[-1]) == [cid_vis, cid_only], f"filtered sub must never be synced: {sync_calls}"
+    assert sorted(sync_calls[-1]) == [cid_skip, cid_vis, cid_only], \
+        f"default-all must SYNC every stored subscription — the FILTERED one included (ungated): {sync_calls}"
     assert "TEXT-A" in bvis_llm[-1] and "TEXT-B" not in bvis_llm[-1], \
         f"the prompt itself must exclude filtered threads' posts: {bvis_llm[-1][:400]}"
 
@@ -5946,6 +5961,18 @@ try:
         err_b3.getvalue()
     assert f_skip.is_file() and "bskip post two-oh-one" in f_skip.read_text(encoding="utf-8"), \
         f"bypass digest missing: {f_skip}"
+
+    # v0.55 gate bypass on re-run: bskip's digest file now exists, yet a default-all pass STILL syncs it
+    # (the existence gate never applies to filtered scopes) while bvis — visible, files present — drops
+    # out of the queue; bonly joins because its D1 file is still missing. Nothing is rewritten either way.
+    sync_calls.clear()
+    out_b4 = io.StringIO()
+    with contextlib.redirect_stdout(out_b4):
+        rc_b4 = cli_mod.main(["board", "summarize", "--config", "filter_a.toml", "--day", D1])
+    stdout_b4 = out_b4.getvalue()
+    assert rc_b4 == 0 and "[bskip] FILTERED — catching up; digest skipped" in stdout_b4, (rc_b4, stdout_b4)
+    assert cid_skip in sync_calls[-1] and cid_vis not in sync_calls[-1], \
+        f"filtered scope must bypass the file gate while a visible one with files drops out: {sync_calls}"
 
     # board view pins: thread gating annotation + all-filtered note + entity bypass narration
     out_bv = io.StringIO()
@@ -6063,12 +6090,13 @@ mf.validate_manifest(_valid)   # the fully-loaded shape validates clean
 
 st_fa.close()
 st_fb.close()
-print("PASS v0.51 visibility filters: additive disabled columns on channels/board_channels/board_threads"
+print("PASS v0.51 visibility filters (v0.55 collection semantics): additive disabled columns on channels/board_channels/board_threads"
       " (legacy DBs gain them at DEFAULT 0 — every row lands visible), orthogonal lifecycle state, metadata"
       " refreshes never erase flags; [x]/[ ] markers on both providers' subs header rows + board thread lines"
       " ([ ]/[inactive] combos included) with the aggregated listing inheriting them; default-all summarize"
-      " skips filtered scopes ENTIRELY (zero catch-up/sync tasks, zero LLM calls, honest line + Done fragment,"
-      " no file) while explicit view/summarize targets bypass with stderr narration; series thread gating drops"
+      " CATCHES filtered scopes up ungated (zero file-existence gate, zero behavior change to collection)"
+      " but never digests them — honest line + Done fragment, no file, zero LLM calls — while explicit"
+      " view/summarize targets bypass with stderr narration; series thread gating drops"
       " filtered threads from prompt/tail with hidden-count annotations and an all-filtered period writes NO"
       " file; manifest v3 carries disabled/disabled_threads (present-only, watch-redundancy excluded), byte-"
       "deterministic, round-trips into placeholder lifecycle rows that survive sync healing, v2/v1 files refused")
