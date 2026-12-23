@@ -587,13 +587,13 @@ try:
     else:
         raise AssertionError("missing config must be a clean error")
 
-    # explicit --config / $TGDIGEST_CONFIG pointing nowhere → the error names the target
+    # explicit programmatic path / $TGDIGEST_CONFIG pointing nowhere → the error names the target
     try:
         load_settings("no-such-config.toml")
     except ConfigError as exc:
         assert "no-such-config.toml" in str(exc)
     else:
-        raise AssertionError("--config miss must be a clean error")
+        raise AssertionError("explicit-path miss must be a clean error")
     os.environ["TGDIGEST_CONFIG"] = "also-missing.toml"
     try:
         load_settings()
@@ -745,6 +745,40 @@ print("PASS explicit max_tokens honored when set > 0")
 # ------------------------------------------------------- CLI end-to-end ------
 from tgdigest import cli as cli_mod  # noqa: E402
 from tgdigest.fetch import FetchResult, ConnectionFailedError  # noqa: E402
+
+# v0.57 harness translation layer: the --config flag died in argparse on EVERY path — config now comes
+# from $TGDIGEST_CONFIG (> ./config.toml > XDG). The suite's ~190 functional call sites still spell the
+# legacy pair; this wrapper pops `"--config", PATH` out of argv and points TGDIGEST_CONFIG at it for
+# exactly one real-main invocation, restoring any previous value afterwards. It translates spelling only —
+# production itself rejects --config outright, pinned separately below against the REAL parser/entry point
+# (parse_args guards + _real_cli_main), so nothing here can mask a regression that re-adds flag parsing.
+_real_cli_main = cli_mod.main
+
+
+def _cli_main(argv):
+    argv = list(argv)
+    cfg_val = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--config":
+            assert cfg_val is None and i + 1 < len(argv), f"double/dangling --config in harness call: {argv}"
+            cfg_val = argv[i + 1]
+            del argv[i:i + 2]
+            continue
+        i += 1
+    prev = os.environ.get("TGDIGEST_CONFIG")
+    if cfg_val is not None:
+        os.environ["TGDIGEST_CONFIG"] = str(cfg_val)
+    try:
+        return _real_cli_main(argv)
+    finally:
+        if prev is None:
+            os.environ.pop("TGDIGEST_CONFIG", None)
+        else:
+            os.environ["TGDIGEST_CONFIG"] = prev
+
+
+cli_mod.main = _cli_main
 
 p_yest_real = resolve_periods(flags(yesterday=True))[0]  # real "now", system timezone
 ylab = p_yest_real.label
@@ -1453,10 +1487,12 @@ store.insert_posts(
     [(i, iso_a, f"post {i} " + "y" * 1000) for i in range(1, 301)],
 )
 cmd = (
-    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view --config config.toml -c @bigchan | head -1; "
+    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view -c @bigchan | head -1; "
     "exit ${PIPESTATUS[0]}"
 )
-p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+# env pins the config explicitly — v0.57 killed --config, so subprocess runs carry TGDIGEST_CONFIG
+p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True,
+                   env={**os.environ, "TGDIGEST_CONFIG": "config.toml"})
 assert p.returncode == 0, f"pipe-to-head exit code {p.returncode}, stderr: {p.stderr}"
 assert "Traceback" not in p.stderr and "BrokenPipe" not in p.stderr, p.stderr
 assert p.stdout.startswith("@bigchan"), p.stdout
@@ -1469,10 +1505,11 @@ TG15 = 1015
 store.add_channel(TG15, "tinychan", None)
 store.insert_posts(TG15, [(i, iso_a, f"tiny {i}") for i in range(1, 4)])
 cmd_small = (
-    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view --config config.toml -c @tinychan | head -1; "
+    f"{shlex.quote(_sys.executable)} -m tgdigest telegram view -c @tinychan | head -1; "
     "exit ${PIPESTATUS[0]}"
 )
-p_small = subprocess.run(["bash", "-c", cmd_small], capture_output=True, text=True)
+p_small = subprocess.run(["bash", "-c", cmd_small], capture_output=True, text=True,
+                         env={**os.environ, "TGDIGEST_CONFIG": "config.toml"})
 assert p_small.returncode == 0, f"pipe-to-head exit code {p_small.returncode}, stderr: {p_small.stderr}"
 assert "Exception ignored" not in p_small.stderr and "BrokenPipe" not in p_small.stderr, p_small.stderr
 
@@ -6363,7 +6400,7 @@ store.remove_channel(TG_FO)
 print("PASS listing prettification: ellipsis on truncated table titles; nested forum-topic rows sort"
       " actionable-first (post counts desc, empties by id)")
 
-# --- CLI ergonomics pins: bare-invocation help, top-level --config precedence, --dry-run removals ----
+# --- CLI ergonomics pins: bare-invocation help, --config hard removal + env-driven discovery, --dry-run removals ----
 # A) Bare invocations print their namespace's help with rc 0 (exploration-friendly); invalid choices
 #    still die in argparse — the guard-loop entries above already pin that shape for specifiers.
 for argv_bare, needle_bare in (([], "usage: tgdigest"), (["telegram"], "login"), (["board"], "subs"), (["board"], "--provider")):
@@ -6406,7 +6443,9 @@ _table_names = {n for n, _ in cli_mod._ENV_VARS}
 assert _env_src == _table_names, \
     f"env-var drift: undocumented={_env_src - _table_names}, stale-docs={_table_names - _env_src}"
 
-# B) Help wording pins: --last-days reads "ending yesterday"; --config documents the discovery order.
+# B) Help wording pins (v0.57): --last-days still reads "ending yesterday", and NO parser renders a
+#    --config entry anymore — the env-var table stays top-only, so namespace helps never mention
+#    $TGDIGEST_CONFIG either (lean-namespace contract; A3 already pins every entry into the TOP epilog).
 out_help = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_help):
@@ -6414,22 +6453,43 @@ try:
 except SystemExit as exc:
     assert exc.code == 0, exc.code
 h_txt = out_help.getvalue()
-assert "ending yesterday" in h_txt and "$TGDIGEST_CONFIG" in h_txt, h_txt
+assert "ending yesterday" in h_txt and "$TGDIGEST_CONFIG" not in h_txt and "--config" not in h_txt, h_txt[:300]
 
-# C) Top-level --config applies to whichever command runs; a leaf's own --config WINS over it — the
-#    top path here points at the EMPTY store, the leaf at the global one: opposite results prove precedence.
-out_tc = io.StringIO()
-with contextlib.redirect_stdout(out_tc):
-    rc_tc = cli_mod.main(["--config", "emptycfg.toml", "subscriptions"])   # legacy spelling — hidden alias normalizes
+# C) v0.57 HARD REMOVAL: --config died in argparse on EVERY path — top level, namespace and leaf
+#    positions alike die with plain "unrecognized arguments" rc 2; no friendly interception exists.
+#    Guards run against the REAL entry point (_real_cli_main), so the harness shim above can never
+#    mask a regression that re-adds flag parsing. Config now arrives through $TGDIGEST_CONFIG only —
+#    pinned end-to-end below, with the legacy `subscriptions` spelling proving byte-identical dispatch en route.
+for _bad_argv in (
+    ["--config", "emptycfg.toml", "subs"],                         # stray at top level, before the command
+    ["--config", "emptycfg.toml"],                                 # bare stray — no command to rescue it
+    ["telegram", "--config", "x.toml", "view", "-c", "@bigchan"],  # inside a namespace
+    ["board", "--config", "x.toml", "subs"],                       # inside the board namespace
+    ["telegram", "summarize", "--config", "globalcfg.toml", "--yesterday"],  # leaf position, among real flags
+):
+    try:
+        _real_cli_main(_bad_argv)
+    except SystemExit as exc:
+        assert exc.code == 2, (_bad_argv, exc.code)
+    else:
+        raise AssertionError(f"stray --config must die in argparse rc 2: {_bad_argv}")
+
+# env-driven discovery through the REAL entry point: both spellings of the global listing agree on it
+_prev_env = os.environ.get("TGDIGEST_CONFIG")
+os.environ["TGDIGEST_CONFIG"] = "emptycfg.toml"
+try:
+    out_tc, out_tc2 = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_tc):
+        rc_tc = _real_cli_main(["subscriptions"])   # legacy spelling — hidden alias normalizes
+    with contextlib.redirect_stdout(out_tc2):
+        rc_tc2 = _real_cli_main(["subs"])           # canonical twin — identical output proves one dispatch path
+finally:
+    if _prev_env is None:
+        os.environ.pop("TGDIGEST_CONFIG", None)
+    else:
+        os.environ["TGDIGEST_CONFIG"] = _prev_env
 assert rc_tc == 0 and "No subscriptions stored yet" in out_tc.getvalue(), out_tc.getvalue()
-out_tc2 = io.StringIO()
-with contextlib.redirect_stdout(out_tc2):
-    rc_tc2 = cli_mod.main(["--config", "emptycfg.toml", "subs"])           # canonical twin — identical output proves one dispatch path
 assert rc_tc2 == 0 and out_tc2.getvalue() == out_tc.getvalue(), (out_tc2.getvalue(), out_tc.getvalue())
-out_ov = io.StringIO()
-with contextlib.redirect_stdout(out_ov):
-    rc_ov = cli_mod.main(["--config", "emptycfg.toml", "subscriptions", "--config", "globalcfg.toml"])
-assert rc_ov == 0 and "gchan" in out_ov.getvalue(), f"leaf --config must win: {out_ov.getvalue()[:200]}"
 
 # D) --dry-run on both unsub leaves: identical atomic validation, 'Would remove' reports, storage untouched.
 Path("drycfg.toml").write_text("""\
@@ -6542,7 +6602,8 @@ for argv_dead in (["telegram", "subs", "--config", "drycfg.toml", "--remove", "x
         assert exc.code == 2, (exc.code, err_dead.getvalue())
 
 print("PASS CLI ergonomics: bare invocations print namespace help (rc 0) while invalid choices stay rc 2;"
-      " --config accepted top-level with leaf precedence and documented discovery order; --dry-run previews"
+      " stray --config dies in plain argparse rc 2 on every path (hard-removal guards against the real"
+      " entry point) while $TGDIGEST_CONFIG drives discovery end-to-end; --dry-run previews"
       " both unsub leaves atomically ('Would remove' lines, kind-aware watch identities, storage untouched);"
       " retired `subs --remove/--dry-run` flags die in argparse outright on both providers;"
       " board -p/--provider is namespace-validated — explicit 2ch byte-identical to the default, unregistered sources rc 2;"

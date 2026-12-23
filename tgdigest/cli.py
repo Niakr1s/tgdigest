@@ -96,14 +96,6 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog=_env_epilog(),
     )
     parser.add_argument("--version", action="version", version=f"tgdigest {__version__}")
-    # --config is accepted HERE too (before the command); argparse's shared-namespace semantics give
-    # the precedence for free — a leaf parses last, so its own --config wins when both are given.
-    parser.add_argument(
-        "--config", metavar="PATH",
-        help="config file path — same flag lives on every command; here it applies to whichever runs "
-             "(a command's own --config wins over this one). Discovery otherwise: $TGDIGEST_CONFIG, "
-             "then ./config.toml, then ~/.config/tgdigest/config.toml",
-    )
     # required=False so a BARE invocation reaches main() with args.command None and prints the
     # namespace help with rc 0 (exploration-friendly); invalid choices still die in argparse, exit 2.
     # metavar="COMMAND" keeps the usage line from enumerating choices — load-bearing since v0.41:
@@ -111,18 +103,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # otherwise leak into the `{...}` listing. Namespaces already use the same metavar.
     sub = parser.add_subparsers(dest="command", required=False, metavar="COMMAND")
 
-    cfg = argparse.ArgumentParser(add_help=False)
-    # SUPPRESS is load-bearing here, not cosmetic: a leaf default of None would CLOBBER a top-level
-    # --config (the subparser's namespace wins the merge for every dest it defines). Suppressed means
-    # "only present when the flag was actually given", so precedence falls out exactly right:
-    # leaf value > top-level value > $TGDIGEST_CONFIG > ./config.toml > XDG default.
-    cfg.add_argument(
-        "--config", metavar="PATH", default=argparse.SUPPRESS,
-        help="config file path (discovery order: this flag, then $TGDIGEST_CONFIG, then ./config.toml, "
-             "then ~/.config/tgdigest/config.toml)",
-    )
+    # v0.57: the shared `cfg` parent parser (the --config flag) is GONE from every path — config comes
+    # from $TGDIGEST_CONFIG, then ./config.toml, then the XDG default (config.load_settings owns the
+    # chain). With one flag-less discovery source there is nothing for a leaf-vs-top-level namespace
+    # merge to arbitrate anymore.
 
-    common = argparse.ArgumentParser(add_help=False, parents=[cfg])
+    common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "-c", "--channel", action="append", metavar="SPEC",
         help="target channel (numeric id, stored alias, @username or t.me link — usernames need the "
@@ -134,8 +120,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # the group name with the leaf command as parsing descends — while set_defaults(provider=...)
     # survives alongside it, so dispatch knows BOTH the provider and the leaf: future namespaces
     # (board ...) can never collide on shared leaf names. A bare `telegram` prints this namespace's
-    # help and exits 0 (main() intercepts the missing leaf command); the top level keeps --version,
-    # its own --config plus the global leaves inserted above.
+    # help and exits 0 (main() intercepts the missing leaf command); the top level keeps --version
+    # plus the global leaves inserted above.
     # Global (cross-provider) commands: top-level leaves with NO target specifiers by design —
     # `update` catches up everything stored, `summarize` digests everything stored over one period
     # selection, `subs` lists everything stored read-only, and `export`/`import` move the whole
@@ -143,12 +129,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # namespaces, where bare tokens are unambiguous (the two alias pools are disjoint). They carry no
     # provider stamp; the namespaces below do, and that difference is exactly how _run() routes them.
     sub.add_parser(
-        "update", parents=[cfg],
+        "update",
         help="catch up EVERY stored subscription (telegram channels + board series/watches) — "
              "no targets, everything",
     )
     gsum = sub.add_parser(
-        "summarize", parents=[cfg],
+        "summarize",
         help="write Markdown digests for EVERY stored scope of both providers over a selection of "
              "days; each is caught up/synced from its provider before digesting. Time selectors "
              "combine — each adds its days to the selection, overlaps dedupe; at least one is required",
@@ -168,7 +154,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     gsub = sub.add_parser(
-        "subs", parents=[cfg],
+        "subs",
         help="list EVERY stored subscription of both providers in one pass — telegram first, board "
              "second; read-only (removal stays in the provider namespaces)",
     )
@@ -179,7 +165,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     gexp = sub.add_parser(
-        "export", parents=[cfg],
+        "export",
         help="write a JSON manifest of EVERY stored subscription to PATH — telegram channels and board "
               "series/watches with their tokens and disabled-topic state. Posts/history are NOT "
               "included: they re-download per subscription on the target machine (`import` first, "
@@ -188,7 +174,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gexp.add_argument("path", metavar="PATH", help="manifest file to write")
 
     gimp = sub.add_parser(
-        "import", parents=[cfg],
+        "import",
         help="merge a manifest written by `export` into this database — everything is validated and "
               "collision-checked BEFORE any write; subscriptions already stored are skipped (never "
               "patched), and a token/pair held by a different holder aborts the whole import with "
@@ -197,7 +183,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gimp.add_argument("path", metavar="PATH", help="manifest file to read")
 
     gclean = sub.add_parser(
-        "cleanup", parents=[cfg],
+        "cleanup",
         help="remove posts older than 30 days from the database — telegram and board in one pure-DB pass "
              "(zero network). Emptied board thread records are evicted; a thread that reappears is "
              "re-adopted fresh. Digests already written in out/ are never touched",
@@ -214,7 +200,7 @@ def _build_parser() -> argparse.ArgumentParser:
     tg.set_defaults(provider="telegram")
     tg_sub = tg.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
 
-    tg_sub.add_parser("login", parents=[cfg], help="create or refresh the Telegram session")
+    tg_sub.add_parser("login", help="create or refresh the Telegram session")
 
     fetch = tg_sub.add_parser(
         "fetch", parents=[common],
@@ -230,7 +216,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     subsc = tg_sub.add_parser(
-        "sub", parents=[cfg],
+        "sub",
         help="register one channel under a user-chosen alias and import its first window. Forum groups "
                "enroll whole — every topic starts enabled; toggle the channel (@) or topics afterwards "
                "with `telegram subs -e -c <spec>`. Aliases are user-chosen, never generated; `-a` is "
@@ -251,7 +237,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     view = tg_sub.add_parser(
-        "view", parents=[cfg],
+        "view",
         help="print a channel's stored text posts to stdout, oldest first "
              "(media-only posts are skipped but counted; read-only — never fetches)",
     )
@@ -286,7 +272,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     tsub = tg_sub.add_parser(
-        "subs", parents=[cfg],
+        "subs",
         help="list stored subscriptions with post counts and freshness — every channel, with all of "
              "its forum topics nested underneath marked [x] enabled / [ ] disabled. Pure DB listing; "
              "removal lives in `telegram unsub`. With -e the SAME listing becomes editable: type "
@@ -308,7 +294,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     tg_unsub = tg_sub.add_parser(
-        "unsub", parents=[cfg],
+        "unsub",
         help="delete stored subscriptions atomically — every spec is validated BEFORE anything is "
               "deleted (one unknown spec removes nothing at all). A plain CHANNEL spec removes the "
               "whole channel with its posts and topics; written digests in out/ are user artifacts "
@@ -336,8 +322,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # Board source selection at the NAMESPACE level (`tgdigest board -p 2ch list ...`): argparse validates
     # against boards.BOARD_PROVIDERS, so an unregistered provider dies rc 2 before any work. dest is
     # deliberately NOT "provider" — that name carries the routing stamp set just above (set_defaults), and
-    # a same-dest leaf-visible default would clobber it through the subparser merge: the --config lesson
-    # from v0.36 in reverse. Validation-only until adapters exist: every stored row is 2ch today, so the
+    # a same-dest leaf-visible default would clobber it through the subparser merge: the dest-name
+    # collision hazard v0.36 taught, in reverse. Validation-only until adapters exist: every stored row is 2ch today, so the
     # value flows nowhere observable — new sources wire it into per-row dispatch when they land.
     bd.add_argument(
         "-p", "--provider", dest="source", metavar="PROVIDER", choices=BOARD_PROVIDERS,
@@ -348,7 +334,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bd_sub = bd.add_subparsers(dest="command", required=False, metavar="COMMAND")   # bare -> namespace help, rc 0 (main() intercepts)
 
     bsub = bd_sub.add_parser(
-        "sub", parents=[cfg],
+        "sub",
         help="add one subscription under a user-chosen alias and run its first pass — exactly one spec "
              "flag per invocation: `-m BOARD/SUBJECT-FILTER` for a thread SERIES (filter matched "
              "case-insensitively against live thread titles — every matching numbered thread, including "
@@ -377,7 +363,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     bub = bd_sub.add_parser(
-        "update", parents=[cfg],
+        "update",
         help="catch up stored subscriptions from the board: refresh threads that are still listed, "
              "freeze ones that vanished (history stays digestible), adopt new matches (roll-overs). "
              "Default: every stored subscription",
@@ -389,7 +375,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     bl = bd_sub.add_parser(
-        "list", parents=[cfg],
+        "list",
         help="live listing of one board's current threads — subject, post count, OP and last-hit times "
              "(system-local) and browser URL, oldest OP first; discovery only, never stores anything",
     )
@@ -399,7 +385,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     bview = bd_sub.add_parser(
-        "view", parents=[cfg],
+        "view",
         help="print a subscription's stored text posts to stdout, grouped by thread (threads ordered "
              "by OP-post datetime, oldest first within each) — file-only posts are skipped but counted; "
              "read-only, never fetches. Targets are kind-addressed: -m for series aliases, -s for watches",
@@ -422,7 +408,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     bsum = bd_sub.add_parser(
-        "summarize", parents=[cfg],
+        "summarize",
         help="write Markdown digests for a selection of days; subscriptions are synced from the "
              "board before digesting. Time selectors combine — each adds its days to the selection, "
              "overlaps dedupe; at least one is required. Default: one digest per day",
@@ -454,7 +440,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bus = bd_sub.add_parser(
         # The `channels` name stays RESERVED for future single-thread subscription work — it is
         # deliberately not registered here, so `board channels` dies in argparse (exit 2).
-        "subs", parents=[cfg],
+        "subs",
         help="list subscriptions with post counts, freshness and the threads under each; removal lives "
              "in `board unsub`. With -e the SAME listing becomes editable: type positions/ranges to "
              "toggle subscriptions (no target) or one's whole entity (@) plus its threads (-m/-s). "
@@ -483,7 +469,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     bunsub = bd_sub.add_parser(
-        "unsub", parents=[cfg],
+        "unsub",
         help="delete subscriptions atomically — every spec is validated BEFORE anything is deleted "
               "(one unknown spec removes nothing at all). Targets are kind-addressed like view: -m "
               "for series aliases, -s for watch specs (stored watch alias, 2ch URL or BOARD/THREAD-"
@@ -2561,7 +2547,7 @@ def _global_cleanup(settings: Settings, *, dry_run: bool = False) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    settings = load_settings(getattr(args, "config", None))
+    settings = load_settings()   # v0.57: discovery only — $TGDIGEST_CONFIG > ./config.toml > XDG default
     # Provider dispatch: each namespace stamps its own `provider` via set_defaults while the leaf
     # command overwrites args.command as parsing descends — both are known here. Every provider gets
     # its own branch and same-named leaves across namespaces can never collide.

@@ -33,10 +33,9 @@ pip install -e .
 
 ## Configure
 
-tgdigest looks for its config in this order: `--config PATH` → `$TGDIGEST_CONFIG` →
-`./config.toml` in the working directory (project-local override) → `~/.config/tgdigest/config.toml`.
-`--config` is accepted both before and after the command (`tgdigest --config PATH update`); when both are
-given, the one after the command wins.
+tgdigest looks for its config in this order: `$TGDIGEST_CONFIG` → `./config.toml` in the working directory
+(project-local override) → `~/.config/tgdigest/config.toml`. There is no `--config` flag — point the
+environment variable at a specific file instead (`export TGDIGEST_CONFIG=/path/to/config.toml`).
 
 ```bash
 mkdir -p ~/.config/tgdigest

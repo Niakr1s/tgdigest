@@ -1,7 +1,9 @@
 """Configuration loading: XDG-aware discovery, TOML parsing, env-var overrides.
 
-Config-file discovery order: explicit path > $TGDIGEST_CONFIG > ./config.toml in the working
-directory (project-local override) > ~/.config/tgdigest/config.toml (XDG default). Telegram API
+Config-file discovery order: $TGDIGEST_CONFIG > ./config.toml in the working directory
+(project-local override) > ~/.config/tgdigest/config.toml (XDG default). Since v0.57 there is no
+--config flag anywhere on the CLI — the environment variable is the explicit-path route; load_settings'
+optional *path* argument is a programmatic hook for tests/tools only, never user-facing. Telegram API
 credentials never live in the config file: they come from a credentials file ([paths].credentials,
 default ~/.config/tgdigest/credentials.toml), with TGDIGEST_API_ID / TGDIGEST_API_HASH taking
 precedence. State defaults to the XDG data dir (~/.local/share/tgdigest/) and is kept owner-only;
@@ -214,14 +216,15 @@ def _read_credentials(path: Path) -> tuple[int, str]:
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
-    """Load config from *path*, else $TGDIGEST_CONFIG, else ./config.toml in the working
-    directory (project-local override), else ~/.config/tgdigest/config.toml."""
+    """Load config from *path* (PROGRAMMATIC hook only — never a CLI surface since v0.57 killed the
+    --config flag), else $TGDIGEST_CONFIG, else ./config.toml in the working directory (project-local
+    override), else ~/.config/tgdigest/config.toml."""
     if path is not None:
         config_path = Path(path)
         if not config_path.is_file():
             raise ConfigError(
                 f"config file not found: {config_path} — copy config.example.toml to it, "
-                "or drop --config to use the default locations"
+                "or unset the explicit path to use discovery ($TGDIGEST_CONFIG / ./config.toml / XDG)"
             )
     else:
         env_cfg = os.environ.get("TGDIGEST_CONFIG")
@@ -239,7 +242,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             if not config_path.is_file():
                 raise ConfigError(
                     f"no config file found — looked for ./config.toml and {config_path}; copy "
-                    f"config.example.toml to {config_path} (or set TGDIGEST_CONFIG / pass --config)"
+                    f"config.example.toml to {config_path} or set TGDIGEST_CONFIG"
                 )
 
     with open(config_path, "rb") as fh:

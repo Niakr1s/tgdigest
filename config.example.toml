@@ -1,6 +1,6 @@
 # tgdigest configuration — copy to ~/.config/tgdigest/config.toml and edit.
 # A ./config.toml in the working directory takes precedence when present (project-local);
-# TGDIGEST_CONFIG / --config PATH override discovery entirely.
+# TGDIGEST_CONFIG overrides discovery entirely (there is no --config flag).
 #
 # This file holds NO secrets. Telegram API credentials live in a separate credentials file —
 # default ~/.config/tgdigest/credentials.toml (see [paths].credentials below) — or as
