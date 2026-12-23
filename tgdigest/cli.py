@@ -613,6 +613,7 @@ def _cmd_subscriptions(settings: Settings) -> int:
                 "latest": r["latest_post"],
                 "fetched": r["last_fetched_at"],
                 "tg": int(r["tg_id"]),
+                "disabled": int(r["disabled"]),   # v0.51 entity visibility gate — header-row state marker
             })
         entries.sort(key=lambda e: str(e["token"]).lower())
 
@@ -620,13 +621,16 @@ def _cmd_subscriptions(settings: Settings) -> int:
             print("No subscriptions stored yet. Add one with e.g.:  tgdigest telegram sub -c @username -a <alias>")
             return 0
 
-        tok_w = max(len(str(e["token"])) for e in entries) + 2
+        # v0.51 state markers: every header row leads with `[x]` visible / `[ ]` filtered — the same
+        # topics-style spelling nested topic lines have used since v0.40 (marker + token read as one unit).
+        toks = [f"{'[ ]' if e['disabled'] else '[x]'} {e['token']}" for e in entries]
+        tok_w = max(len(t) for t in toks) + 2
         title_w = max(len(str(e["title"])) for e in entries) + 2
         print(f"{'ALIAS':<{tok_w}} {'TITLE':<{title_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
-        for e in entries:
+        for e, tokcell in zip(entries, toks):
             latest = _fmt_ts(e["latest"])
             fetched = _fmt_ts(e["fetched"]) if e["fetched"] else "never"
-            print(f"{e['token']:<{tok_w}} {str(e['title']):<{title_w}} {e['posts']:>6}  {latest:>16}  {fetched}")
+            print(f"{tokcell:<{tok_w}} {str(e['title']):<{title_w}} {e['posts']:>6}  {latest:>16}  {fetched}")
             tg = int(e["tg"])
             cached = {int(t["topic_id"]): t for t in store.list_topics(tg)}
             counts = store.topic_post_counts(tg)  # every stored thread stamp — incl. ones the live cache no longer knows
@@ -1017,7 +1021,9 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
     like `update` and `subscriptions --remove`. Specs may carry a `/TOPIC_ID` suffix to scope the view
     to one forum topic — NUMERIC ids only since v0.40; v0.49 store-all: an explicit target on a DISABLED
     topic is allowed (its posts are stored) with a stderr narration, while whole-channel views hide
-    disabled topics' sections at read time; targets dedupe on (channel, resolved topic id).
+    disabled topics' sections at read time; targets dedupe on (channel, resolved topic id). v0.51: an
+    explicit target on a FILTERED channel is likewise allowed — its posts show with a stderr bypass
+    narration (the flag gates default-all summarize only).
     Media-only posts are skipped (stored but never shown, like in digests) and counted in the
     header so nothing hides silently. Channel specs resolve numeric ids first, then stored aliases;
     @username addressing requires its prefix since v0.39 (rule 15), and headers lead with the alias when one exists.
@@ -1055,6 +1061,12 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             continue
         tg = int(row["tg_id"])
         tid: int | None = tslot   # numeric ids need no existence check (empty scope just prints a note)
+        if int(row["disabled"]):
+            print(
+                f"warning: {_tg_token(row)} is FILTERED — default-all `summarize` skips it entirely; "
+                f"shown here because explicitly targeted",
+                file=sys.stderr,
+            )
         if tid is not None and tid in store.disabled_topic_ids(tg):
             print(
                 f"warning: topic #{tid} of {_tg_token(row)} is DISABLED — its posts are stored but "
@@ -1299,7 +1311,9 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     summarize_channel); there is deliberately no `chan/general` pseudo-spec: NULL-thread posts only
     appear here, as the leading "No topic" section. With no specs at all, EVERY stored channel is
     digested whole — v0.49 store-all: disabled topics' posts ARE stored, so a whole-channel digest
-    hides their sections/posts at read time instead of relying on import-time absence.
+    hides their sections/posts at read time instead of relying on import-time absence. v0.51 adds an
+    entity-level FILTERED flag: default-all runs skip filtered channels ENTIRELY (no catch-up, no
+    LLM — one honest stdout line each), while explicit targets bypass with a stderr narration.
     """
     from .digest import output_path, summarize_channel
 
@@ -1324,6 +1338,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     # an int = one forum topic). Materialized below into fetch-phase tasks once every scope is seen.
     needs: dict[int, set[int | None]] = {}
     live_of: dict[int, int | str] = {}  # tg_id -> spec Telethon can resolve live (never an alias)
+    filtered = 0   # v0.51: default-all skips of FILTERED channels — reported once each at queue time
 
     def queue_channel(row, tid: int | None) -> None:
         """Skip-gate one scope; record its channel for catch-up while anything is missing."""
@@ -1346,6 +1361,12 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             if row is None:
                 continue   # unknown channels are never auto-imported; the digest loop reports them with a hint
             tg = int(row["tg_id"])
+            if int(row["disabled"]):
+                print(
+                    f"warning: {_tg_token(row)} is FILTERED — default-all runs skip it entirely "
+                    f"(no catch-up, no digest); included here because explicitly targeted",
+                    file=sys.stderr,
+                )
             if tslot is not None and tslot in store.disabled_topic_ids(tg):
                 print(
                     f"warning: topic #{tslot} of {_tg_token(row)} is DISABLED — its posts are stored "
@@ -1356,8 +1377,13 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             queue_channel(row, tslot)   # numeric slots pass through unvalidated; None = whole channel
     else:
         # Default: every stored channel — v0.49 store-all keeps disabled topics' posts in storage;
-        # summarize_channel hides them at read time for whole-channel scopes.
+        # summarize_channel hides them at read time for whole-channel scopes. v0.51 additionally
+        # skips FILTERED channels entirely (no catch-up, no LLM), reported once each here.
         for r in by_id.values():
+            if int(r["disabled"]):
+                filtered += 1
+                print(f"[{_tg_token(r)}] FILTERED — skipping entirely (no catch-up, no digest)", flush=True)
+                continue
             queue_channel(r, None)
 
     # Materialize the plan: a whole-channel need collapses to ONE plain-spec catch-up that covers
@@ -1414,8 +1440,11 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 continue
             add_target((int(row["tg_id"]), tslot), row)   # numeric slots pass through unvalidated — empty scope prints a note
     else:
-        # Default enumeration mirrors the queue side: every stored channel (stored order).
+        # Default enumeration mirrors the queue side: every stored channel that is not FILTERED
+        # (stored order) — a filtered scope was already reported at queue time and stays out here too.
         for row in by_id2.values():
+            if int(row["disabled"]):
+                continue
             add_target((int(row["tg_id"]), None), row)
 
     for period in periods:  # chronological; split mode yields one period per selected day
@@ -1456,6 +1485,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     done = f"Done: {digested} digest(s) written"
     if skipped:
         done += f", {skipped} skipped (digest exists)"
+    if filtered:
+        done += f", {filtered} filtered"
     print(done + f", {failures} error(s).")
     return 1 if failures else 0
 
@@ -1569,7 +1600,10 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
     reliable authorship; markdown mode adds an H1 head and bare `### <id>` headings with italic
     timestamps via the shared digest.posts_markdown renderer (rows shaped by digest.board_post_rows),
     which additionally wraps 2ch `>><post id>` reply refs as `>>[#<id>](#<id>)` anchors.
-    Blank lines inside one post collapse on every surface (render-time only)."""
+    Blank lines inside one post collapse on every surface (render-time only). v0.51: an explicit
+    target on a FILTERED subscription is allowed with a stderr bypass narration, and SERIES threads
+    marked filtered drop out of the grouping with a hidden-count annotation (no bypass at thread
+    granularity; watch rows have no thread-level gate — their entity flag alone decides)."""
     from .digest import _board_md_links, board_post_rows, board_sections, post_line, posts_markdown
 
     targets: dict[int, object] = {}  # channel_id -> row; insertion order preserved for output order
@@ -1593,17 +1627,38 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
     for row in targets.values():
         cid = int(row["id"])
         label = f"{row['alias']} ({_board_spec_cell(row)})"   # kind-aware cell — carries the [single]/[multi] marker
+        if int(row["disabled"]):
+            print(
+                f"warning: {row['alias']} is FILTERED — default-all `summarize` skips it entirely; "
+                f"shown here because explicitly targeted",
+                file=sys.stderr,
+            )
         rows = store.board_posts(cid)
+        # v0.51 thread-level gate (SERIES only): posts stamped into filtered threads stay stored but
+        # drop out of the grouping with a hidden-count annotation — no bypass at thread granularity.
+        # Watches have no thread-level meaning: their entity flag alone decides.
+        hidden = 0
+        if row["thread_num"] is None:
+            filt = {int(t["thread_num"]) for t in store.list_board_threads(cid) if int(t["disabled"])}
+            if filt:
+                visible_rows = [r for r in rows if int(r["thread_num"]) not in filt]
+                hidden = len(rows) - len(visible_rows)
+                rows = visible_rows
         kept = [r for r in rows if (r["text"] or "").strip()]
         skipped = len(rows) - len(kept)
 
         if not kept:
-            note = "no posts stored" if not rows else f"no text posts stored ({skipped} file-only)"
+            if not rows:
+                note = f"all {hidden} post(s) sit in filtered thread(s)" if hidden else "no posts stored"
+            else:
+                note = f"no text posts stored ({skipped} file-only)"
             print(f"{label} — {note}")
             print()
             continue
 
         head = f"{label} — {len(kept)} post(s), oldest first"
+        if hidden:
+            head += f" · {hidden} post(s) hidden in filtered thread(s)"
         if skipped:
             head += f" · {skipped} file-only skipped"
 
@@ -1687,7 +1742,10 @@ def _cmd_board_subscriptions(settings: Settings, show_all: bool = False) -> int:
             print("No board subscriptions stored yet. Add one with e.g.:  tgdigest board sub -m 's/GNULinux thread' -a <alias>")
             return 0
 
-        alias_w = max(len(str(r["alias"])) for r in rows) + 2
+        # v0.51 state markers on header rows — `[x]` visible / `[ ]` filtered, topics-style; the
+        # marker rides INSIDE the ALIAS cell so every column stays aligned across all rows.
+        toks = [f"{'[ ]' if int(r['disabled']) else '[x]'} {r['alias']}" for r in rows]
+        alias_w = max(len(t) for t in toks) + 2
         spec_w = max(len(spec(r)) for r in rows) + 2
 
         # Precompute every thread line before printing anything, so the subject column aligns across
@@ -1709,19 +1767,23 @@ def _cmd_board_subscriptions(settings: Settings, show_all: bool = False) -> int:
             items = []
             for t in store.list_board_threads(int(r["id"]), include_inactive=show_all):
                 tn = int(t["thread_num"])
-                mark = "" if int(t["active"]) else " [inactive]"   # freeze marker rides right after the number
+                # v0.51: thread-level visibility state leads the line ([x] visible / [ ] filtered —
+                # same spelling as Telegram's topic lines); the freeze marker keeps riding right
+                # after the number, so a frozen AND filtered thread shows both states.
+                state = "[ ]" if int(t["disabled"]) else "[x]"
+                mark = "" if int(t["active"]) else " [inactive]"
                 subject = _ellipsis(str(t["subject"]).strip() or "—")   # empty cached subject -> no duplicate token
                 subj_w = max(subj_w, len(subject))
-                items.append((tn, mark, subject, _fmt_ts(t["created_ts"]), _fmt_ts(lasts.get(tn)), counts.get(tn, 0)))
+                items.append((tn, f"{state} #{tn}{mark}", subject, _fmt_ts(t["created_ts"]), _fmt_ts(lasts.get(tn)), counts.get(tn, 0)))
             blocks.append((r, items))
 
         print(f"{'ALIAS':<{alias_w}} {'SPEC':<{spec_w}} {'POSTS':>6}  {'LATEST POST':>16}  LAST FETCH")
-        for r, items in blocks:
+        for (r, items), tokcell in zip(blocks, toks):
             latest = _fmt_ts(r["latest_post"])
             fetched = _fmt_ts(r["last_fetched_at"]) if r["last_fetched_at"] else "never"
-            print(f"{str(r['alias']):<{alias_w}} {spec(r):<{spec_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
-            for tn, mark, subject, op_s, last_s, n in items:   # OP-time ascending (thread number never orders)
-                print(f"    #{tn}{mark}  {subject:<{subj_w}}  op {op_s} → last {last_s} · {n} post(s)")
+            print(f"{tokcell:<{alias_w}} {spec(r):<{spec_w}} {r['post_count']:>6}  {latest:>16}  {fetched}")
+            for tn, num_cell, subject, op_s, last_s, n in items:   # OP-time ascending (thread number never orders)
+                print(f"    {num_cell}  {subject:<{subj_w}}  op {op_s} → last {last_s} · {n} post(s)")
             if not items and not show_all:
                 print("    (no active threads)")
     return 0
@@ -1839,7 +1901,9 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     report ERROR lines immediately and count as failures (never auto-subscribed), known ones queue for
     catch-up while ANY selected period still lacks their file. One successful uncapped sync per
     subscription then covers the whole window; a subscription whose sync fails is skipped — summarizing
-    stale or partial data would be misleading."""
+    stale or partial data would be misleading. v0.51: FILTERED subscriptions drop out of the default
+    enumeration entirely (no sync, no digest, one honest stdout line each); explicit -m/-s targets
+    bypass with a stderr narration."""
     from .digest import board_output_path, summarize_board
 
     periods = resolve_periods(args)
@@ -1855,6 +1919,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     candidates: list[object] = []
     seen_ids: set[int] = set()
     failures = 0
+    filtered = 0   # v0.51: default-all skips of FILTERED subscriptions — reported once each below
     multis = getattr(args, "multis", None) or []
     singles = getattr(args, "singles", None) or []
     if multis or singles:
@@ -1870,12 +1935,25 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                         file=sys.stderr,
                     )
                     continue
+                if int(row["disabled"]):
+                    print(
+                        f"warning: {row['alias']} is FILTERED — default-all runs skip it entirely "
+                        f"(no sync, no digest); included here because explicitly targeted",
+                        file=sys.stderr,
+                    )
                 cid = int(row["id"])
                 if cid not in seen_ids:
                     seen_ids.add(cid)
                     candidates.append(row)
     else:
-        candidates = list(store.list_board_channels())
+        # v0.51: FILTERED subscriptions drop out of the default enumeration entirely — no sync,
+        # no digest, reported once each (explicit -m/-s targets still bypass with narration above).
+        for r in store.list_board_channels():
+            if int(r["disabled"]):
+                filtered += 1
+                print(f"[{r['alias']}] FILTERED — skipping entirely (no sync, no digest)", flush=True)
+                continue
+            candidates.append(r)
 
     # Skip gate: a subscription is caught up only while SOME selected period still lacks its digest
     # file (multi-day backfill syncs once and digests only the missing days). Board aliases are fixed,
@@ -1931,6 +2009,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     done = f"Done: {digested} digest(s) written"
     if skipped:
         done += f", {skipped} skipped (digest exists)"
+    if filtered:
+        done += f", {filtered} filtered"
     print(done + f", {failures} error(s).")
     return 1 if failures else 0
 

@@ -718,7 +718,10 @@ def summarize_board(
     Presentation is thread-grouped like `board view`: posts split into per-thread sections ordered
     by OP-post datetime (the board_threads registry, never the thread number), both in the prompt
     and in the tail; frozen threads' history digests exactly like active ones. The header states how
-    many threads are represented in the period.
+    many threads are represented in the period. v0.51 read-time exclusion (SERIES only): posts stamped
+    into FILTERED threads stay stored but never reach prompt or tail — counted and annotated instead,
+    with an honest no-file note when every post of the period sits inside filtered threads; watch rows
+    carry no thread-level gate (their entity flag alone decides).
 
     The model prompt is the board system prompt (`_board_summarize_system_prompt`) with the same
     `[digest].language` directive as Telegram; progress lines match the Telegram shape so both
@@ -727,6 +730,20 @@ def summarize_board(
     rows = store.board_posts_in_range(int(row["id"]), period.start_utc.isoformat(), period.end_utc.isoformat())
     if not rows:
         print(f"[{alias}] no posts in period ({period.description})")
+        return None
+
+    # v0.51 read-time exclusion (SERIES only): filtered threads' posts stay stored but drop out of
+    # prompt and tail before anything else counts them — the hidden tally annotates stdout and header.
+    hidden = 0
+    if row["thread_num"] is None:
+        filt = {int(t["thread_num"]) for t in store.list_board_threads(int(row["id"])) if int(t["disabled"])}
+        if filt:
+            visible_rows = [r for r in rows if int(r["thread_num"]) not in filt]
+            hidden = len(rows) - len(visible_rows)
+            rows = visible_rows
+
+    if not rows:
+        print(f"[{alias}] all {hidden} post(s) in period sit in filtered thread(s) — nothing to summarize")
         return None
 
     kept = [r for r in rows if (r["text"] or "").strip()]  # file-only posts count in the header, never reach the prompt (rule 7)
@@ -738,7 +755,8 @@ def summarize_board(
     shaped = board_post_rows(kept)
     meta = {int(t["thread_num"]): (str(t["subject"] or ""), str(t["created_ts"] or "")) for t in store.list_board_threads(int(row["id"]))}
     sections = board_sections(shaped, meta)  # OP-datetime order — the same structure view prints and subscriptions lists by
-    print(f"[{alias}] {len(kept)} text post(s) — generating digest ...", flush=True)
+    hidden_note = f" ({hidden} post(s) hidden in filtered thread(s))" if hidden else ""
+    print(f"[{alias}] {len(kept)} text post(s) — generating digest ...{hidden_note}", flush=True)
 
     body = _chat(
         settings,
@@ -770,6 +788,7 @@ def summarize_board(
         + series_line
         + f"- Posts in period: {len(rows)} (post ids {shaped[0]['message_id']}–{shaped[-1]['message_id']})"
         + (f", skipped {skipped_empty} without text" if skipped_empty else "")
+        + (f", {hidden} hidden in filtered thread(s)" if hidden else "")
         + f"\n- Threads in period: {threads_in_period}\n"
         + f"- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"

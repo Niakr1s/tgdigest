@@ -1,24 +1,32 @@
 """Subscription manifests — JSON export/import of the stored subscription set between databases.
 
 v0.42 introduced the transfer story (`tgdigest export PATH` / `tgdigest import PATH`); v0.43 slimmed
-the format to its irreducible minimum (format_version 2). The manifest carries IDENTITY only — telegram
-channels under tg_id + token (+ disabled-topic state when non-empty), board series/watches under their
-natural keys (board+filter / watch number — never the surrogate id). What deliberately does NOT travel:
+the format to its irreducible minimum (format_version 2). The manifest carries IDENTITY + visibility
+state — telegram channels under tg_id + token (+ disabled-topic state when non-empty, + the channel's
+v0.51 FILTERED flag), board series/watches under their natural keys (board+filter / watch number —
+never the surrogate id; a filtered subscription carries its flag too, and a filtered SERIES additionally
+lists its filtered thread numbers). What deliberately does NOT travel:
 
 - posts/history, the users cache, forum-topic caches and board lifecycle rows — all re-derive on first
-  fetch/catch-up (watermarks derive from stored posts alone);
+  fetch/catch-up (watermarks derive from stored posts alone); an imported series' `disabled_threads`
+  are the ONE exception: they materialize as placeholder lifecycle rows (empty subject, import-time OP
+  stamp) inside the same transaction, because thread-level filter state has no other carrier — the first
+  sync's metadata refresh fills subject/OP time in place and never touches the flag;
 - registration/freshness stamps (`added_at`/`last_fetched_at`) — they describe the SOURCE machine and
   nothing gates on them (catch-up resumes from post-derived watermarks, never timestamps), so imported
   rows land with DB defaults instead: added now, fetched "never" until first sync.
 
-Format v2: marker `tgdigest-subs` + integer format_version, then one list per provider. NULL values are
-OMITTED keys — absent username/title/alias means None (legacy tokenless rows export as little as
-`{"tg_id": …}`), an empty disabled_topics is omitted too (absence = all enabled); watch rows carry only
-thread_num because their subject_filter sentinel is a pure function of it (`str(thread_num)`), rebuilt
-at import rather than dragged along. Serialization has NO volatile fields at all: channels sorted by
-tg_id, subs by alias, fixed key order inside every entry, indent=2 + ensure_ascii=False + trailing
-newline — the same store always serializes to byte-identical output. Import accepts format v2 ONLY;
-older or newer files fail cleanly naming the re-export fix.
+Format v3 (since this version): marker `tgdigest-subs` + integer format_version, then one list per
+provider. NULL values are OMITTED keys — absent username/title/alias means None (legacy tokenless rows
+export as little as `{"tg_id": …}`), an empty disabled_topics is omitted too (absence = all enabled);
+watch rows carry only thread_num because their subject_filter sentinel is a pure function of it
+(`str(thread_num)`), rebuilt at import rather than dragged along. v0.51's filters follow the same
+omission rule: `"disabled": true` appears ONLY on filtered entities (absent/false = visible) and
+`"disabled_threads"` only on filtered series with at least one such thread — a watch's thread flag is
+redundant with its entity flag, so it never travels. Serialization has NO volatile fields at all:
+channels sorted by tg_id, subs by alias, fixed key order inside every entry, indent=2 + ensure_ascii=False
++ trailing newline — the same store always serializes to byte-identical output. Import accepts format
+v3 ONLY; older or newer files fail cleanly naming the re-export fix.
 
 Import semantics — ATOMIC MERGE (rule 12's all-or-nothing pattern applied to migration): every entry is
 validated (shape, version guard, internal duplicates) and collision-checked against the target store
@@ -31,6 +39,7 @@ board tokens and vice versa.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 from typing import Any
@@ -41,7 +50,7 @@ from .config import ConfigError
 from .db import Store
 
 FORMAT_MARKER = "tgdigest-subs"
-CURRENT_FORMAT_VERSION = 2
+CURRENT_FORMAT_VERSION = 3
 
 # Same shape as boards.validate_board_code — but checked VERBATIM here (no trim/lowercase): a
 # manifest stores values exactly as the source database holds them, and import must not silently
@@ -54,8 +63,11 @@ def build_manifest(store: Store) -> dict[str, Any]:
 
     Omission rules keep the file minimal: NULL values are absent keys (absent username/title/alias =
     None; an empty disabled_topics is omitted = all enabled), and watch rows carry thread_num only —
-    their subject_filter sentinel is str(thread_num), rebuilt at import time. Deterministic with no
-    volatile fields: the same store always serializes to byte-identical output.
+    their subject_filter sentinel is str(thread_num), rebuilt at import time. v0.51 filters follow the
+    same rule: `"disabled": true` appears ONLY on filtered entities, and a filtered SERIES additionally
+    lists its sorted `disabled_threads` (a watch's thread flag is redundant with its entity flag — it
+    never travels). Deterministic with no volatile fields: the same store always serializes to
+    byte-identical output.
     """
     channels = []
     for r in sorted(store.list_channels(), key=lambda row: int(row["tg_id"])):
@@ -66,9 +78,11 @@ def build_manifest(store: Store) -> dict[str, Any]:
             entry["title"] = str(r["title"])
         if r["alias"]:
             entry["alias"] = str(r["alias"])
-        disabled = sorted(store.disabled_topic_ids(int(r["tg_id"])))
-        if disabled:   # absence means all enabled — an empty list is dead weight
-            entry["disabled_topics"] = disabled
+        disabled_topics = sorted(store.disabled_topic_ids(int(r["tg_id"])))
+        if disabled_topics:   # absence means all enabled — an empty list is dead weight
+            entry["disabled_topics"] = disabled_topics
+        if int(r["disabled"]):   # v0.51 entity visibility gate — absent/false = visible
+            entry["disabled"] = True
         channels.append(entry)
 
     subs = []
@@ -82,6 +96,20 @@ def build_manifest(store: Store) -> dict[str, Any]:
             # watch — sentinel omitted; str(thread_num) IS the stored filter, a pure function
             entry["thread_num"] = thread_num
         entry["alias"] = str(r["alias"])   # NOT NULL by schema — every board row carries one
+        if int(r["disabled"]):   # v0.51 entity visibility gate — absent/false = visible
+            entry["disabled"] = True
+        if thread_num is None:
+            # filtered threads ride along whenever there are any (the series' own flag state is
+            # irrelevant here — thread-level filtering applies even to a VISIBLE subscription);
+            # sorted + present-only keeps the byte-determinism contract intact. WATCHES never list
+            # them: their entity flag alone decides, so nothing redundant travels.
+            filtered_threads = sorted(
+                int(t["thread_num"])
+                for t in store.list_board_threads(int(r["id"]))
+                if int(t["disabled"])
+            )
+            if filtered_threads:
+                entry["disabled_threads"] = filtered_threads
         subs.append(entry)
 
     return {
@@ -161,6 +189,28 @@ def _require_pos_int(value: object, what: str) -> int:
     return int(value)
 
 
+def _optional_bool(value: object, what: str) -> bool:
+    """v0.51's filter flags: absent means visible (False); anything present must be a real JSON
+    boolean — export only ever writes `true`, but hand-edited files may carry an explicit false."""
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ConfigError(f"{what} must be a boolean or absent (found {value!r})")
+    return value
+
+
+def _thread_num_list(value: object, what: str) -> list[int]:
+    """A `disabled_threads` list — positive integers, no duplicates; order is never enforced here
+    (import materializes them sorted, exactly like export writes them)."""
+    if not isinstance(value, list) or any(
+        isinstance(t, bool) or not isinstance(t, int) or t <= 0 for t in value
+    ):
+        raise ConfigError(f"{what} must be a list of positive integers (found {value!r})")
+    if len(set(value)) != len(value):
+        raise ConfigError(f"{what} lists the same thread twice ({value!r})")
+    return [int(t) for t in value]
+
+
 def _section(data: dict[str, Any], provider: str, key: str) -> list[Any]:
     sec = data.get(provider)
     if not isinstance(sec, dict) or not isinstance(sec.get(key), list):
@@ -218,6 +268,7 @@ def validate_manifest(data: dict[str, Any]) -> None:
             raise ConfigError(f"{label}: disabled_topics must be a list of positive integers (found {disabled!r})")
         if len(set(disabled)) != len(disabled):
             raise ConfigError(f"{label}: disabled_topics lists the same topic twice ({disabled!r})")
+        _optional_bool(ch.get("disabled"), f"{label}: disabled")   # v0.51 entity visibility gate
 
         # pool uniqueness WITHIN the manifest: one token per entity across aliases + usernames; an
         # entry's OWN alias equalling its own username stays legal (v0.41 self-equality), another
@@ -257,6 +308,16 @@ def validate_manifest(data: dict[str, Any]) -> None:
         if not valid_alias(alias):
             raise ConfigError(f"board subscription '{alias}': invalid token — [a-z0-9_], 2–40 chars")
         label = _entry_label("board", s)
+        _optional_bool(s.get("disabled"), f"{label}: disabled")   # v0.51 entity visibility gate
+        if "disabled_threads" in s:
+            # thread-level filter state exists for SERIES only — a watch's single tracked thread has
+            # no granularity below the subscription, so its flag rides on `disabled` alone
+            if thread_num is not None:
+                raise ConfigError(
+                    f"{label}: disabled_threads belongs to series rows only — a watch's visibility "
+                    "is decided by its 'disabled' flag alone"
+                )
+            _thread_num_list(s["disabled_threads"], f"{label}: disabled_threads")
 
         pair = (board, str(thread_num) if thread_num is not None else subject_filter)
         if alias in seen_aliases:
@@ -312,6 +373,7 @@ def apply_manifest(store: Store, data: dict[str, Any]) -> tuple[int, int, int, i
         tg_plan.append((
             tg_id, username, ch.get("title"), alias,
             [int(t) for t in ch.get("disabled_topics", [])],
+            bool(ch.get("disabled")),   # v0.51 entity visibility gate — absent = visible
         ))
 
     # --- phase 1b: boards -------------------------------------------------------------------------
@@ -333,25 +395,41 @@ def apply_manifest(store: Store, data: dict[str, Any]) -> tuple[int, int, int, i
                 f"cannot import board subscription '{alias}' ({board}/{subject_filter}): "
                 f"the token {alias!r} is already taken — it is {describe_subscription(holder)}"
             )
-        bd_plan.append((board, subject_filter, thread_num, alias))
+        bd_plan.append((
+            board, subject_filter, thread_num, alias,
+            bool(s.get("disabled")),   # v0.51 entity visibility gate — absent = visible
+            sorted(int(t) for t in s.get("disabled_threads", [])) if thread_num is None else [],   # series-only placeholder carriers
+        ))
 
     # --- phase 2: one transaction ------------------------------------------------------------------
     try:
-        for tg_id, username, title, alias, disabled in tg_plan:
+        for tg_id, username, title, alias, disabled_topics, entity_disabled in tg_plan:
             conn.execute(
-                "INSERT INTO channels (tg_id, username, title, alias) VALUES (?, ?, ?, ?)",
-                (tg_id, username, title, alias),   # added_at defaults to now; last_fetched_at stays NULL
+                "INSERT INTO channels (tg_id, username, title, alias, disabled) VALUES (?, ?, ?, ?, ?)",
+                (tg_id, username, title, alias, 1 if entity_disabled else 0),   # added_at defaults to now; last_fetched_at stays NULL
             )
-            for tid in disabled:
+            for tid in disabled_topics:
                 conn.execute(
                     "INSERT OR IGNORE INTO disabled_topics (tg_id, topic_id) VALUES (?, ?)",
                     (tg_id, tid),
                 )
-        for board, subject_filter, thread_num, alias in bd_plan:
-            conn.execute(
-                "INSERT INTO board_channels (board, subject_filter, thread_num, alias) VALUES (?, ?, ?, ?)",
-                (board, subject_filter, thread_num, alias),
+        for board, subject_filter, thread_num, alias, entity_disabled, disabled_threads in bd_plan:
+            cur = conn.execute(
+                "INSERT INTO board_channels (board, subject_filter, thread_num, alias, disabled) VALUES (?, ?, ?, ?, ?)",
+                (board, subject_filter, thread_num, alias, 1 if entity_disabled else 0),
             )
+            if disabled_threads:
+                # The manifest's ONLY carrier for thread-level filter state: placeholder lifecycle
+                # rows (empty subject, import-time OP stamp — the first sync's metadata refresh fills
+                # both in place and its ON CONFLICT branch never touches `disabled`, so an imported
+                # thread filter survives healing). INSERT OR IGNORE keeps a re-imported pair harmless.
+                now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+                for tn in disabled_threads:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO board_threads (channel_id, thread_num, subject, created_ts, active, disabled) "
+                        "VALUES (?, ?, '', ?, 1, 1)",
+                        (cur.lastrowid, tn, now_iso),
+                    )
         conn.commit()
     except Exception as exc:  # noqa: BLE001 — any write failure must leave zero residue, cleanly
         conn.rollback()

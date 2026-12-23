@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS channels (
     alias           TEXT,                         -- user-chosen spec token (`-a` at subscribe time); NULL until assigned — never auto-generated anymore
     whole_channel   INTEGER NOT NULL DEFAULT 1,   -- legacy enrollment flag: every stored channel is enrolled whole since v0.40 (topic-only shells are gone — the migration deletes any leftovers)
     added_at        TEXT NOT NULL DEFAULT (datetime('now')),
-    last_fetched_at TEXT                          -- ISO-8601 UTC of the most recent successful fetch
+    last_fetched_at TEXT,                         -- ISO-8601 UTC of the most recent successful fetch
+    disabled        INTEGER NOT NULL DEFAULT 0    -- v0.51 read-time visibility gate: default-all summarize skips the scope entirely, explicit view/summarize targets bypass with narration; fetch/update NEVER consult it — store-all philosophy keeps toggling instantly lossless
 );
 CREATE INDEX IF NOT EXISTS idx_channels_username ON channels(username);
 
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS board_channels (
     alias           TEXT NOT NULL UNIQUE,         -- user-chosen token (`-a`); unique within the board namespace only — telegram aliases never reserve against it
     added_at        TEXT NOT NULL DEFAULT (datetime('now')),
     last_fetched_at TEXT,                         -- ISO-8601 UTC of the most recent successful board fetch
+    disabled        INTEGER NOT NULL DEFAULT 0,   -- v0.51 read-time visibility gate — same semantics as channels.disabled: default-all summarize skips, explicit targets bypass with narration, fetch/update never consult it (a WATCH's thread flag lives on its own row; entity-level gating alone decides)
     UNIQUE(board, subject_filter)                 -- re-subscribing the exact same pair is detected before any network work
 );
 
@@ -131,6 +133,7 @@ CREATE TABLE IF NOT EXISTS board_threads (
     subject     TEXT NOT NULL DEFAULT '',-- cached thread title from the listing; refreshed when seen live
     created_ts  TEXT NOT NULL,           -- ISO-8601 UTC of the OP post (thread "newness" key)
     active      INTEGER NOT NULL DEFAULT 1,  -- 1 = seen in a live listing → polled; 0 = frozen history
+    disabled    INTEGER NOT NULL DEFAULT 0,  -- v0.51 read-time gate: excluded from series view/digest grouping (hidden-count annotation); no bypass at thread granularity — only the subscription-level flag has one
     UNIQUE(channel_id, thread_num)       -- one lifecycle row per thread per subscription
 );
 
@@ -149,6 +152,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "whole_channel" not in cols:
         # Existing rows were all whole-channel subscriptions under the old regime — DEFAULT 1 enrolls them.
         conn.execute("ALTER TABLE channels ADD COLUMN whole_channel INTEGER NOT NULL DEFAULT 1")
+    # v0.51 visibility gates: additive on both providers and on board thread lifecycle — every
+    # existing row lands visible (DEFAULT 0), so migration never changes any current behavior.
+    if "disabled" not in cols:
+        conn.execute("ALTER TABLE channels ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
     post_cols = {row["name"] for row in conn.execute("PRAGMA table_info(posts)")}
     if "reply_to_msg_id" not in post_cols:
         conn.execute("ALTER TABLE posts ADD COLUMN reply_to_msg_id INTEGER")
@@ -181,6 +188,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
     bc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(board_channels)")}
     if "thread_num" not in bc_cols:
         conn.execute("ALTER TABLE board_channels ADD COLUMN thread_num INTEGER")
+    if "disabled" not in bc_cols:
+        conn.execute("ALTER TABLE board_channels ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+    bt_cols = {row["name"] for row in conn.execute("PRAGMA table_info(board_threads)")}
+    if "disabled" not in bt_cols:
+        # Lifecycle rows may not exist yet on very old DBs (backfill below runs after); the column
+        # itself is owed by SCHEMA either way.
+        conn.execute("ALTER TABLE board_threads ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_board_watch ON board_channels(board, thread_num) WHERE thread_num IS NOT NULL"
     )
@@ -337,6 +351,7 @@ class Store:
                    c.title,
                    c.alias,
                    c.whole_channel,
+                   c.disabled,
                    COUNT(p.id)  AS post_count,
                    MAX(p.date)  AS latest_post,
                    c.last_fetched_at
@@ -355,6 +370,13 @@ class Store:
         """Assign/clear a channel's spec alias. The partial unique index rejects duplicates —
         callers evict/validate first (see aliases.py); an IntegrityError means a bug upstream."""
         self._conn.execute("UPDATE channels SET alias = ? WHERE tg_id = ?", (alias, tg_id))
+        self._conn.commit()
+
+    def set_channel_disabled(self, tg_id: int, disabled: bool) -> None:
+        """Flip one channel's v0.51 visibility gate — read-time only: default-all summarize skips the
+        scope entirely and explicit view/summarize targets narrate their bypass on stderr; fetch/update
+        never consult it, so every post stays stored either way (toggling is instantly lossless)."""
+        self._conn.execute("UPDATE channels SET disabled = ? WHERE tg_id = ?", (1 if disabled else 0, tg_id))
         self._conn.commit()
 
     def remove_channel(self, tg_id: int) -> bool:
@@ -628,6 +650,7 @@ class Store:
         return self._conn.execute(
             """
             SELECT b.id, b.board, b.subject_filter, b.thread_num, b.alias, b.added_at, b.last_fetched_at,
+                   b.disabled,
                    COUNT(p.id) AS post_count, MAX(p.date) AS latest_post
             FROM board_channels b
             LEFT JOIN board_posts p ON p.channel_id = b.id
@@ -641,6 +664,16 @@ class Store:
         self._conn.execute(
             "UPDATE board_channels SET last_fetched_at = ? WHERE id = ?",
             (when_iso, channel_id),
+        )
+        self._conn.commit()
+
+    def set_board_channel_disabled(self, channel_id: int, disabled: bool) -> None:
+        """Flip one subscription's v0.51 visibility gate — the board twin of set_channel_disabled,
+        read-time only and never consulted by fetch/update. For a watch this entity flag alone decides
+        (its tracked thread has no separate gating); for a series it gates the whole scope."""
+        self._conn.execute(
+            "UPDATE board_channels SET disabled = ? WHERE id = ?",
+            (1 if disabled else 0, channel_id),
         )
         self._conn.commit()
 
@@ -734,6 +767,16 @@ class Store:
         self._conn.execute(
             "UPDATE board_threads SET active = ? WHERE channel_id = ? AND thread_num = ?",
             (1 if active else 0, channel_id, thread_num),
+        )
+        self._conn.commit()
+
+    def set_board_thread_disabled(self, channel_id: int, thread_num: int, disabled: bool) -> None:
+        """Flip one tracked thread's v0.51 read-time gate — excluded from the series' view/digest
+        grouping with a hidden-count annotation (no bypass at thread granularity; only the
+        subscription-level flag has one). Independent of `active`: frozen AND filtered shows both."""
+        self._conn.execute(
+            "UPDATE board_threads SET disabled = ? WHERE channel_id = ? AND thread_num = ?",
+            (1 if disabled else 0, channel_id, thread_num),
         )
         self._conn.commit()
 

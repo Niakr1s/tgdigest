@@ -2806,7 +2806,7 @@ sub2_txt = out_sub2.getvalue()
 sub2_lines = sub2_txt.splitlines()
 assert rc_sub2 == 0, (rc_sub2, sub2_txt[:300])
 assert "ALIAS" in sub2_lines[0] and "TITLE" in sub2_lines[0] and "LAST FETCH" in sub2_lines[0], sub2_lines[0]
-firsts = {ln.split()[0] for ln in sub2_lines[1:] if ln.strip() and not ln.startswith("    ")}
+firsts = {(ln.split()[1] if ln.startswith(("[x]", "[ ]")) else ln.split()[0]) for ln in sub2_lines[1:] if ln.strip() and not ln.startswith("    ")}
 assert "aliasview" in firsts, "aliased channel leads with its token"
 assert "@unfilledchan" in firsts, "username'd channel without a stored alias falls back to @username"
 assert "5120" in firsts, "never-named channel shows its bare numeric id (no tg prefix since v0.41)"
@@ -4389,8 +4389,8 @@ with contextlib.redirect_stdout(out_al2):
     rc_al2 = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
 assert rc_al2 == 0 and "watched_two" in out_al2.getvalue(), out_al2.getvalue()
 assert bmod.thread_url("s", 42) not in out_al2.getvalue()                  # URLs are gone from subs lines
-assert any(l.startswith("gnulinux") and "[multi]" in l for l in out_al2.getvalue().splitlines())    # series marker
-assert any(l.startswith("watched_two") and "s/42 [single]" in l for l in out_al2.getvalue().splitlines())   # watch marker
+assert any((not l.startswith("    ")) and "gnulinux" in l and "[multi]" in l for l in out_al2.getvalue().splitlines())    # series marker (v0.51: header rows lead with a [x]/[ ] state marker)
+assert any((not l.startswith("    ")) and "watched_two" in l and "s/42 [single]" in l for l in out_al2.getvalue().splitlines())   # watch marker
 
 # prompted watch add (no -a): shape garbage -> taken token re-ask naming its holder -> accepted token,
 # fetch-first add stores the row exactly like an explicit `-a` would have
@@ -4568,7 +4568,7 @@ with contextlib.redirect_stdout(out_sub), contextlib.redirect_stderr(err_sub):
     rc_sub = cli_mod.main(["board", "subscriptions", "--config", "boardcfg.toml"])
 assert rc_sub == 0 and err_sub.getvalue() == ""
 assert "upd_series" in out_sub.getvalue() and "s/GNULinux thread [multi]" in out_sub.getvalue()   # alias header row carries spec + kind marker + stats columns
-assert any(l.startswith("upd_series") and "[multi]" in l for l in out_sub.getvalue().splitlines())   # v0.49: series cells carry the [multi] kind marker
+assert any((not l.startswith("    ")) and "upd_series" in l and "[multi]" in l for l in out_sub.getvalue().splitlines())   # v0.49: series cells carry the [multi] kind marker (v0.51: header rows lead with a [x]/[ ] state marker)
 assert "#702" not in out_sub.getvalue()                               # frozen threads stay hidden by default
 assert out_sub.getvalue().index("#901") < out_sub.getvalue().index("#701")   # OP time ascending (901 opened earliest)
 assert "op 2026-12-17 15:00 → last 2026-12-17 16:00 · 2 post(s)" in out_sub.getvalue()   # adopted thread: system-local OP stamp, latest-stored-post stamp, count — NO URL (v0.49)
@@ -4910,8 +4910,8 @@ c_lines = out_c.splitlines()
 header_idx = next(i for i, l in enumerate(c_lines) if l.startswith("ALIAS"))
 alias_rows = [l for l in c_lines[header_idx + 1:] if l.strip() and not l.startswith("    ")]
 assert len(alias_rows) == 2                                     # both subscriptions listed (one header row each)
-assert any(l.startswith("s_gnulinux_thread") and "GNULinux thread" in l for l in alias_rows)
-assert any(l.startswith("s_other") for l in alias_rows)
+assert any("s_gnulinux_thread" in l and "GNULinux thread" in l for l in alias_rows)   # v0.51: header rows lead with a [x]/[ ] state marker inside the ALIAS cell
+assert any("s_other" in l for l in alias_rows)
 # every catch-up above ran against an EMPTY listing — threads 7/8 vanished from it, so the lifecycle froze them:
 # the default view hides frozen threads entirely (no active threads under either subscription)
 assert "(no active threads)" in out_c and "#7" not in out_c and "[inactive]" not in out_c
@@ -5023,7 +5023,7 @@ assert f"[s_424242] {watch_path} exists — skipping (-f to regenerate)" in out_
 # indented thread line from the lifecycle registry seeded at add time; NO URL on either (v0.49)
 rc_wsl, out_wsl, err_wsl = run_board("board", "subscriptions")
 assert rc_wsl == 0 and err_wsl == ""
-assert any(l.startswith("s_424242") and "s/424242 [single]" in l for l in out_wsl.splitlines())   # alias header row — kind-aware spec cell
+assert any((not l.startswith("    ")) and "s_424242" in l and "s/424242 [single]" in l for l in out_wsl.splitlines())   # alias header row — kind-aware spec cell (v0.51: leads with a state marker)
 assert "#424242" in out_wsl and "https://2ch.su/s/res/424242.html" not in out_wsl      # thread line present, NO URL (v0.49)
 assert "[inactive]" not in out_wsl                                                        # alive watch — no marker
 
@@ -5309,7 +5309,7 @@ print("PASS global commands: top-level update/summarize span both providers (no 
       " lists both providers read-only — telegram first, board second under shared banners, with --all"
       " passing through to the frozen-board side only")
 
-# --- subs manifest export/import (format v2 since v0.43): identity-only transfer between databases ----
+# --- subs manifest export/import (format v3 since v0.51; identity + conditional visibility state) ----
 from tgdigest import manifest as mf  # noqa: E402
 
 for _mcfg in ("manifest_a", "manifest_b", "manifest_c", "manifest_d", "manifest_e"):
@@ -5324,7 +5324,9 @@ credentials = "{_mcfg}_creds.toml"
 # Seed the SOURCE store: three telegram channels (insertion order deliberately unsorted — export must
 # sort by tg_id), one legacy tokenless row, plus a board series and a watch. No posts anywhere and no
 # freshness stamps: this is a SUBS-only manifest — history, lifecycle rows, the users cache AND
-# registration/freshness timestamps never travel (imported rows land with DB defaults).
+# registration/freshness timestamps never travel (imported rows land with DB defaults). Nothing here is
+# FILTERED either — which pins v3's omission rule from the absent side: with no filters set, entries are
+# exactly what v2 wrote (filter carriage itself is pinned in the v0.51 section below).
 MA1, MA2, MA3 = 9001, 9002, 9003
 st_ma = Store(load_settings("manifest_a.toml").paths.db)
 st_ma.add_channel(MA3, "gamma_chan", "Gamma Forum")
@@ -5338,13 +5340,15 @@ st_ma.add_board_subscription("s", "3754911", "watched", thread_num=3754911)   # 
 
 data_a = mf.build_manifest(st_ma)
 
-# A) format v2 contract — identity ONLY: no timestamp/generator/exported_at keys anywhere; NULL values
-#    are OMITTED keys; subs-only (no posts/users); deterministic order with NO volatile fields at all
+# A) format v3 contract — identity + conditional visibility state: no timestamp/generator/exported_at
+#    keys anywhere; NULL values are OMITTED keys; subs-only (no posts/users); deterministic order with
+#    NO volatile fields at all. Unfiltered stores serialize exactly as v2 did — `"disabled"`/`"disabled_threads"`
+#    keys appear ONLY on filtered entities (pinned in the v0.51 section below).
 blob_a = mf.dumps_manifest(data_a)
 assert set(data_a) == {"format", "format_version", "telegram", "boards"}
-assert data_a["format"] == mf.FORMAT_MARKER and data_a["format_version"] == 2
+assert data_a["format"] == mf.FORMAT_MARKER and data_a["format_version"] == 3
 for _ghost in ("added_at", "last_fetched_at", "exported_at", "generator", "posts", "users"):
-    assert _ghost not in blob_a, f"the v2 manifest must not carry {_ghost!r} anywhere"
+    assert _ghost not in blob_a, f"the manifest must not carry {_ghost!r} anywhere"
 assert set(data_a["telegram"]) == {"channels"}
 chans = {c["tg_id"]: c for c in data_a["telegram"]["channels"]}
 assert [c["tg_id"] for c in data_a["telegram"]["channels"]] == [MA1, MA2, MA3], \
@@ -5440,15 +5444,18 @@ with contextlib.redirect_stdout(out_y), contextlib.redirect_stderr(err_y):
 assert rc_col2 == 2 and "series 'busyalias'" in err_y.getvalue(), (rc_col2, err_y.getvalue())
 assert [r["tg_id"] for r in st_md.list_channels()] == [], "board failure must not write telegram rows either"
 
-# G) format guards: wrong marker / future version / an actual v1 file / garbage JSON / missing file — clean rc-2 errors, store untouched
+# G) format guards: wrong marker / future version / actual old-format files (v1 AND v2 — both predate the
+#    filter-carrying v3) / garbage JSON / missing file — clean rc-2 errors, store untouched
 Path("manifest_bad_marker.json").write_text(mf.dumps_manifest({**data_a, "format": "nope"}), encoding="utf-8")
 Path("manifest_bad_version.json").write_text(mf.dumps_manifest({**data_a, "format_version": 999}), encoding="utf-8")
-Path("manifest_v1.json").write_text(mf.dumps_manifest({**data_a, "format_version": 1}), encoding="utf-8")   # the old format — refused with re-export guidance
+Path("manifest_v1.json").write_text(mf.dumps_manifest({**data_a, "format_version": 1}), encoding="utf-8")   # pre-v0.43 format — refused with re-export guidance
+Path("manifest_v2.json").write_text(mf.dumps_manifest({**data_a, "format_version": 2}), encoding="utf-8")   # the v0.43–v0.50 format — likewise refused; re-export carries the filters
 Path("manifest_garbage.json").write_text("{not json", encoding="utf-8")
 for _argv_guard, _needle in (
     (["import", "manifest_bad_marker.json", "--config", "manifest_b.toml"], "tgdigest-subs"),
     (["import", "manifest_bad_version.json", "--config", "manifest_b.toml"], "not supported"),
     (["import", "manifest_v1.json", "--config", "manifest_b.toml"], "re-export"),
+    (["import", "manifest_v2.json", "--config", "manifest_b.toml"], "re-export"),
     (["import", "manifest_garbage.json", "--config", "manifest_b.toml"], "not valid JSON"),
     (["import", "manifest_absent.json", "--config", "manifest_b.toml"], "not found"),
 ):
@@ -5483,7 +5490,7 @@ selfeq = json.loads(json.dumps(data_a))
 next(c for c in selfeq["telegram"]["channels"] if c["tg_id"] == MA1)["alias"] = "alpha_chan"   # token == own username: legal since v0.41
 mf.validate_manifest(selfeq)
 
-# H2) watch sentinel rebuild end-to-end: a hand-written v2 entry WITHOUT the filter imports cleanly and
+# H2) watch sentinel rebuild end-to-end: a hand-written minimal entry WITHOUT the filter imports cleanly and
 #     stores str(thread_num) as its subject_filter — the invariant lives in storage, never in the file
 Path("manifest_min_watch.json").write_text(mf.dumps_manifest({
     "format": mf.FORMAT_MARKER,
@@ -5525,14 +5532,381 @@ st_ma.close()
 st_mb.close()
 st_mc.close()
 st_md.close()
-print("PASS subs manifest export/import (format v2): identity-only JSON contract — no timestamp/generator/exported_at"
+print("PASS subs manifest export/import (format v3): identity + conditional visibility state — no timestamp/generator/exported_at"
       ' keys anywhere, NULL values are omitted entries (the tokenless row exports as its {"tg_id","title"} entry'
-      " alone, empty disabled_topics omitted), watch sentinels dropped as str(thread_num) pure functions; unconditional byte"
+      " alone, empty disabled_topics omitted), watch sentinels dropped as str(thread_num) pure functions; unfiltered stores serialize"
+      " exactly as v2 did (filter keys appear only on filtered entities — pinned in the v0.51 section); unconditional byte"
       " determinism; fresh-store round-trip re-serializes to EXACTLY the source with imported rows landing on DB"
       " defaults (added now / fetched never) and both providers' listings matching token-for-token; merge idempotency;"
-      " cross-holder telegram/board collisions rc-2 naming the holder with ZERO residue across phases; v1/future-format"
+      " cross-holder telegram/board collisions rc-2 naming the holder with ZERO residue across phases; v1/v2/future-format"
       " files refused rc-2 with re-export guidance before any write; sentinel rebuilt from thread_num in storage; shape/"
       "duplicate validation pins incl. legal self-equality; imported tokenless rows keep rule 9's digest refusal")
+
+# --- v0.51 visibility filters: persisted gates honored at read time by view/summarize -------------
+# Own scratch state throughout (dedicated configs/stores) — the shared store's channel set is never touched,
+# so every other section's default-all counts stay valid.
+
+for _fcfg in ("filter_a", "filter_b"):
+    Path(f"{_fcfg}.toml").write_text(f"""\
+[paths]
+db = "{_fcfg}.db"
+session = "{_fcfg}.session"
+out_dir = "{_fcfg}_out"
+credentials = "{_fcfg}_creds.toml"
+""")
+
+# A) legacy migration + DB-layer units on a simulated pre-v0.51 database: the three `disabled` columns are
+#    owed by _migrate with DEFAULT 0 (every existing row lands visible), setters flip them, and the flag is
+#    orthogonal to lifecycle state — listing metadata refreshes NEVER erase filter state.
+mig51 = Path("legacy_v051.db")
+s_m51 = Store(mig51)
+s_m51.add_channel(9501, "filtleg", "Legacy Channel")
+s_m51.set_channel_alias(9501, "filtleg")
+s_m51.insert_posts(9501, [(1, "2026-12-14T10:00:00+00:00", "legacy stored post")])
+leg_cid = s_m51.add_board_subscription("s", "Legacy thread", "legsub")
+s_m51.adopt_board_thread(leg_cid, 7, "Old thread", "2026-12-13T10:00:00+00:00")
+for _t in ("channels", "board_channels", "board_threads"):   # simulate a database created before v0.51
+    s_m51.conn.execute(f"ALTER TABLE {_t} DROP COLUMN disabled")
+s_m51.close()
+s_m51 = Store(mig51)   # reopen -> the additive migration re-adds each column, existing rows all visible (DEFAULT 0)
+for _t in ("channels", "board_channels", "board_threads"):
+    assert "disabled" in {r["name"] for r in s_m51.conn.execute(f"PRAGMA table_info({_t})")}, f"{_t} must gain the gate column"
+leg_ch = next(iter(s_m51.list_channels()))
+assert int(leg_ch["post_count"]) == 1 and int(leg_ch["disabled"]) == 0, "migrated rows stay visible with their data intact"
+s_m51.set_channel_disabled(9501, True)
+assert int(next(iter(s_m51.list_channels()))["disabled"]) == 1, "entity gate setter must land in list_columns output"
+s_m51.set_channel_disabled(9501, False)   # toggling back is instantly lossless — store-all philosophy
+leg_bd = next(iter(s_m51.list_board_channels()))
+assert int(leg_bd["disabled"]) == 0
+s_m51.set_board_channel_disabled(leg_cid, True)
+assert int(next(iter(s_m51.list_board_channels()))["disabled"]) == 1
+s_m51.set_board_thread_disabled(leg_cid, 7, True)
+_thr = s_m51.list_board_threads(leg_cid)[0]
+assert int(_thr["disabled"]) == 1 and int(_thr["active"]) == 1, "thread gate is independent of lifecycle state"
+s_m51.set_board_thread_active(leg_cid, 7, False)
+_thr = s_m51.list_board_threads(leg_cid)[0]
+assert int(_thr["active"]) == 0 and int(_thr["disabled"]) == 1, "freeze + filter coexist on one row"
+s_m51.adopt_board_thread(leg_cid, 7, "Renamed thread", "2026-12-14T10:00:00+00:00")   # listing metadata refresh
+_thr = s_m51.list_board_threads(leg_cid)[0]
+assert str(_thr["subject"]) == "Renamed thread" and int(_thr["disabled"]) == 1, \
+    "metadata refresh updates subject/OP time but NEVER touches the filter flag"
+s_m51.close()
+mig51.unlink()
+
+# B) fixture store: two telegram channels (one FILTERED), three board series — one entity-filtered, one
+#    with a filtered thread + a frozen-and-filtered thread, one whose ONLY posts sit in a filtered thread.
+st_fa = Store(load_settings("filter_a.toml").paths.db)
+set_fa = load_settings("filter_a.toml")
+TG_FILT, TG_VIS = 9601, 9602
+D1, D2 = "2026-12-18", "2026-12-19"   # plain past days relative to any real run date; noon-UTC keeps them inside one local day under every tz
+
+st_fa.add_channel(TG_FILT, None, "Filtered Demo")
+st_fa.set_channel_alias(TG_FILT, "filtchan")
+st_fa.set_channel_disabled(TG_FILT, True)   # the FILTERED telegram channel — default-all summarize skips it
+st_fa.insert_posts(TG_FILT, [(1, f"{D1}T12:00:00+00:00", "filtered channel post one")])
+st_fa.add_channel(TG_VIS, None, "Visible Demo")
+st_fa.set_channel_alias(TG_VIS, "vischan")
+st_fa.insert_posts(TG_VIS, [(1, f"{D1}T12:00:00+00:00", "visible channel post one")])
+
+cid_skip = st_fa.add_board_subscription("s", "Skip series", "bskip")       # entity FILTERED; thread unfiltered
+st_fa.set_board_channel_disabled(cid_skip, True)
+st_fa.adopt_board_thread(cid_skip, 201, "Skip thread", f"{D1}T10:00:00+00:00")
+st_fa.add_board_posts(cid_skip, [(201, 2001, f"{D1}T12:00:00+00:00", "bskip post two-oh-one")])
+
+cid_vis = st_fa.add_board_subscription("s", "Vis series", "bvis")          # visible; thread-level gating inside
+st_fa.adopt_board_thread(cid_vis, 101, "Visible thread", f"{D1}T09:00:00+00:00")
+st_fa.add_board_posts(cid_vis, [(101, 1001, f"{D1}T12:00:00+00:00", "bvis post one-oh-one TEXT-A")])
+st_fa.adopt_board_thread(cid_vis, 102, "Filtered thread", f"{D1}T09:30:00+00:00")
+st_fa.set_board_thread_disabled(cid_vis, 102, True)
+st_fa.add_board_posts(cid_vis, [(102, 1002, f"{D1}T12:30:00+00:00", "bvis post one-oh-two TEXT-B")])
+st_fa.adopt_board_thread(cid_vis, 103, "Frozen filtered thread", f"{D1}T08:00:00+00:00")
+st_fa.set_board_thread_active(cid_vis, 103, False)
+st_fa.set_board_thread_disabled(cid_vis, 103, True)
+
+cid_only = st_fa.add_board_subscription("s", "Only filt", "bonly")         # visible entity; its ONE thread filtered
+st_fa.adopt_board_thread(cid_only, 301, "Only filtered thread", f"{D2}T09:00:00+00:00")
+st_fa.set_board_thread_disabled(cid_only, 301, True)
+st_fa.add_board_posts(cid_only, [(301, 3001, f"{D2}T12:00:00+00:00", "bonly post three-oh-one TEXT-C")])
+
+# C) subs listings carry the topics-style state markers on BOTH providers — header rows of telegram
+#    channels and board subscriptions alike, plus board thread lines; frozen + filtered shows both.
+out_fa = io.StringIO()
+with contextlib.redirect_stdout(out_fa):
+    rc_fa = cli_mod.main(["telegram", "subs", "--config", "filter_a.toml"])
+fa_txt = out_fa.getvalue()
+assert rc_fa == 0 and "[x] vischan" in fa_txt and "[ ] filtchan" in fa_txt, fa_txt
+
+out_fb = io.StringIO()
+with contextlib.redirect_stdout(out_fb):
+    rc_fb = cli_mod.main(["board", "subs", "--config", "filter_a.toml"])
+fb_txt = out_fb.getvalue()
+assert rc_fb == 0 and "[ ] bskip" in fb_txt and "[x] bvis" in fb_txt and "[x] bonly" in fb_txt, fb_txt
+assert "[x] #101" in fb_txt and "[ ] #102" in fb_txt and "[ ] #301" in fb_txt and "[x] #201" in fb_txt, fb_txt
+assert "#103" not in fb_txt, "frozen threads stay hidden from the default listing regardless of filter state"
+out_fb_all = io.StringIO()
+with contextlib.redirect_stdout(out_fb_all):
+    rc_fba = cli_mod.main(["board", "subs", "--all", "--config", "filter_a.toml"])
+assert rc_fba == 0 and "[ ] #103 [inactive]" in out_fb_all.getvalue(), \
+    f"frozen + filtered combo must show both states: {out_fb_all.getvalue()}"
+
+# the aggregated top-level listing inherits both sections bit-for-bit (pure composition, zero network)
+out_fg = io.StringIO()
+with contextlib.redirect_stdout(out_fg):
+    rc_fg = cli_mod.main(["subscriptions", "--config", "filter_a.toml"])
+fg_txt = out_fg.getvalue()
+assert rc_fg == 0 and "[ ] filtchan" in fg_txt.partition("Board subscriptions:")[0] \
+    and "[ ] bskip" in fg_txt.partition("Board subscriptions:")[2], fg_txt
+
+# D) telegram summarize — default-all skips FILTERED channels ENTIRELY (no catch-up task, no LLM call),
+#    one honest stdout line each; explicit targets bypass with a stderr narration.
+real_fetch_v51 = cli_mod._fetch_phase
+real_chat_v51 = dg._chat
+v51_tasks: list = []
+
+
+async def spy_v51(settings_, store_, spec_list, **kw):
+    v51_tasks.append(list(spec_list))
+    rows = store_.list_channels()
+    by_user = {(r["username"] or "").lower(): r for r in rows if r["username"]}
+    by_id = {int(r["tg_id"]) for r in rows}
+    results = []
+    for s in spec_list:
+        spec, tid = s if isinstance(s, tuple) else (s, None)
+        tg = int(spec) if isinstance(spec, int) else (by_user.get(str(spec).lower()) or {}).get("tg_id", 0)
+        results.append(FetchResult(tg_id=tg, username=None, title=None, new_posts=0, thread_id=tid))
+    assert all(int(s) in by_id for s in spec_list if isinstance(s, int)), "spy only ever sees stored channels"
+    return results, 0
+
+
+v51_llm: list = []
+dg._chat = lambda s_, sys_p, user_c: (v51_llm.append(user_c), "Filter digest body.")[-1]
+
+try:
+    cli_mod._fetch_phase = spy_v51
+    out_s1 = io.StringIO()
+    with contextlib.redirect_stdout(out_s1):
+        rc_s1 = cli_mod.main(["telegram", "summarize", "--config", "filter_a.toml", "--day", D1])
+    stdout_s1 = out_s1.getvalue()
+    assert rc_s1 == 0, (rc_s1, stdout_s1)
+    assert "[filtchan] FILTERED — skipping entirely (no catch-up, no digest)" in stdout_s1, stdout_s1
+    assert ", 1 filtered" in stdout_s1 and "Done: 1 digest(s) written" in stdout_s1, stdout_s1
+    assert v51_tasks[-1] == [TG_VIS], f"default-all must not queue the filtered channel: {v51_tasks}"
+    f_vis = set_fa.paths.out_dir / D1 / f"telegram_vischan_{D1}.md"
+    f_filt = set_fa.paths.out_dir / D1 / f"telegram_filtchan_{D1}.md"
+    assert f_vis.is_file() and "Filter digest body." in f_vis.read_text(), f"visible channel digested: {f_vis}"
+    assert not f_filt.exists(), "a FILTERED scope must never produce a file on the default path"
+
+    # explicit target bypasses — narrated, caught up, digested like any other scope
+    v51_tasks.clear()
+    err_s2 = io.StringIO()
+    out_s2 = io.StringIO()
+    with contextlib.redirect_stdout(out_s2), contextlib.redirect_stderr(err_s2):
+        rc_s2 = cli_mod.main(["telegram", "summarize", "--config", "filter_a.toml", "--day", D1, "-c", "filtchan"])
+    assert rc_s2 == 0 and v51_tasks[-1] == [TG_FILT], (rc_s2, v51_tasks)
+    assert "warning: filtchan is FILTERED" in err_s2.getvalue() and "explicitly targeted" in err_s2.getvalue(), \
+        err_s2.getvalue()
+    assert f_filt.is_file() and "filtered channel post one" in f_filt.read_text(), f"bypass digest missing: {f_filt}"
+
+    # view on a filtered channel: shown (pure-DB, explicit target) with the bypass narration on stderr
+    err_v = io.StringIO()
+    out_v = io.StringIO()
+    with contextlib.redirect_stdout(out_v), contextlib.redirect_stderr(err_v):
+        rc_v = cli_mod.main(["telegram", "view", "--config", "filter_a.toml", "-c", "filtchan"])
+    assert rc_v == 0 and "filtered channel post one" in out_v.getvalue(), out_v.getvalue()
+    assert "warning: filtchan is FILTERED" in err_v.getvalue() and "shown here because explicitly targeted" \
+        in err_v.getvalue(), err_v.getvalue()
+finally:
+    cli_mod._fetch_phase = real_fetch_v51
+    dg._chat = real_chat_v51
+
+# E) board summarize — default-all skips entity-FILTERED subscriptions (no sync, no digest); SERIES thread
+#    gating drops filtered threads from prompt and tail with annotations; an all-filtered period is an
+#    honest note with NO file and zero LLM calls; explicit -m bypasses the ENTITY gate only (thread gates
+#    have no bypass — pinned by bskip's unfiltered thread rendering normally under its bypass run).
+real_sync_v51 = cli_mod._board_sync_phase
+sync_calls: list[list[int]] = []
+bvis_llm: list = []
+
+
+async def spy_board_sync(store_, rows):
+    ids = [int(r["id"]) for r in rows]
+    sync_calls.append(ids)
+    return set(ids)
+
+
+dg._chat = lambda s_, sys_p, user_c: (bvis_llm.append(user_c), "Filter digest body.")[-1]
+
+try:
+    cli_mod._board_sync_phase = spy_board_sync
+    out_b1 = io.StringIO()
+    with contextlib.redirect_stdout(out_b1):
+        rc_b1 = cli_mod.main(["board", "summarize", "--config", "filter_a.toml", "--day", D1])
+    stdout_b1 = out_b1.getvalue()
+    assert rc_b1 == 0, (rc_b1, stdout_b1)
+    assert "[bskip] FILTERED — skipping entirely (no sync, no digest)" in stdout_b1, stdout_b1
+    assert ", 1 filtered" in stdout_b1, stdout_b1
+    assert sorted(sync_calls[-1]) == [cid_vis, cid_only], f"filtered sub must never be synced: {sync_calls}"
+    assert "TEXT-A" in bvis_llm[-1] and "TEXT-B" not in bvis_llm[-1], \
+        f"the prompt itself must exclude filtered threads' posts: {bvis_llm[-1][:400]}"
+
+    f_bvis = set_fa.paths.out_dir / D1 / f"board_2ch_bvis_{D1}.md"
+    f_skip = set_fa.paths.out_dir / D1 / f"board_2ch_bskip_{D1}.md"
+    assert f_bvis.is_file(), f"visible series digested: {f_bvis}"
+    bvis_txt = f_bvis.read_text(encoding="utf-8")
+    assert "TEXT-A" in bvis_txt and "TEXT-B" not in bvis_txt, \
+        f"a filtered thread's posts must never reach prompt or tail: {bvis_txt}"
+    assert ", 1 hidden in filtered thread(s)" in bvis_txt and "(1 post(s) hidden in filtered thread(s))" in stdout_b1, \
+        f"hidden-count annotation missing on header/scope line: {stdout_b1!r}"
+    assert not f_skip.exists(), "an entity-FILTERED scope must never produce a file on the default path"
+    n_llm_before = len(bvis_llm)
+
+    # D2: bonly's ONLY post sits in its filtered thread — honest note, no file, zero LLM calls
+    out_b2 = io.StringIO()
+    with contextlib.redirect_stdout(out_b2):
+        rc_b2 = cli_mod.main(["board", "summarize", "--config", "filter_a.toml", "--day", D2])
+    stdout_b2 = out_b2.getvalue()
+    assert rc_b2 == 0 and f"[bonly] all 1 post(s) in period sit in filtered thread(s) — nothing to summarize" \
+        in stdout_b2, stdout_b2
+    assert len(bvis_llm) == n_llm_before, "an all-filtered period must burn zero model tokens"
+    assert not (set_fa.paths.out_dir / D2 / f"board_2ch_bonly_{D2}.md").exists()
+
+    # explicit -m bypass: entity warning on stderr; the sub syncs and digests (its thread is NOT filtered)
+    sync_calls.clear()
+    err_b3 = io.StringIO()
+    out_b3 = io.StringIO()
+    with contextlib.redirect_stdout(out_b3), contextlib.redirect_stderr(err_b3):
+        rc_b3 = cli_mod.main(["board", "summarize", "--config", "filter_a.toml", "--day", D1, "-m", "bskip"])
+    assert rc_b3 == 0 and sync_calls[-1] == [cid_skip], (rc_b3, sync_calls)
+    assert "warning: bskip is FILTERED" in err_b3.getvalue() and "explicitly targeted" in err_b3.getvalue(), \
+        err_b3.getvalue()
+    assert f_skip.is_file() and "bskip post two-oh-one" in f_skip.read_text(encoding="utf-8"), \
+        f"bypass digest missing: {f_skip}"
+
+    # board view pins: thread gating annotation + all-filtered note + entity bypass narration
+    out_bv = io.StringIO()
+    err_bv = io.StringIO()
+    with contextlib.redirect_stdout(out_bv), contextlib.redirect_stderr(err_bv):
+        rc_bv = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-m", "bvis"])
+    bv_txt = out_bv.getvalue()
+    assert rc_bv == 0 and err_bv.getvalue() == "", (rc_bv, err_bv.getvalue())
+    assert "TEXT-A" in bv_txt and "TEXT-B" not in bv_txt and "1 post(s) hidden in filtered thread(s)" in bv_txt, bv_txt
+
+    out_bo = io.StringIO()
+    with contextlib.redirect_stdout(out_bo):
+        rc_bo = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-m", "bonly"])
+    assert rc_bo == 0 and "all 1 post(s) sit in filtered thread(s)" in out_bo.getvalue(), out_bo.getvalue()
+
+    err_bs = io.StringIO()
+    out_bs = io.StringIO()
+    with contextlib.redirect_stdout(out_bs), contextlib.redirect_stderr(err_bs):
+        rc_bs = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-m", "bskip"])
+    assert rc_bs == 0 and "warning: bskip is FILTERED" in err_bs.getvalue(), err_bs.getvalue()
+    assert "bskip post two-oh-one" in out_bs.getvalue() and "hidden in filtered thread(s)" not in out_bs.getvalue(), \
+        f"an entity bypass must NOT drag thread gating along when no threads are filtered: {out_bs.getvalue()}"
+finally:
+    cli_mod._board_sync_phase = real_sync_v51
+    dg._chat = real_chat_v51
+
+# F) manifest format v3 carries the filters end-to-end: export from the FILTERED store, import into a
+#    fresh one — entity flags + series thread lists travel (watch-style redundancy aside), imported rows
+#    land on DB defaults, placeholder lifecycle rows materialize for disabled_threads and survive sync's
+#    metadata refresh, both sides' listings carry the same state markers, serialization stays byte-deterministic.
+data_v51 = mf.build_manifest(st_fa)
+assert blob_a == mf.dumps_manifest(data_a)   # sanity: the unfiltered source is untouched by anything above
+v51_chans = {c["tg_id"]: c for c in data_v51["telegram"]["channels"]}
+assert set(v51_chans[TG_FILT]) == {"tg_id", "title", "alias", "disabled"} and v51_chans[TG_FILT]["disabled"] is True, \
+    f"filtered channel entry: {v51_chans[TG_FILT]}"
+assert set(v51_chans[TG_VIS]) == {"tg_id", "title", "alias"}, "visible channels carry no filter key at all"
+v51_subs = {s["alias"]: s for s in data_v51["boards"]["subscriptions"]}
+assert set(v51_subs["bskip"]) == {"board", "subject_filter", "alias", "disabled"}, v51_subs["bskip"]
+assert set(v51_subs["bvis"]) == {"board", "subject_filter", "alias", "disabled_threads"} \
+    and v51_subs["bvis"]["disabled_threads"] == [102, 103], \
+    f"series thread filters ride sorted and present-only: {v51_subs['bvis']}"
+assert set(v51_subs["bonly"]) == {"board", "subject_filter", "alias", "disabled_threads"}, v51_subs["bonly"]
+assert mf.dumps_manifest(data_v51) == mf.dumps_manifest(mf.build_manifest(st_fa)), \
+    "filtered stores must stay byte-deterministic too"
+
+out_ex51 = io.StringIO()
+with contextlib.redirect_stdout(out_ex51):
+    rc_ex51 = cli_mod.main(["export", "manifest_v51.json", "--config", "filter_a.toml"])
+assert rc_ex51 == 0 and json.loads(Path("manifest_v51.json").read_text(encoding="utf-8")) == data_v51
+
+out_im51 = io.StringIO()
+with contextlib.redirect_stdout(out_im51):
+    rc_im51 = cli_mod.main(["import", "manifest_v51.json", "--config", "filter_b.toml"])
+assert rc_im51 == 0 and "telegram 2 channel(s), board 3 subscription(s)" in out_im51.getvalue(), out_im51.getvalue()
+st_fb = Store(load_settings("filter_b.toml").paths.db)
+assert mf.build_manifest(st_fb) == data_v51, \
+    "the imported store must re-serialize to exactly the source manifest — filters included"
+# listings carry the SAME state markers on both sides (post counts legitimately differ — history never travels)
+tg_tgt_txt = _listing(["telegram", "subs", "--config", "filter_b.toml"])
+assert "[x] vischan" in tg_tgt_txt and "[ ] filtchan" in tg_tgt_txt, tg_tgt_txt
+bd_tgt_txt = _listing(["board", "subs", "--all", "--config", "filter_b.toml"])
+assert "[ ] bskip" in bd_tgt_txt and "[ ] #102" in bd_tgt_txt and "[ ] #301" in bd_tgt_txt, bd_tgt_txt
+
+cid_vis_t = int(st_fb.board_channel_by_alias("bvis")["id"])
+placeholder_rows = {int(t["thread_num"]): t for t in st_fb.list_board_threads(cid_vis_t)}
+assert set(placeholder_rows) == {102, 103}, \
+    f"only disabled_threads materialize as placeholder lifecycle rows: {sorted(placeholder_rows)}"
+for tn, t in placeholder_rows.items():
+    assert str(t["subject"]) == "" and int(t["active"]) == 1 and int(t["disabled"]) == 1 and t["created_ts"], \
+        f"placeholder #{tn}: {dict(t)}"
+st_fb.adopt_board_thread(cid_vis_t, 102, "Real subject", f"{D1}T15:00:00+00:00")   # first sync's metadata refresh
+_healed = next(t for t in st_fb.list_board_threads(cid_vis_t) if int(t["thread_num"]) == 102)
+assert str(_healed["subject"]) == "Real subject" and int(_healed["disabled"]) == 1, \
+    "sync's upsert must refresh metadata WITHOUT clearing the imported filter flag"
+# a watch-style redundancy check: an entity-filtered WATCH never exports thread state even when its own
+# lifecycle row carries the flag — nothing redundant travels
+w_cid = st_fa.add_board_subscription("s", "424243", "redundant_watch", thread_num=424243)
+st_fa.set_board_channel_disabled(w_cid, True)
+st_fa.adopt_board_thread(w_cid, 424243, "Watched thread", f"{D1}T10:00:00+00:00")
+st_fa.set_board_thread_disabled(w_cid, 424243, True)
+watch_entry = next(s for s in mf.build_manifest(st_fa)["boards"]["subscriptions"] if s["alias"] == "redundant_watch")
+assert set(watch_entry) == {"board", "thread_num", "alias", "disabled"} and watch_entry["disabled"] is True, \
+    f"watch rows carry the entity flag only: {watch_entry}"
+
+# G) validation pins for the new keys — hand-written shapes, DB-free
+def _mf_min():
+    return {"format": mf.FORMAT_MARKER, "format_version": mf.CURRENT_FORMAT_VERSION,
+            "telegram": {"channels": []}, "boards": {"subscriptions": []}}
+
+
+def _expect_bad51(data, needle):
+    try:
+        mf.validate_manifest(data)
+        raise AssertionError(f"manifest guard {needle!r} must reject")
+    except ConfigError as exc:
+        assert needle in str(exc), (needle, str(exc))
+
+
+_m = _mf_min()
+_m["telegram"]["channels"].append({"tg_id": 1, "disabled": "yes"})
+_expect_bad51(_m, "must be a boolean")
+_m = _mf_min()
+_m["boards"]["subscriptions"].append({"board": "s", "thread_num": 7, "alias": "wseven", "disabled_threads": [7]})
+_expect_bad51(_m, "series rows only")
+_m = _mf_min()
+_m["boards"]["subscriptions"].append({"board": "s", "subject_filter": "f", "alias": "serx", "disabled_threads": [5, 5]})
+_expect_bad51(_m, "lists the same thread twice")
+_m = _mf_min()
+_m["boards"]["subscriptions"].append({"board": "s", "subject_filter": "f", "alias": "sery", "disabled_threads": ["x"]})
+_expect_bad51(_m, "positive integers")
+_valid = _mf_min()
+_valid["telegram"]["channels"].append({"tg_id": 2, "alias": "okchan", "disabled": True})
+_valid["boards"]["subscriptions"].append({"board": "s", "subject_filter": "f", "alias": "serz", "disabled": True, "disabled_threads": [9]})
+mf.validate_manifest(_valid)   # the fully-loaded shape validates clean
+
+st_fa.close()
+st_fb.close()
+print("PASS v0.51 visibility filters: additive disabled columns on channels/board_channels/board_threads"
+      " (legacy DBs gain them at DEFAULT 0 — every row lands visible), orthogonal lifecycle state, metadata"
+      " refreshes never erase flags; [x]/[ ] markers on both providers' subs header rows + board thread lines"
+      " ([ ]/[inactive] combos included) with the aggregated listing inheriting them; default-all summarize"
+      " skips filtered scopes ENTIRELY (zero catch-up/sync tasks, zero LLM calls, honest line + Done fragment,"
+      " no file) while explicit view/summarize targets bypass with stderr narration; series thread gating drops"
+      " filtered threads from prompt/tail with hidden-count annotations and an all-filtered period writes NO"
+      " file; manifest v3 carries disabled/disabled_threads (present-only, watch-redundancy excluded), byte-"
+      "deterministic, round-trips into placeholder lifecycle rows that survive sync healing, v2/v1 files refused")
 
 # --- listing prettification pins: ellipsized titles + actionable-first nested topic order (pure DB) ----
 TG_PT, TG_FO = 7301, 7302
@@ -5561,7 +5935,7 @@ pt_lines = out_PT.getvalue().splitlines()
 assert rc_PT == 0, (rc_PT, out_PT.getvalue()[:300])
 
 # titles longer than the cell width show a visible ellipsis — never cut silently mid-word
-ellip_row = next(ln for ln in pt_lines if ln.startswith("ellipsee"))
+ellip_row = next(ln for ln in pt_lines if (not ln.startswith("    ")) and "ellipsee" in ln)   # v0.51: header rows lead with a [x]/[ ] state marker inside the ALIAS cell
 assert "…" in ellip_row and LONG_TITLE not in ellip_row and LONG_TITLE[:47] in ellip_row, ellip_row
 
 # nested topic rows: topics with stored posts lead (count desc), empties follow by id — [x]/[ ] state markers replace the old target hints entirely
