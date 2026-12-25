@@ -5691,7 +5691,7 @@ lc.listing = [
 ]
 bmod.create_board_client = lambda: lc
 try:
-    rc_l, out_l, err_l = run_board("board", "list", "--board", "s")
+    rc_l, out_l, err_l = run_board("board", "list", "s")
 finally:
     bmod.create_board_client = real_board_factory
 assert rc_l == 0 and err_l == ""
@@ -5709,16 +5709,16 @@ assert lc.calls == [("threads", "s")] and lc.closed is True             # exactl
 lc_empty = SeriesClient()
 bmod.create_board_client = lambda: lc_empty
 try:
-    rc_le, out_le, err_le = run_board("board", "list", "--board", "wrk")
+    rc_le, out_le, err_le = run_board("board", "list", "wrk")
 finally:
     bmod.create_board_client = real_board_factory
 assert rc_le == 0 and err_le == "" and "Board wrk: no threads listed" in out_le and lc_empty.closed is True
 
-# Bad/missing --board die clean BEFORE any network work (validate-then-fetch contract).
+# Bad/missing positional board code dies clean BEFORE any network work (validate-then-fetch contract).
 _list_touches: list[int] = []
 bmod.create_board_client = lambda: _list_touches.append(1)
 try:
-    rc_lb, _, err_lb = run_board("board", "list", "--board", "S/123")   # pair syntax is not a board code
+    rc_lb, _, err_lb = run_board("board", "list", "S/123")   # pair syntax is not a board code
 finally:
     bmod.create_board_client = real_board_factory
 assert rc_lb == 2 and _list_touches == [] and "invalid board code" in err_lb
@@ -5734,7 +5734,7 @@ lc_err = SeriesClient()
 lc_err.listing_error = Api2chHTTPError("mirror unreachable", code=500)
 bmod.create_board_client = lambda: lc_err
 try:
-    rc_lf, out_lf, err_lf = run_board("board", "list", "--board", "s")
+    rc_lf, out_lf, err_lf = run_board("board", "list", "s")
 finally:
     bmod.create_board_client = real_board_factory
 assert rc_lf == 2 and out_lf == "" and err_lf.startswith("error:") and "board listing for 's' failed" in err_lf

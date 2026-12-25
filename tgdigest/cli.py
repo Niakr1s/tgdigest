@@ -423,7 +423,7 @@ def _build_parser() -> argparse.ArgumentParser:
              "(system-local) and browser URL, oldest OP first; discovery only, never stores anything",
     )
     bl.add_argument(
-        "--board", required=True, dest="board_code", metavar="CODE",
+        "board_code", metavar="CODE",
         help="board code like 's' or 'ai' ([a-z0-9_]+); validated before any network work",
     )
 
