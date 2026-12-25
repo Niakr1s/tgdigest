@@ -6,8 +6,9 @@
 # default ~/.config/tgdigest/credentials.toml (see [paths].credentials below) — or as
 # environment variables, which take precedence over the file:
 #   TGDIGEST_API_ID, TGDIGEST_API_HASH
-# Other env overrides: TGDIGEST_PROXY, TGDIGEST_LLM_BASE_URL, TGDIGEST_MODEL, plus the [paths] keys
-# below (TGDIGEST_DB / TGDIGEST_OUT_DIR / TGDIGEST_SESSION / TGDIGEST_CREDENTIALS — env beats file)
+# Other env overrides: TGDIGEST_PROXY, TGDIGEST_LLM_BASE_URL, TGDIGEST_MODEL, TGDIGEST_FETCH_LIMIT
+# (window depth), plus the [paths] keys below (TGDIGEST_DB / TGDIGEST_OUT_DIR / TGDIGEST_SESSION /
+# TGDIGEST_CREDENTIALS — env beats file)
 
 [telegram]
 # Optional proxy for Telegram traffic ONLY (llama.cpp calls stay direct).
@@ -26,6 +27,13 @@ timeout_seconds = 180
 [digest]
 per_post_char_limit = 0          # 0 = off; >0 truncates very long posts before sending
 fetch_limit = 200                # window size for `tgdigest telegram fetch` (newest N posts per channel; 0 = unlimited)
+                                 # (env override: TGDIGEST_FETCH_LIMIT — env beats file)
+language = "auto"                # "auto" (majority language of the posts) or a natural-language
+                                 # name like "russian" (whole digest translated into it)
+context_min = 5                 # pre-window context floor: at least this many stored text posts
+                                 # before the window are shown to the summarizer for understanding
+context_max = 30                # pre-window context ceiling; actual depth = clamp(in-range text
+                                 # posts, context_min, context_max); 0 disables context
 
 [paths]
 # Every key is optional — ~ expands; each also has an env override that beats this file (empty = unset):

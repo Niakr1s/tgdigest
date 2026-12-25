@@ -51,7 +51,7 @@ credentials = "credentials.toml"     # scratch-local and absent unless a test wr
 MSK = ZoneInfo("Europe/Moscow")
 
 from tgdigest import digest as dg
-from tgdigest.config import ConfigError, PathSettings, Settings, TelegramSettings as TS, load_settings, parse_proxy
+from tgdigest.config import ConfigError, DigestSettings, PathSettings, Settings, TelegramSettings as TS, load_settings, parse_proxy
 from tgdigest.db import Store
 from tgdigest.periods import Period, PeriodError, resolve_periods
 
@@ -497,6 +497,15 @@ try:
 except ConfigError as exc:
     assert "context_posts" in str(exc) and "context_min" in str(exc), exc
 lang_p.unlink()
+
+# config.example.toml must stay in sync with the defaults: loading it must yield exactly
+# DigestSettings defaults (new keys land here in the same commit — the guard fails otherwise)
+ex = load_settings(Path(__file__).resolve().parent.parent / "config.example.toml")
+assert ex.digest.per_post_char_limit == DigestSettings.per_post_char_limit == 0
+assert ex.digest.fetch_limit == DigestSettings.fetch_limit == 200
+assert ex.digest.language == DigestSettings.language == "auto"
+assert (ex.digest.context_min, ex.digest.context_max) == (DigestSettings.context_min, DigestSettings.context_max) == (5, 30)
+print("PASS config.example.toml in sync with DigestSettings defaults")
 
 TG_LANG = 1025
 store.add_channel(TG_LANG, "langchan", "Lang Channel")
