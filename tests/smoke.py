@@ -5725,7 +5725,7 @@ print("PASS watch digest end-to-end: alias-addressed view/summarize over a watch
 
 # --- board list: live discovery listing — fake client, zero network ---------------------------------
 # Oldest OP first regardless of thread numbers (the namespace-wide ordering key); listings repeat
-# entries (deduped by num, first occurrence kept); stamps render system-local; URLs derive display-time.
+# entries (deduped by num, first occurrence kept); stamps render system-local; subs-shaped thread lines, no URLs.
 lc = SeriesClient()
 lc.listing = [
     fake_summary(101, "younger thread", ts=EPOCH + 86400, posts_count=7),               # newer OP — sorts SECOND despite the smaller num
@@ -5742,9 +5742,9 @@ assert out_l.splitlines()[0] == "Board s — 2 thread(s), oldest OP first"
 line_old = next(l for l in out_l.splitlines() if "older thread" in l)
 line_new = next(l for l in out_l.splitlines() if "younger thread" in l)
 assert out_l.index("older thread") < out_l.index("younger thread"), "OP-datetime order beats thread numbers (500 before 101)"
-assert "2026-01-01 03:00" in line_old and "2026-01-01 04:00" in line_old   # OP + last hit, system-local
-assert "2026-01-02 03:00" in line_new
-assert "https://2ch.su/s/res/500.html" in line_old and "https://2ch.su/s/res/101.html" in line_new
+assert line_old.startswith("    #500") and "op 2026-01-01 03:00 → last 2026-01-01 04:00 · 3 post(s)" in line_old, line_old
+assert line_new.startswith("    #101") and "op 2026-01-02 03:00" in line_new and "· 7 post(s)" in line_new, line_new
+assert "https://" not in out_l and "URL" not in out_l, "board list carries no URLs anymore"
 assert "repeat" not in out_l, "duplicate listing entries dedupe by thread num"
 assert lc.calls == [("threads", "s")] and lc.closed is True             # exactly one listing call; lifecycle closes
 
@@ -5767,8 +5767,8 @@ finally:
 assert rc_lb == 2 and _list_touches == [] and "invalid board code" in err_lb
 try:
     with contextlib.redirect_stderr(io.StringIO()):                     # usage noise captured, same as the legacy-form pins above
-        cli_mod.main(["board", "list", "--config", "boardcfg.toml"])    # --board required → argparse exit 2
-    raise AssertionError("board list without --board must be rejected by argparse")
+        cli_mod.main(["board", "list", "--config", "boardcfg.toml"])    # positional code required → argparse exit 2
+    raise AssertionError("board list without a positional code must be rejected by argparse")
 except SystemExit as exc:
     assert exc.code == 2
 
@@ -5783,7 +5783,7 @@ finally:
 assert rc_lf == 2 and out_lf == "" and err_lf.startswith("error:") and "board listing for 's' failed" in err_lf
 assert lc_err.closed is True, "client closes even when the listing fails"
 
-print("PASS board list: live discovery table (oldest-OP-first regardless of thread numbers, system-local OP/last-hit stamps, display-time URLs),"
+print("PASS board list: subs-shaped thread lines (oldest-OP-first regardless of thread numbers, system-local op → last stamps, no URLs),"
       " repeat-entry dedupe, empty-listing note, validate-before-network exit-2 guards, clean mirror-failure error with client close")
 
 # --- global cross-provider commands: top-level update/summarize (own scratch config + store) ----------

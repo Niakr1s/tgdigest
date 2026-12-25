@@ -19,7 +19,7 @@ from . import __version__
 from .aliases import reserved_tokens, valid_alias
 from .config import ConfigError, Settings, load_settings
 from .db import Store
-from .boards import BOARD_PROVIDERS, DEFAULT_BOARD_PROVIDER, parse_board_spec, parse_watch_spec, thread_url, validate_board_code
+from .boards import BOARD_PROVIDERS, DEFAULT_BOARD_PROVIDER, parse_board_spec, parse_watch_spec, validate_board_code
 from .fetch import (
     ConnectionFailedError,
     normalize_channel_spec,
@@ -421,7 +421,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bl = bd_sub.add_parser(
         "list",
         help="live listing of one board's current threads — subject, post count, OP and last-hit times "
-             "(system-local) and browser URL, oldest OP first; discovery only, never stores anything",
+             "(system-local), oldest OP first; discovery only, never stores anything",
     )
     bl.add_argument(
         "board_code", metavar="CODE",
@@ -1881,8 +1881,7 @@ def _cmd_board_subscriptions(settings: Settings, show_all: bool = False) -> int:
     One header row per subscription (alias-sorted, carrying spec + post count + latest post + last
     fetch), followed by indented thread lines sorted by OP time — the same key view/digest sections
     use, never the thread number. Active threads only by default; `--all` adds frozen ones marked
-    `[inactive]`. Thread lines are pure-DB inventory (v0.49: no browser URLs here — `board list` is
-    where they live), with an aligned ellipsized subject column and `op … → last …` stamps derived
+    `[inactive]`. Thread lines are pure-DB inventory (no browser URLs — `board list` follows suit), with an aligned ellipsized subject column and `op … → last …` stamps derived
     from stored posts. Unlike Telegram channels a board subscription always carries its deterministic
     alias (assigned at subscribe time, never NULL), so there is no fill-hint footer here."""
     def spec(r) -> str:
@@ -1904,7 +1903,7 @@ def _cmd_board_subscriptions(settings: Settings, show_all: bool = False) -> int:
         # Precompute every thread line before printing anything, so the subject column aligns across
         # ALL subscriptions (v0.49). One pass per subscription over stored posts yields both the
         # count and each thread's latest-post stamp — pure DB, no listings involved. v0.49 also drops
-        # the browser URL from these lines entirely (`board list` keeps it; nothing here is clickable
+        # the browser URL from these lines entirely (nothing here is clickable
         # anymore), and a missing subject renders as "—" like Telegram's title column does.
         blocks: list[tuple[object, list[tuple[int, str, str, str, str, int]]]] = []
         subj_w = 0
@@ -2161,13 +2160,15 @@ def _board_subs_toggle_one(store: Store, row, *, thread_num: int | None = None) 
 
 
 def _print_board_listing(board_code: str, summaries) -> None:
-    """Table rendering for `board list` — one row per listed thread, oldest OP first.
+    """Thread-line rendering for `board list` — the same shape `board subs` thread lines use.
 
     Listings can repeat entries (documented api2ch behavior), so they dedupe by thread num exactly
     like sync does; the sort key is the namespace-wide one — OP-post datetime ascending, never the
-    thread number (num breaks ties deterministically). Timestamps render system-local like every
-    other surface, and URLs derive display-time via boards.thread_url (nothing stored, nothing to
-    stale). Empty listing prints an honest note instead of a bare header."""
+    thread number (num breaks ties deterministically). Lines are indented `    #<num>  <subject>
+    op <ts> → last <ts> · N post(s)` with the subject column aligned via _ellipsis (empty subject
+    renders as "—", like subs). No URLs (subs dropped them in v0.49; list follows suit). Timestamps
+    render system-local like every other surface. Empty listing prints an honest note instead of a
+    bare header."""
     seen: dict[int, object] = {}
     for s in summaries:
         seen.setdefault(int(s.num), s)
@@ -2179,16 +2180,11 @@ def _print_board_listing(board_code: str, summaries) -> None:
     def local(epoch) -> str:  # epoch seconds → system-local wall clock, same shape as _fmt_ts output
         return dt.datetime.fromtimestamp(int(epoch)).strftime("%Y-%m-%d %H:%M")
 
-    rows = [(s, str(s.subject or "").strip()) for s in ordered]
-    num_w = max(len(str(s.num)) for s, _ in rows) + 2
-    subj_w = max([len("SUBJECT")] + [len(subj) for _, subj in rows]) + 2
+    rows = [(s, _ellipsis(str(s.subject or "").strip() or "—")) for s in ordered]
+    subj_w = max(len(subj) for _, subj in rows)
     print(f"Board {board_code} — {len(rows)} thread(s), oldest OP first")
-    print(f"{'NUM':>{num_w}}  {'SUBJECT':<{subj_w}}  {'POSTS':>6}  {'OP':<16}  {'LAST HIT':<16}  URL")
     for s, subj in rows:
-        print(
-            f"{s.num:>{num_w}}  {subj:<{subj_w}}  {int(s.posts_count):>6}  "
-            f"{local(s.timestamp):<16}  {local(s.lasthit):<16}  {thread_url(board_code, int(s.num))}"
-        )
+        print(f"    #{s.num}  {subj:<{subj_w}}  op {local(s.timestamp)} → last {local(s.lasthit)} · {int(s.posts_count)} post(s)")
 
 
 async def _board_listing_phase(board_code: str) -> list:
