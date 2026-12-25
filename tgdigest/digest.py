@@ -164,8 +164,10 @@ def _tts_variant(base: str, *, kind: str) -> str:
          "  programmatically after your digest anyway.",
          "- Never include a list of the posts: no posts section is appended."),
         ("- Output only Markdown body text: no top-level title, no preamble.",
-         "- Output only plain prose paragraphs, separated by blank lines: no top-level title, no\n"
-         "  preamble, no markdown, no headings or bullets."),
+         "- Open with one short spoken lead-in sentence naming the window and the channel/thread\n"
+         "  (from the Window/Channel lines above), e.g. a 'news for the last hour' style opener —\n"
+         "  then narrate. Output only plain prose paragraphs, separated by blank lines: no top-level\n"
+         "  title, no preamble beyond that lead-in, no markdown, no headings or bullets."),
     ]
     text = base
     for old, new in pairs:
@@ -423,17 +425,23 @@ def post_line(row, per_post_char_limit: int, senders=None) -> str:
     return f"[{' | '.join(parts)}]\n{text}"
 
 
-def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, senders=None, sections=None) -> str:
+def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, senders=None, sections=None, window: str | None = None) -> str:
     """Prompt body. Flat (plain channel / single-topic run): `Channel:` header + chronological
     lines. Forum-shaped whole-channel runs pass `sections` from forum_sections() and get the same
-    topic-grouped structure `view` prints — NULL bucket first, then topics by earliest post."""
+    topic-grouped structure `view` prints — NULL bucket first, then topics by earliest post.
+    `window` (the period description, --tts only) adds a `Window:` line so the spoken lead-in
+    can name the time window; non-tts prompts keep their header byte-identical."""
     if not sections:
         header = f"Channel: {channel_label}\nPosts ({len(rows)}), chronological:\n\n"
+        if window:
+            header = f"Window: {window}\n" + header
         return header + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in rows)
     header = (
         f"Channel: {channel_label}\nPosts ({len(rows)}), grouped by forum topic — sections below,"
         " each chronological (posts with no topic stamp first):\n\n"
     )
+    if window:
+        header = f"Window: {window}\n" + header
     blocks = [f"--- Topic: {label} ---\n" + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in grp) for label, grp in sections]
     return header + "\n\n".join(blocks)
 
@@ -645,7 +653,8 @@ def summarize_channel(
     body = _chat(
         settings,
         _summarize_system_prompt(settings.digest.language, tts=tts),
-        _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
+        _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections,
+            window=period.description if tts else None),
     )
     if not tts:
         # Summary body passes through as the model wrote it — except mention linkification: bare
@@ -751,20 +760,25 @@ def board_sections(rows, meta=None) -> list[tuple[str, list]]:
     return sections
 
 
-def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit: int, sections=None) -> str:
+def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit: int, sections=None, window: str | None = None) -> str:
     """Board prompt body — series header plus the same per-thread sections `board view` prints.
 
     Thread-series posts are ONE continuing conversation across roll-overs (the system prompt says
     so), but presentation is grouped exactly like the view: OP-datetime-ordered thread sections,
     each chronological inside. Post lines stay author-less (`[#<post_id> | <timestamp>]`) — 2ch
-    exposes no reliable authorship. The flat fallback only serves rows without thread attribution."""
+    exposes no reliable authorship. The flat fallback only serves rows without thread attribution.
+    `window` (the period description, --tts only) adds a `Window:` line for the spoken lead-in."""
     if not sections:
         header = f"Thread series: {alias}\nPosts ({len(rows)}), chronological:\n\n"
+        if window:
+            header = f"Window: {window}\n" + header
         return header + "\n\n".join(post_line(r, per_post_char_limit) for r in rows)
     header = (
         f"Thread series: {alias}\nPosts ({len(rows)}), grouped by thread — sections below,"
         " each chronological:\n\n"
     )
+    if window:
+        header = f"Window: {window}\n" + header
     blocks = [f"--- {lab} ---\n" + "\n\n".join(post_line(r, per_post_char_limit) for r in grp) for lab, grp in sections]
     return header + "\n\n".join(blocks)
 
@@ -856,7 +870,8 @@ def summarize_board(
     body = _chat(
         settings,
         _board_summarize_system_prompt(settings.digest.language, tts=tts),
-        _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit, sections),
+        _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit, sections,
+            window=period.description if tts else None),
     )
     if not tts:
         # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file

@@ -1656,7 +1656,10 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
                 if result:
                     digested += 1
                     if stdout_mode:
-                        if printed:
+                        # --tts digests start with a spoken lead-in naming window+source, so a
+                        # `---` separator would only be read aloud as noise — separate by blank
+                        # line alone; other stdout modes keep the markdown separator.
+                        if printed and not tts:
                             print("---", flush=True)
                         sys.stdout.write(result[0])
                         printed += 1
@@ -2428,7 +2431,10 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                 if result:
                     digested += 1
                     if stdout_mode:
-                        if printed:
+                        # --tts digests start with a spoken lead-in naming window+source, so a
+                        # `---` separator would only be read aloud as noise — separate by blank
+                        # line alone; other stdout modes keep the markdown separator.
+                        if printed and not tts:
                             print("---", flush=True)
                         sys.stdout.write(result[0])
                         printed += 1

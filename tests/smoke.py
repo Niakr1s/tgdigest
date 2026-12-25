@@ -504,8 +504,13 @@ tts_result = dg.summarize_channel(settings, store, TG_LANG, "langchan", "Lang Ch
 assert tts_result is not None and tts_result[1] is None, tts_result
 tts_text = tts_result[0]
 assert "plain prose paragraphs only" in tts_sys[-1] and "Do NOT cite" in tts_sys[-1], tts_sys[-1]
+assert "lead-in sentence naming the window" in tts_sys[-1], tts_sys[-1]  # spoken header, LLM-generated
 assert "appended below" not in tts_sys[-1] and "Anchor links" not in tts_sys[-1] \
     and "Output only plain prose paragraphs" in tts_sys[-1], tts_sys[-1]
+# the Window: context line reaches the prompt only in tts mode (non-tts headers stay byte-identical)
+_w_row = {"message_id": 1, "date": "2026-12-15T10:00:00+00:00", "text": "hi"}
+assert dg._posts_user_content("chan", [_w_row], 0, window="last 1 hour: 10:33 – 11:33").startswith("Window: last 1 hour:")
+assert not dg._posts_user_content("chan", [_w_row], 0).startswith("Window:")
 assert "# langchan" not in tts_text and "## Posts" not in tts_text, tts_text  # no header, no history
 assert "(#1)" in tts_text and "[#1](#1)" not in tts_text, tts_text  # un-linkified body
 
@@ -1128,6 +1133,8 @@ try:
     assert "# freshchan — digest" not in out_bufO.getvalue() and "## Posts" not in out_bufO.getvalue(), \
         "--tts output must have no header and no posts tail"
     assert "plain prose paragraphs only" in tts_sys_cli[-1] and "Do NOT cite" in tts_sys_cli[-1], tts_sys_cli[-1]
+    assert "lead-in sentence naming the window" in tts_sys_cli[-1], tts_sys_cli[-1]
+    assert "---" not in out_bufO.getvalue(), "--tts separates digests by lead-in, never by ---"
     assert "Done: 1 digest(s) printed" in err_bufO.getvalue(), err_bufO.getvalue()
     assert f3.read_text() == body_before_o and f3.stat().st_mtime_ns == mtime_o, \
         "--tts implies --no-file: the existing digest file must be untouched"
@@ -5866,6 +5873,18 @@ credentials = "empty_creds.toml"
     assert stdout_g3.count("\n---\n# ") == 3, f"expected 3 cross-digest separators:\n{stdout_g3!r}"
     assert stdout_g3.index("# dup — digest") < stdout_g3.index("\n---\n# gsub — digest") \
         < stdout_g3.index("# gsub — digest"), "board phase's first digest must be --- -separated from telegram's last"
+
+    # G3) global --tts: all four digests print as bare prose — no headers, no `---` separators
+    #     (spoken lead-ins identify each section instead), no files written
+    outG4, errG4 = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(outG4), contextlib.redirect_stderr(errG4):
+        rcG4 = cli_mod.main(["summarize", "--yesterday", "--tts", "--config", "globalcfg.toml"])
+    stdout_g4, stderr_g4 = outG4.getvalue(), errG4.getvalue()
+    assert rcG4 == 0, (rcG4, stdout_g4, stderr_g4)
+    assert stdout_g4.count("Global digest body.") == 4, f"all four scopes must print in tts mode: {stdout_g4!r}"
+    assert "---" not in stdout_g4 and "# " not in stdout_g4 and "## Posts" not in stdout_g4, \
+        f"--tts output must be headerless prose with no separators: {stdout_g4!r}"
+    assert "digest(s) printed" in stderr_g4, stderr_g4
 
     # H) top-level subscriptions: aggregated read-only listing — telegram section FIRST, board second,
     #    under the same phase banners; --all passes through to the BOARD side only. Freeze one extra
