@@ -96,8 +96,8 @@ def _add_output_flags(p: argparse.ArgumentParser) -> None:
     """The shared output surface of every `summarize` leaf (telegram + boards + global).
 
     `--stdout` prints each digest's full text to stdout (in addition to the file, unless
-    `--no-file`); `--no-file` suppresses the file write and implies `--stdout`; `--no-history`
-    omits the appended `## Posts` section and switches the system prompt to inline quotes."""
+    `--no-file`); `--no-file` suppresses the file write and implies `--stdout`; `--tts` switches
+    to spoken plain-prose output (stdout only, no header, no history, no ids/citations/URLs)."""
     p.add_argument(
         "--stdout", action="store_true",
         help="print each digest's full text to stdout as it is generated (one after another, "
@@ -110,20 +110,23 @@ def _add_output_flags(p: argparse.ArgumentParser) -> None:
              "the skip-if-exists gate is bypassed since there is no file to check",
     )
     p.add_argument(
-        "--no-history", action="store_true", dest="no_history",
-        help="omit the appended `## Posts` message-history section; the system prompt then asks "
-             "the model to quote key source posts inline instead of citing ids/links",
+        "--tts", action="store_true",
+        help="spoken plain-prose digest for text-to-speech: stdout only (implies --no-file), "
+             "no header, no `## Posts` history, no ids/citations/URLs/markdown — the system "
+             "prompt asks for short spoken sentences instead",
     )
 
 
 def _summarize_output_flags(args: argparse.Namespace) -> tuple[bool, bool, bool]:
-    """Resolved `(stdout_mode, write_file, include_posts)` for a summarize run.
+    """Resolved `(stdout_mode, write_file, tts)` for a summarize run.
 
-    `--no-file` implies `--stdout` (a digest with nowhere to go would be discarded); when
-    `stdout_mode` is set, orchestration narration goes to stderr so stdout carries digest text
-    only. Missing attributes (unit-test namespaces) read as the defaults."""
+    `--no-file` implies `--stdout` (a digest with nowhere to go would be discarded); `--tts`
+    implies both (spoken output is meant to be piped, not filed). When `stdout_mode` is set,
+    orchestration narration goes to stderr so stdout carries digest text only. Missing
+    attributes (unit-test namespaces) read as the defaults."""
     no_file = bool(getattr(args, "no_file", False))
-    return bool(getattr(args, "stdout", False) or no_file), not no_file, not bool(getattr(args, "no_history", False))
+    tts = bool(getattr(args, "tts", False))
+    return bool(getattr(args, "stdout", False) or no_file or tts), not no_file and not tts, tts
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1472,7 +1475,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
 
     periods = resolve_periods(args)
     merged = bool(getattr(args, "merged", False))
-    stdout_mode, write_file, include_posts = _summarize_output_flags(args)
+    stdout_mode, write_file, tts = _summarize_output_flags(args)
     _print_period_opener(periods, to_stderr=stdout_mode)
     force = bool(getattr(args, "force", False))
     # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
@@ -1648,7 +1651,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
                 result = summarize_channel(
                     settings, store, tg_id, row["username"], row["title"], period,
                     thread_id=tid, topic_title=topic_title, merged=merged,
-                    include_posts=include_posts, write_file=write_file, to_stdout=stdout_mode,
+                    tts=tts, write_file=write_file, to_stdout=stdout_mode,
                 )
                 if result:
                     digested += 1
@@ -2306,7 +2309,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     periods = resolve_periods(args)
     merged = bool(getattr(args, "merged", False))
-    stdout_mode, write_file, include_posts = _summarize_output_flags(args)
+    stdout_mode, write_file, tts = _summarize_output_flags(args)
     _print_period_opener(periods, to_stderr=stdout_mode)
     force = bool(getattr(args, "force", False))
 
@@ -2420,7 +2423,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
             try:
                 result = summarize_board(
                     settings, store, row, period, merged=merged,
-                    include_posts=include_posts, write_file=write_file, to_stdout=stdout_mode,
+                    tts=tts, write_file=write_file, to_stdout=stdout_mode,
                 )
                 if result:
                     digested += 1
@@ -2528,7 +2531,7 @@ def _global_summarize(settings: Settings, args: argparse.Namespace) -> int:
     either surface, so a zero-selector or incomplete week/month is a clean exit-2 PeriodError before
     any work (whichever orchestrator resolves first raises — both would). Exit 1 if either provider
     had failures."""
-    stdout_mode, _write_file, _include_posts = _summarize_output_flags(args)
+    stdout_mode, _write_file, _tts = _summarize_output_flags(args)
     narr = sys.stderr if stdout_mode else None
     with Store(settings.paths.db) as store:
         print("Telegram:", file=narr, flush=True)

@@ -492,19 +492,22 @@ assert "Write the entire digest in Russian," in ru_sys and "majority" not in ru_
 dg._chat = real_chat
 print("PASS summarizer language: auto default + explicit translation rule; config parsing (blank/non-string guards)")
 
-# --no-history / write_file=False writer contract (telegram): prompt switches to inline quotes,
-# no ## Posts tail, body not linkified; stdout-only runs name no file and narrate on stderr
-nh_sys: list[str] = []
-def nh_stub(s_, sys_p, user_c):
-    nh_sys.append(sys_p)
-    return "Body citing (#1) and quoting “ein Beitrag auf Deutsch”."
-dg._chat = nh_stub
-_, nh_path = dg.summarize_channel(settings, store, TG_LANG, "langchan", "Lang Channel", period, include_posts=False)
-nh_content = nh_path.read_text()
-assert "Do NOT cite" in nh_sys[-1] and "quote the key" in nh_sys[-1], nh_sys[-1]
-assert "appended below" not in nh_sys[-1] and "Anchor links" not in nh_sys[-1], nh_sys[-1]
-assert "## Posts" not in nh_content and "(#1)" in nh_content and "[#1](#1)" not in nh_content, nh_content
-assert "quoting “ein Beitrag auf Deutsch”." in nh_content
+# --tts writer contract (telegram): spoken plain-prose prompt, no header, no ## Posts tail,
+# body not linkified; tts is stdout-only in the CLI, so here write_file=False + to_stdout=True
+tts_sys: list[str] = []
+def tts_stub(s_, sys_p, user_c):
+    tts_sys.append(sys_p)
+    return "A spoken summary citing (#1)."
+dg._chat = tts_stub
+tts_result = dg.summarize_channel(settings, store, TG_LANG, "langchan", "Lang Channel", period,
+                                  tts=True, write_file=False, to_stdout=True)
+assert tts_result is not None and tts_result[1] is None, tts_result
+tts_text = tts_result[0]
+assert "plain prose paragraphs only" in tts_sys[-1] and "Do NOT cite" in tts_sys[-1], tts_sys[-1]
+assert "appended below" not in tts_sys[-1] and "Anchor links" not in tts_sys[-1] \
+    and "Output only plain prose paragraphs" in tts_sys[-1], tts_sys[-1]
+assert "# langchan" not in tts_text and "## Posts" not in tts_text, tts_text  # no header, no history
+assert "(#1)" in tts_text and "[#1](#1)" not in tts_text, tts_text  # un-linkified body
 
 TG_NF = 1026
 store.add_channel(TG_NF, "nofilechan", "No File Chan")
@@ -516,7 +519,7 @@ assert nf_result is not None and nf_result[1] is None and "# nofilechan — dige
 assert not (settings.paths.out_dir / "2026-12-15" / "telegram_nofilechan_2026-12-15.md").exists(), \
     "write_file=False must not create the digest file"
 dg._chat = real_chat
-print("PASS --no-history writer: quote-prompt, no tail, un-linkified body; write_file=False returns text only")
+print("PASS --tts writer: plain-prose prompt, no header/history, un-linkified body; write_file=False returns text only")
 
 # empty period -> None, no file; textless posts never reach the LLM
 empty_period = Period(
@@ -1109,17 +1112,33 @@ try:
     assert fmix.read_text() == body_before_n and fmix.stat().st_mtime_ns == mtime_n, \
         "--no-file must not touch the existing file"
 
-    # O) --no-history: file has no ## Posts tail and the stubbed prompt asks for inline quotes
-    nh_sys_cli: list[str] = []
-    def nh_cli_chat(s_, sys_p, user_c):
-        nh_sys_cli.append(sys_p)
-        return "CLI digest body (no-history)."
-    dg._chat = nh_cli_chat
-    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday",
-                       "-c", "@freshchan", "-f", "--no-history"])
-    assert rc == 0 and "Do NOT cite" in nh_sys_cli[-1] and "quote the key" in nh_sys_cli[-1], nh_sys_cli[-1]
-    assert "## Posts" not in f3.read_text() and "CLI digest body (no-history)." in f3.read_text(), \
-        "--no-history file must have no posts tail"
+    # O) --tts: spoken prose on stdout only — no header, no history, no file written
+    #    (implies --no-file, so the existing f3 artifact must stay untouched)
+    tts_sys_cli: list[str] = []
+    def tts_cli_chat(s_, sys_p, user_c):
+        tts_sys_cli.append(sys_p)
+        return "CLI digest body (tts)."
+    dg._chat = tts_cli_chat
+    body_before_o = f3.read_text(); mtime_o = f3.stat().st_mtime_ns
+    out_bufO = io.StringIO(); err_bufO = io.StringIO()
+    with contextlib.redirect_stdout(out_bufO), contextlib.redirect_stderr(err_bufO):
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday",
+                           "-c", "@freshchan", "--tts"])
+    assert rc == 0 and "CLI digest body (tts)." in out_bufO.getvalue(), out_bufO.getvalue()
+    assert "# freshchan — digest" not in out_bufO.getvalue() and "## Posts" not in out_bufO.getvalue(), \
+        "--tts output must have no header and no posts tail"
+    assert "plain prose paragraphs only" in tts_sys_cli[-1] and "Do NOT cite" in tts_sys_cli[-1], tts_sys_cli[-1]
+    assert "Done: 1 digest(s) printed" in err_bufO.getvalue(), err_bufO.getvalue()
+    assert f3.read_text() == body_before_o and f3.stat().st_mtime_ns == mtime_o, \
+        "--tts implies --no-file: the existing digest file must be untouched"
+
+    # O2) the retired --no-history flag dies in argparse outright (rc 2), like other removed flags
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday", "--no-history"])
+        raise AssertionError("--no-history must be rejected by argparse")
+    except SystemExit as exc:
+        assert exc.code == 2, exc.code
 
 finally:
     cli_mod._fetch_phase = real_fetch_phase
@@ -5384,12 +5403,15 @@ try:
     assert "Done: 1 digest(s) printed, 0 error(s)." in err_s6, err_s6
     assert daily_path.read_text(encoding="utf-8") == before_nf, "--no-file must not touch the file"
 
-    # --- --no-history: no ## Posts tail; prompt asks for inline quotes instead of citations ---------
+    # --- --tts: spoken prose on stdout only — no header, no ## Posts tail, no file written ----------
+    before_tts = daily_path.read_text(encoding="utf-8")
     cli_s7 = SeriesClient()
     bmod.create_board_client = lambda: cli_s7
-    rc_s7, out_s7, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "-f", "--no-history")
-    assert rc_s7 == 0 and "Do NOT cite" in board_stub_calls[-1][0] and "quote the key" in board_stub_calls[-1][0]
-    assert "## Posts" not in daily_path.read_text(encoding="utf-8")
+    rc_s7, out_s7, err_s7 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--tts")
+    assert rc_s7 == 0 and "# s_gnulinux_thread — digest" not in out_s7 and "## Posts" not in out_s7, out_s7
+    assert "plain prose paragraphs only" in board_stub_calls[-1][0] and "Do NOT cite" in board_stub_calls[-1][0]
+    assert "Done: 1 digest(s) printed, 0 error(s)." in err_s7, err_s7
+    assert daily_path.read_text(encoding="utf-8") == before_tts, "--tts implies --no-file: the file must be untouched"
 
     # --- --last-hours (board): rolling window writes under out/last-<N>h/ -------------------------
     cli_s8 = SeriesClient()

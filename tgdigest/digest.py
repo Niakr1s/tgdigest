@@ -110,51 +110,81 @@ def _language_rule(language: str, subject: str = "channel's") -> str:
             "bullets included; proper nouns may stay original where no established translation exists.")
 
 
-def _no_history_variant(base: str, *, id_word: str) -> str:
-    """The --no-history form of a summarizer prompt: no posts section will be appended, so
-    citations pointing at it would dangle — the model must quote key source evidence inline
-    (verbatim, in quotation marks) instead of citing ids or links. Derived from the with-posts
-    base by swapping the three bullets that promise an appended section; a missing pattern means
-    the base prompt drifted and the swap would silently leave a stale promise in place."""
-    citation_old = (
-        f"- Reference {id_word} ids sparingly in parentheses like (#123) so readers can locate\n"
-        "  a post later; cite plain ids only — never write URLs yourself. Anchor links are\n"
-        "  added to your citations programmatically afterwards, and every cited id has its\n"
-        "  own `### <id>` heading in the posts section appended after your digest."
-    )
-    citation_new = (
-        f"- Do NOT cite {id_word} ids with (#123) or write links — no posts section will be\n"
-        "  appended after your digest, so citations would point nowhere. Instead quote the key\n"
-        "  words of the source post inline, verbatim and in quotation marks, inside the bullet\n"
-        "  that covers it, so the reader sees the evidence itself. Quote only what matters;\n"
-        "  paraphrase the rest."
-    )
+def _tts_variant(base: str, *, kind: str) -> str:
+    """The --tts form of a summarizer prompt: spoken plain prose only — no header, no posts
+    section, no headings/bullets/ids/citations/URLs/markdown (none of it reads aloud). Derived
+    from the full-digest base by swapping the intro, grouping, substance, citation and output
+    bullets; a missing pattern means the base prompt drifted and the swap would silently leave
+    a stale promise in place."""
+    if kind == "telegram":
+        intro_old = ("Write a concise Markdown digest for a reader who has not seen the channel and\n"
+                     "wants to know what happened. Rules:")
+        intro_new = ("Write a spoken narration for a listener who has not seen the channel and\n"
+                     "wants to know what happened. Output plain prose paragraphs only — no headings,\n"
+                     "bullets, lists, markdown, message ids, citations, links or URLs. Use short,\n"
+                     "complete sentences that read naturally aloud; paraphrase the posts, never quote\n"
+                     "them verbatim. Rules:")
+        group_old = ("- When posts arrive in `--- Topic: ... ---` sections, the channel is a forum group with\n"
+                     "  threaded discussions (\"topics\"/subchats): organize the digest around those threads —\n"
+                     "  one heading per topic when there are several — and never blend unrelated topics into\n"
+                     "  a single narrative. The \"No topic\" section holds posts that belong to no thread; cover\n"
+                     "  them alongside whichever section fits best, or as their own short group. Sections are\n"
+                     "  ordered chronologically by first post, and posts within each are chronological.")
+        group_new = ("- When posts arrive in `--- Topic: ... ---` sections, the channel is a forum group with\n"
+                     "  threaded discussions (\"topics\"/subchats): narrate each topic in turn, in the order\n"
+                     "  given, and never blend unrelated topics into one passage. The \"No topic\" section\n"
+                     "  holds posts that belong to no thread; cover them alongside whichever topic fits\n"
+                     "  best, or as their own passage.")
+    else:
+        intro_old = ("Write a concise Markdown digest for a reader who has not seen the thread series and wants to know\n"
+                     "what happened. Rules:")
+        intro_new = ("Write a spoken narration for a listener who has not seen the thread series and\n"
+                     "wants to know what happened. Output plain prose paragraphs only — no headings,\n"
+                     "bullets, lists, markdown, post ids, citations, links or URLs. Use short, complete\n"
+                     "sentences that read naturally aloud; paraphrase the posts, never quote them\n"
+                     "verbatim. Rules:")
+        group_old = ("- The posts arrive grouped into per-thread sections because a series rolls over into new numbered\n"
+                     "  threads; follow the conversation across them in order, but keep each thread's discussion\n"
+                     "  recognizable — never merge exchanges from two different threads into one point.")
+        group_new = ("- The posts arrive grouped into per-thread sections because a series rolls over into new numbered\n"
+                     "  threads; narrate the conversation across them in order, keeping each thread's discussion\n"
+                     "  recognizable — never merge exchanges from two different threads into one passage.")
     pairs = [
+        (intro_old, intro_new),
+        (group_old, group_new),
         ("the full posts are appended below anyway.",
-         "no posts section is appended, so quote the key evidence inline instead (see below)."),
-        (citation_old, citation_new),
+         "no posts section is appended — the narration itself must carry the facts."),
+        ("- Reference message ids sparingly in parentheses like (#123) so readers can locate\n"
+         "  a post later; cite plain ids only — never write URLs yourself. Anchor links are\n"
+         "  added to your citations programmatically afterwards, and every cited id has its\n"
+         "  own `### <id>` heading in the posts section appended after your digest.",
+         "- Do NOT cite message ids with (#123), write links or URLs — no posts section will be\n"
+         "  appended, and ids do not read aloud. Paraphrase the facts in plain sentences instead."),
         ("- Never include a list of the posts: every post of the period is appended\n"
          "  programmatically after your digest anyway.",
          "- Never include a list of the posts: no posts section is appended."),
+        ("- Output only Markdown body text: no top-level title, no preamble.",
+         "- Output only plain prose paragraphs, separated by blank lines: no top-level title, no\n"
+         "  preamble, no markdown, no headings or bullets."),
     ]
     text = base
     for old, new in pairs:
         if old not in text:
-            raise RuntimeError(f"no-history prompt template drifted — expected bullet not found: {old[:60]!r}")
+            raise RuntimeError(f"tts prompt template drifted — expected bullet not found: {old[:60]!r}")
         text = text.replace(old, new)
     return text
 
 
-def _summarize_system_prompt(language: str, *, include_posts: bool = True) -> str:
+def _summarize_system_prompt(language: str, *, tts: bool = False) -> str:
     """The Telegram summarizer system prompt with its final rule pinned to the output language."""
-    base = SUMMARIZE_SYSTEM_PROMPT if include_posts else _no_history_variant(SUMMARIZE_SYSTEM_PROMPT, id_word="message")
+    base = SUMMARIZE_SYSTEM_PROMPT if not tts else _tts_variant(SUMMARIZE_SYSTEM_PROMPT, kind="telegram")
     return base + "\n" + _language_rule(language)
 
 
-def _board_summarize_system_prompt(language: str, *, include_posts: bool = True) -> str:
+def _board_summarize_system_prompt(language: str, *, tts: bool = False) -> str:
     """The board (2ch thread series) variant — same writing/substance/citation rules, no-author
     data shape instead of channel authors and forum topics."""
-    base = BOARD_SUMMARIZE_SYSTEM_PROMPT if include_posts else _no_history_variant(BOARD_SUMMARIZE_SYSTEM_PROMPT, id_word="message")
+    base = BOARD_SUMMARIZE_SYSTEM_PROMPT if not tts else _tts_variant(BOARD_SUMMARIZE_SYSTEM_PROMPT, kind="board")
     return base + "\n" + _language_rule(language, subject="thread series'")
 
 
@@ -504,7 +534,7 @@ def summarize_channel(
     thread_id: int | None = None,
     topic_title: str | None = None,
     merged: bool = False,
-    include_posts: bool = True,
+    tts: bool = False,
     write_file: bool = True,
     to_stdout: bool = False,
 ) -> tuple[str, Path | None] | None:
@@ -534,9 +564,8 @@ def summarize_channel(
 
     By default the digest ends with a `## Posts (<N>)` section: every text post of the period rendered
     in `view -M` shape (same shared renderer, same topic grouping), each under its own `### <id>`
-    heading. `include_posts=False` (--no-history) omits that section and switches the system prompt
-    to inline verbatim quotes instead of id citations, and the body is not linkified (anchors would
-    point at a tail that no longer exists).
+    heading. `tts=True` (--tts) omits the header and that section entirely and switches the system
+    prompt to spoken plain prose (no ids/citations/URLs), and the body is not linkified.
 
     `merged=True` (the `--merged` CLI mode) writes under the fixed rolling name
     `telegram_<scope>_merged.md` instead of a period label: one artifact per scope with no date in its
@@ -615,17 +644,17 @@ def summarize_channel(
 
     body = _chat(
         settings,
-        _summarize_system_prompt(settings.digest.language, include_posts=include_posts),
+        _summarize_system_prompt(settings.digest.language, tts=tts),
         _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
     )
-    if include_posts:
+    if not tts:
         # Summary body passes through as the model wrote it — except mention linkification: bare
         # `#<id>` citations become clickable in-file anchors (`_md_links`, rule 9). Every in-period
         # text post has a `### <id>` heading in the appended posts section below for readers to jump
         # to; invented/out-of-period refs turn into inert links rather than staying bare. No URLs
         # and no external links are ever generated, and the transform is deterministic — tails stay
         # citation-independent (see rule 9). Without the posts section anchors would dangle, so
-        # --no-history bodies stay verbatim.
+        # --tts bodies stay verbatim (no tail to anchor into).
         body = _md_links(body)
 
     # -- write output file ------------------------------------------------------
@@ -653,7 +682,7 @@ def summarize_channel(
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
-    if include_posts:
+    if not tts:
         # The digest ends with the full posts section for this period — the same markdown
         # rendering `view -M` prints (topic-grouped on forum-shaped whole-channel runs), so
         # citations resolve against it and re-runs are deterministic: contents depend only on the
@@ -661,7 +690,7 @@ def summarize_channel(
         posts_section = f"## Posts ({len(rows_with_text)})\n\n" + posts_markdown(rows_with_text, senders, sections)
         text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
     else:
-        text = header + body.rstrip() + "\n"
+        text = body.rstrip() + "\n"  # --tts: no header, no posts section — spoken prose only
     if write_file:
         # File naming follows the alias contract (rule 9) — `path` was resolved up front (before the
         # LLM call) via the shared helper, so the CLI's skip-if-exists gate and this writer can never
@@ -762,7 +791,7 @@ def board_output_path(
 
 def summarize_board(
     settings: Settings, store: Store, row, period: Period, *, merged: bool = False,
-    include_posts: bool = True, write_file: bool = True, to_stdout: bool = False,
+    tts: bool = False, write_file: bool = True, to_stdout: bool = False,
 ) -> tuple[str, Path | None] | None:
     """Build a Markdown digest of one board subscription's posts within `period` (and write it
     to a file unless `write_file=False`). Returns `(text, path)` — rendered text and the written
@@ -774,8 +803,8 @@ def summarize_board(
     own `### <id>` heading in the appended tail; no external URLs are ever generated), and the
     `## Posts (<N>)` section rendered by the shared `posts_markdown` — rows shaped via
     `board_post_rows`, so entries carry bare headings + italic timestamps with NO author segment.
-    `include_posts=False` (--no-history) omits the tail, switches the prompt to inline verbatim
-    quotes, and leaves the body un-linkified (anchors would dangle).
+    `tts=True` (--tts) omits the header and tail, switches the prompt to spoken plain prose,
+    and leaves the body un-linkified (anchors would dangle).
 
     Presentation is thread-grouped like `board view`: posts split into per-thread sections ordered
     by OP-post datetime (the board_threads registry, never the thread number), both in the prompt
@@ -826,15 +855,15 @@ def summarize_board(
 
     body = _chat(
         settings,
-        _board_summarize_system_prompt(settings.digest.language, include_posts=include_posts),
+        _board_summarize_system_prompt(settings.digest.language, tts=tts),
         _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit, sections),
     )
-    if include_posts:
+    if not tts:
         # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file
         # anchors; invented/out-of-period refs stay inert rather than bare. Deterministic — tails never
         # depend on which ids the model cited. Board-specific: 2ch's `>>` reply form is deliberately NOT
         # wrapped here — wrapping applies to markdown surfaces only (view -M + the posts tail below), so
-        # a quoted ref in the summary body stays verbatim. --no-history leaves the body verbatim.
+        # a quoted ref in the summary body stays verbatim. --tts leaves the body verbatim.
         body = _md_links(body)
 
     run_now = dt.datetime.now().astimezone()  # system-local stamp, like every other timestamp surface
@@ -860,11 +889,11 @@ def summarize_board(
         + f"- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
-    if include_posts:
+    if not tts:
         posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped, sections=sections, section_heading="", linkify=_board_md_links)
         text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
     else:
-        text = header + body.rstrip() + "\n"
+        text = body.rstrip() + "\n"  # --tts: no header, no posts section — spoken prose only
 
     path = None
     if write_file:
