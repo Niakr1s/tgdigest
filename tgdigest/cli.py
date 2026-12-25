@@ -300,6 +300,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="render as Markdown (H1 channel header, '### <id>' post headings with italic "
              "timestamp) for glow/less; post text is passed through verbatim, never escaped",
     )
+    _add_time_selectors(view)  # exactly one selector: only posts in that window are shown (no selector = all stored posts)
 
     summarize = tg_sub.add_parser(
         "summarize", parents=[common],
@@ -449,6 +450,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="render as Markdown ('### <id>' post headings with italic timestamp, same shape digest "
              "tails use) for glow/less; post text is passed through verbatim, never escaped",
     )
+    _add_time_selectors(bview)  # exactly one selector: only posts in that window are shown (no selector = all stored posts)
 
     bsum = bd_sub.add_parser(
         "summarize",
@@ -582,6 +584,23 @@ def _print_period_opener(periods, *, to_stderr: bool = False) -> None:
             f"{periods[0].label} – {periods[-1].label}",
             file=sys.stderr if to_stderr else None, flush=True,
         )
+
+
+def _view_periods(args: argparse.Namespace) -> list | None:
+    """Resolve a view command's optional time selector into Periods, or None when none was given.
+
+    `view` is pure-DB and never fetches, so a selector just filters stored rows by date.
+    Exactly-one-selector validation lives in resolve_periods (zero or two+ -> PeriodError, rc 2)."""
+    if not any(getattr(args, name, None) for name in ("today", "yesterday")) \
+            and not any(getattr(args, name, None) is not None for name in
+                        ("day", "week", "month", "range", "last_hours", "last_days", "last_weeks", "last_months")):
+        return None
+    return resolve_periods(args)
+
+
+def _in_periods(row_date: str, periods: list) -> bool:
+    """Stored UTC ISO date string inside any of the selected (half-open) periods."""
+    return any(p.start_utc.isoformat() <= row_date < p.end_utc.isoformat() for p in periods)
 
 
 def _tg_token(row) -> str:
@@ -1160,8 +1179,11 @@ def _run_subscribe_async(settings: Settings, store: Store, *, chan_spec: int | s
     return 0
 
 
-def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
+def _cmd_view(store: Store, specs: list[str], markdown: bool = False, periods: list | None = None) -> int:
     """Print stored posts to stdout — pure-DB, never touches the network.
+
+    `periods` (an optional time selector, exactly one) filters rows to those windows; None shows
+    every stored post, as before.
 
     All specs are validated first (unknown spec → ConfigError before any output),
     like `update` and `subscriptions --remove`. Specs may carry a `/TOPIC_ID` suffix to scope the view
@@ -1245,6 +1267,8 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
             tname = store.topic_title(tg_id, tid)
             scope = f" · topic {tname}" if tname else f" · topic #{tid}"
         rows = store.channel_posts(tg_id, thread_id=tid)
+        if periods:
+            rows = [r for r in rows if _in_periods(str(r["date"] or ""), periods)]
         # v0.49 read-time exclusion: a WHOLE-CHANNEL view hides posts stamped into disabled topics
         # (store-all — they are in SQLite); an explicitly targeted topic shows everything.
         hidden = 0
@@ -1258,7 +1282,12 @@ def _cmd_view(store: Store, specs: list[str], markdown: bool = False) -> int:
         skipped = len(rows) - len(kept)
 
         if not kept:
-            note = "no posts stored" if not rows else f"no text posts stored ({skipped} media-only)"
+            if periods and not rows:
+                note = "no posts in the selected period"
+            elif not rows:
+                note = "no posts stored"
+            else:
+                note = f"no text posts stored ({skipped} media-only)"
             print(f"{label}{title}{scope} — {note}")
             print()
             continue
@@ -1763,8 +1792,11 @@ def _board_spec_cell(row) -> str:
     return f"{spec} [single]" if row["thread_num"] is not None else f"{spec} [multi]"
 
 
-def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdown: bool = False) -> int:
+def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdown: bool = False, periods: list | None = None) -> int:
     """Print a subscription's stored posts to stdout — pure-DB, never touches the network.
+
+    `periods` (an optional time selector, exactly one) filters rows to those windows; None shows
+    every stored post, as before.
 
     Board sibling of `_cmd_view`: all specs are validated first (unknown → ConfigError before any
     output), targets dedupe on channel id with insertion order preserved (-m targets ahead of -s ones;
@@ -1813,6 +1845,8 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
                 file=sys.stderr,
             )
         rows = store.board_posts(cid)
+        if periods:
+            rows = [r for r in rows if _in_periods(str(r["date"] or ""), periods)]
         # v0.51 thread-level gate (SERIES only): posts stamped into filtered threads stay stored but
         # drop out of the grouping with a hidden-count annotation — no bypass at thread granularity.
         # Watches have no thread-level meaning: their entity flag alone decides.
@@ -1827,7 +1861,9 @@ def _cmd_board_view(store: Store, multis: list[str], singles: list[str], markdow
         skipped = len(rows) - len(kept)
 
         if not kept:
-            if not rows:
+            if periods and not rows:
+                note = "no posts in the selected period"
+            elif not rows:
                 note = f"all {hidden} post(s) sit in filtered thread(s)" if hidden else "no posts stored"
             else:
                 note = f"no text posts stored ({skipped} file-only)"
@@ -2689,7 +2725,7 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
             specs = getattr(args, "channel", None) or []
             if not specs:  # required=True normally guarantees this; belt-and-braces
                 raise ConfigError("no channel given — use `tgdigest telegram view -c <spec>`")
-            return _cmd_view(store, specs, markdown=getattr(args, "markdown", False))
+            return _cmd_view(store, specs, markdown=getattr(args, "markdown", False), periods=_view_periods(args))
 
         if args.command == "fetch":
             specs = getattr(args, "channel", None) or []
@@ -2847,7 +2883,8 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
                 "-s/--single WATCH (stored watch alias, 2ch thread URL or BOARD/THREAD-NUM)"
             )
         with Store(settings.paths.db) as store:
-            return _cmd_board_view(store, multis, singles, markdown=getattr(args, "markdown", False))
+            return _cmd_board_view(store, multis, singles, markdown=getattr(args, "markdown", False),
+                                  periods=_view_periods(args))
 
     if cmd == "list":
         # live discovery — validated before any network work (exit 2), no DB involved at all

@@ -1599,6 +1599,29 @@ with contextlib.redirect_stdout(out_buf10):
     rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@allmedia"])
 assert rc == 0 and "@allmedia — no text posts stored (2 media-only)" in out_buf10.getvalue(), out_buf10.getvalue()
 
+# time selectors filter stored rows (pure DB, no catch-up): --day shows only that day's posts
+out_vd = io.StringIO()
+with contextlib.redirect_stdout(out_vd):
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@testchannel", "--day", "2026-12-15"])
+assert rc == 0 and "testchannel (Test Channel) — 2 post(s)" in out_vd.getvalue() \
+    and "exactly at start" in out_vd.getvalue() and "mid-period" in out_vd.getvalue(), out_vd.getvalue()
+assert "exactly at end" not in out_vd.getvalue() and "before period" not in out_vd.getvalue(), \
+    "--day must exclude posts outside the window"
+out_vd2 = io.StringIO()
+with contextlib.redirect_stdout(out_vd2):
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@testchannel", "--day", "2026-12-14"])
+assert rc == 0 and "testchannel (Test Channel) — 1 post(s)" in out_vd2.getvalue() and "before period — excluded" in out_vd2.getvalue(), \
+    out_vd2.getvalue()
+out_vd3 = io.StringIO()
+with contextlib.redirect_stdout(out_vd3):
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@testchannel", "--day", "2026-12-10"])
+assert rc == 0 and "testchannel (Test Channel) — no posts in the selected period" in out_vd3.getvalue(), out_vd3.getvalue()
+err_vd = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_vd):
+    rc = cli_mod.main(["telegram", "view", "--config", "config.toml", "-c", "@testchannel",
+                       "--day", "2026-12-15", "--yesterday"])
+assert rc == 2 and "exactly one" in err_vd.getvalue(), (rc, err_vd.getvalue())  # two selectors -> PeriodError
+
 # markdown mode: H1 header + bare `### <id>` headings with italic timestamp lines
 # (the same shared renderer digests append as their posts section), no --- separators
 # (headings delimit posts), verbatim unescaped passthrough
@@ -5347,6 +5370,14 @@ rc_ve, out_ve, _ = run_board("board", "view", "-m", "s_other")
 assert rc_ve == 0 and "s_other (s/Other thread [multi]) — no posts stored" in out_ve
 rc_vu, out_vu, err_vu = run_board("board", "view", "-m", "ghost")
 assert rc_vu == 2 and out_vu == "" and "no such stored board subscription(s)" in err_vu
+# time selectors filter stored rows (pure DB): --day shows only that day's posts
+rc_vd, out_vd, _ = run_board("board", "view", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
+assert rc_vd == 0 and "4 post(s)" in out_vd and "post one body" in out_vd, out_vd
+rc_vd2, out_vd2, _ = run_board("board", "view", "-m", "s_gnulinux_thread", "--day", "2026-12-14")
+assert rc_vd2 == 0 and "no posts in the selected period" in out_vd2, out_vd2
+rc_vd3, _, err_vd3 = run_board("board", "view", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--yesterday")
+assert rc_vd3 == 2 and "exactly one" in err_vd3, (rc_vd3, err_vd3)  # two selectors -> PeriodError
+
 # pair syntax no longer addresses series on this leaf: -m with a BOARD/SUBJECT-FILTER shape is guidance, not resolution
 rc_vg, out_vg, err_vg = run_board("board", "view", "-m", "s/#101 thread")
 assert rc_vg == 2 and "#101" not in (out_vg or "") and "SERIES alias" in err_vg
