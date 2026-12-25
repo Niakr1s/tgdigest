@@ -813,7 +813,7 @@ def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit:
 
 def board_output_path(
     settings: Settings, alias: str, period: Period, *,
-    source: str = DEFAULT_BOARD_PROVIDER,
+    thread_num: int | None = None, source: str = DEFAULT_BOARD_PROVIDER,
 ) -> Path:
     """Resolve one subscription's digest file path — the shared gate/writer name source.
 
@@ -825,14 +825,16 @@ def board_output_path(
     until rows carry their own source column. Unlike Telegram, board aliases are NOT NULL and immutable
     after subscribe (user-chosen `-a` tokens), so there is no username/tg<id>/topic fallback chain —
     the alias IS the file part."""
-    name = f"board_{source}_{alias}_{period.label}.md"
+    # thread-scoped runs keep the uniform `_t<thread_num>` infix (like Telegram topic digests)
+    infix = f"_t{thread_num}" if thread_num is not None else ""
+    name = f"board_{source}_{alias}{infix}_{period.label}.md"
     directory = settings.paths.out_dir / period.label
     return directory / name
 
 
 def summarize_board(
     settings: Settings, store: Store, row, period: Period, *,
-    tts: bool = False, write_file: bool = True, to_stdout: bool = False,
+    thread_num: int | None = None, tts: bool = False, write_file: bool = True, to_stdout: bool = False,
 ) -> tuple[str, Path | None] | None:
     """Build a Markdown digest of one board subscription's posts within `period` (and write it
     to a file unless `write_file=False`). Returns `(text, path)` — rendered text and the written
@@ -863,7 +865,7 @@ def summarize_board(
         print(msg, file=sys.stderr if to_stdout else None, flush=True)
 
     alias = str(row["alias"])
-    rows = store.board_posts_in_range(int(row["id"]), period.start_utc.isoformat(), period.end_utc.isoformat())
+    rows = store.board_posts_in_range(int(row["id"]), period.start_utc.isoformat(), period.end_utc.isoformat(), thread_num=thread_num)
     if not rows:
         note(f"[{alias}] no posts in period ({period.description})")
         return None
@@ -896,7 +898,7 @@ def summarize_board(
     if settings.digest.context_max > 0:
         context_limit = max(settings.digest.context_min, min(len(kept), settings.digest.context_max))
         raw_context = store.board_posts_before(int(row["id"]), period.start_utc.isoformat(),
-                                               context_limit)
+                                               context_limit, thread_num=thread_num)
         if row["thread_num"] is None:
             filt = {int(t["thread_num"]) for t in store.list_board_threads(int(row["id"])) if int(t["disabled"])}
             if filt:
@@ -936,6 +938,8 @@ def summarize_board(
             f"- Board series: 2ch /{row['board']}/ · threads matching `{row['subject_filter']}` "
             "(all matching numbered threads, roll-overs included)\n"
         )
+        if thread_num is not None:
+            series_line += f"- Thread scope: #{thread_num} (one thread of the series)\n"
     header = (
         f"# {alias} — digest\n\n"
         + series_line
@@ -955,7 +959,7 @@ def summarize_board(
 
     path = None
     if write_file:
-        path = board_output_path(settings, alias, period)  # source defaults to '2ch'; rows carry their own once a second imageboard lands (AGENTS design note)
+        path = board_output_path(settings, alias, period, thread_num=thread_num)  # source defaults to '2ch'; rows carry their own once a second imageboard lands (AGENTS design note)
         path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder
         path.write_text(text, encoding="utf-8")
         note(f"[{alias}] digest written to {path}")

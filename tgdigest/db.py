@@ -737,25 +737,31 @@ class Store:
         ).fetchone()
         return str(row["d"]) if row is not None and row["d"] is not None else None
 
-    def board_posts_in_range(self, channel_id: int, start_iso: str, end_iso: str) -> list[sqlite3.Row]:
+    def board_posts_in_range(self, channel_id: int, start_iso: str, end_iso: str, thread_num: int | None = None) -> list[sqlite3.Row]:
         """Posts with start_iso <= date < end_iso (UTC ISO strings), oldest first by post_num —
-        the same half-open window contract as posts_in_range."""
-        return self._conn.execute(
-            "SELECT thread_num, post_num, date, text FROM board_posts "
-            "WHERE channel_id = ? AND date >= ? AND date < ? ORDER BY post_num",
-            (channel_id, start_iso, end_iso),
-        ).fetchall()
+        the same half-open window contract as posts_in_range. `thread_num` restricts to one
+        thread (the unified `-c alias/<thread_num>` scope); None means the whole subscription."""
+        sql = ("SELECT thread_num, post_num, date, text FROM board_posts "
+               "WHERE channel_id = ? AND date >= ? AND date < ?")
+        params: list = [channel_id, start_iso, end_iso]
+        if thread_num is not None:
+            sql += " AND thread_num = ?"
+            params.append(thread_num)
+        return self._conn.execute(sql + " ORDER BY post_num", params).fetchall()
 
-    def board_posts_before(self, channel_id: int, end_iso: str, limit: int) -> list[sqlite3.Row]:
+    def board_posts_before(self, channel_id: int, end_iso: str, limit: int, thread_num: int | None = None) -> list[sqlite3.Row]:
         """The last `limit` posts strictly before `end_iso`, oldest first by post_num — the
-        summarizer's pre-window context (board analog of posts_before). limit <= 0 returns []."""
+        summarizer's pre-window context (board analog of posts_before). `thread_num` restricts
+        to one thread. limit <= 0 returns []."""
         if limit <= 0:
             return []
-        rows = self._conn.execute(
-            "SELECT thread_num, post_num, date, text FROM board_posts "
-            "WHERE channel_id = ? AND date < ? ORDER BY post_num DESC LIMIT ?",
-            (channel_id, end_iso, limit),
-        ).fetchall()
+        sql = ("SELECT thread_num, post_num, date, text FROM board_posts "
+               "WHERE channel_id = ? AND date < ?")
+        params: list = [channel_id, end_iso]
+        if thread_num is not None:
+            sql += " AND thread_num = ?"
+            params.append(thread_num)
+        rows = self._conn.execute(sql + " ORDER BY post_num DESC LIMIT ?", [*params, limit]).fetchall()
         rows.reverse()
         return rows
 

@@ -3958,10 +3958,9 @@ def bs_flag(alias: str) -> int:
     return bse_store.board_channel_by_alias(alias)["disabled"]
 
 # ---- guards BEFORE any store work (rc-2s never reach the DB or stdin) ---------------------------
-for argv, needle in ((["board", "subs", "-m", "a_series"], "--edit"),          # -m without -e: plain subs stays read-only
-                     (["board", "subs", "-s", "m_watch"], "--edit"),           # same for -s
-                     (["board", "subs", "-e", "-m", "a_series", "-s", "m_watch"], "both"),
-                     (["board", "subs", "-e", "-m", "a_series", "-m", "m_watch"], "2 times")):
+for argv, needle in ((["board", "subs", "-c", "a_series"], "--edit"),          # -c without -e: plain subs stays read-only
+                     (["board", "subs", "-c", "m_watch"], "--edit"),           # same for watches
+                     (["board", "subs", "-e", "-c", "a_series", "-c", "m_watch"], "exactly one")):
     err_g = io.StringIO()
     with contextlib.redirect_stderr(err_g):
         rc_g = cli_mod.main(argv + ["--config", "bsedcfg.toml"])
@@ -4000,7 +3999,7 @@ assert "Stored subscriptions — 2 total, 1 FILTERED" in out_b4 \
 
 # `@` is rejected here naming the kind-addressed flags — rc-2 BEFORE any write, zero residue
 rc_ba, _, err_ba = run_bs(["-e"], "@")
-assert rc_ba == 2 and "-m" in err_ba and "-s" in err_ba \
+assert rc_ba == 2 and "-c" in err_ba \
     and bs_flag("a_series") == 0 and bs_flag("m_watch") == 1, (rc_ba, err_ba)
 
 # garbage answers are clean rc-2 with ZERO residue — the watch's filter is untouched by every attempt
@@ -4015,7 +4014,7 @@ rc_bf, out_bf, _ = run_bs(["-e"], None)   # exhausted stdin ⇒ EOFError
 assert rc_bf == 0 and "No change" in out_bf, (rc_bf, out_bf)
 
 # ---- single-series surface: `-e -m a_series` — [@] row + thread union ascending by num ------------
-rc_s0, out_s0, _ = run_bs(["-e", "-m", "a_series"])
+rc_s0, out_s0, _ = run_bs(["-e", "-c", "a_series"])
 assert rc_s0 == 0 and "Series a_series (s/GNULinux thread [multi]) — 3 thread(s):" in out_s0, out_s0
 assert "[@] · [x] · whole subscription · 4 post(s)" in out_s0, out_s0
 # ascending by THREAD NUMBER (deterministic positions), NOT the listing's OP-time order:
@@ -4027,7 +4026,7 @@ assert "Positions (1,3), ranges (2..4) or @ = whole subscription; Enter changes 
     in _stdin_prompts[-1], _stdin_prompts
 
 # thread toggle on a CACHED frozen+filtered row: flips disabled while active stays 0 (orthogonality pin)
-rc_s1, out_s1, _ = run_bs(["-e", "-m", "a_series"], "2")
+rc_s1, out_s1, _ = run_bs(["-e", "-c", "a_series"], "2")
 row_402 = bse_store.conn.execute(
     "SELECT active, disabled FROM board_threads WHERE channel_id=? AND thread_num=402", (cid_a,),
 ).fetchone()
@@ -4035,7 +4034,7 @@ assert rc_s1 == 0 and tuple(row_402) == (0, 0) \
     and "#402 «Old thread» — enabled" in out_s1 and "Toggled 1 thread(s)" in out_s1, (out_s1, tuple(row_402))
 
 # toggle on the STAMP-ONLY num materializes a lifecycle row: empty subject + OP time = MIN(post date)
-rc_s2, out_s2, _ = run_bs(["-e", "-m", "a_series"], "3")
+rc_s2, out_s2, _ = run_bs(["-e", "-c", "a_series"], "3")
 row_403 = bse_store.conn.execute(
     "SELECT subject, created_ts, disabled FROM board_threads WHERE channel_id=? AND thread_num=403", (cid_a,),
 ).fetchone()
@@ -4044,7 +4043,7 @@ assert rc_s2 == 0 and row_403 is not None \
     and row_403["disabled"] == 1, (out_s2, dict(row_403) if row_403 else None)
 
 # mixed atomic pass "@,3": entity + thread flip in ONE validated run; both revert independently after
-rc_s3, out_s3, _ = run_bs(["-e", "-m", "a_series"], "@,1")   # 401 flips too (lifecycle row exists)
+rc_s3, out_s3, _ = run_bs(["-e", "-c", "a_series"], "@,1")   # 401 flips too (lifecycle row exists)
 assert rc_s3 == 0 and bs_flag("a_series") == 1 \
     and "Toggled 1 thread(s) + the subscription filter." in out_s3 \
     and "whole subscription — filtered" in out_s3, out_s3
@@ -4052,47 +4051,52 @@ row_401 = bse_store.conn.execute(
     "SELECT disabled FROM board_threads WHERE channel_id=? AND thread_num=401", (cid_a,),
 ).fetchone()
 assert row_401["disabled"] == 1
-rc_s4, _, _ = run_bs(["-e", "-m", "a_series"], "@")     # entity back to visible
-rc_s5, _, _ = run_bs(["-e", "-m", "a_series"], "1")     # thread back to enabled
+rc_s4, _, _ = run_bs(["-e", "-c", "a_series"], "@")     # entity back to visible
+rc_s5, _, _ = run_bs(["-e", "-c", "a_series"], "1")     # thread back to enabled
 assert bs_flag("a_series") == 0 \
     and bse_store.conn.execute(
         "SELECT disabled FROM board_threads WHERE channel_id=? AND thread_num=401", (cid_a,),
     ).fetchone()["disabled"] == 0
 
 # `--all` is meaningless with -e but harmless: frozen threads show regardless, rc 0 zero writes
-rc_s6, out_s6, _ = run_bs(["-e", "--all", "-m", "a_series"])
+rc_s6, out_s6, _ = run_bs(["-e", "--all", "-c", "a_series"])
 assert rc_s6 == 0 and "#402 · Old thread · [inactive]" in out_s6, out_s6
 
 # unknown series alias: clean rc-2 with the subscribe hint, zero writes trivially implied
-rc_su, _, err_su = run_bs(["-e", "-m", "nosuchalias"])
-assert rc_su == 2 and "not a stored board series" in err_su and "board sub -m" in err_su, (err_su,)
+rc_su, _, err_su = run_bs(["-e", "-c", "nosuchalias"])
+assert rc_su == 2 and "not a stored board subscription" in err_su and "board sub -m" in err_su, (err_su,)
 
-# ---- wrong-kind resolver pins through the edit surface (shared resolvers, both directions) -------
-rc_wk1, _, err_wk1 = run_bs(["-e", "-s", "a_series"])   # series alias under -s ⇒ names -m
-assert rc_wk1 == 2 and "target it with -m a_series" in err_wk1, (rc_wk1, err_wk1.getvalue())
-rc_wk2, _, err_wk2 = run_bs(["-e", "-m", "m_watch"])    # watch alias under -m ⇒ names -s
-assert rc_wk2 == 2 and "-s" in err_wk2 and "single-thread watch" in err_wk2, (rc_wk2, err_wk2.getvalue())
+# ---- alias/<thread_num> manages ONE thread of a series: only that thread's line is shown ----------
+# a_series threads 401/402 exist (see the series surface pins above); scoping to 401 toggles only 401
+rc_th, out_th, _ = run_bs(["-e", "-c", "a_series/401"], "1")
+assert rc_th == 0 and "#401" in out_th and "#402" not in out_th, out_th
+assert bs_flag("a_series") == 0, "entity untouched by a thread-scoped edit"
+rc_th2, _, _ = run_bs(["-e", "-c", "a_series/401"], "1")   # back on
+assert rc_th2 == 0
+# watch alias/<wrong num> is a strict error (its thread number is fixed)
+rc_wk2, _, err_wk2 = run_bs(["-e", "-c", "m_watch/999"])
+assert rc_wk2 == 2 and "single-thread watch" in err_wk2, (rc_wk2, err_wk2.getvalue())
 
 # ---- watch surface: `-e -s m_watch` — ENTITY-ONLY (rule 16: no per-thread meaning) ----------------
 # the fixture left it filtered at the end of the bare pins, so the head narrates that state
-rc_e0, out_e0, _ = run_bs(["-e", "-s", "m_watch"])
+rc_e0, out_e0, _ = run_bs(["-e", "-c", "m_watch"])
 assert rc_e0 == 0 and "Watch m_watch (s/4242 [single]) — no per-thread toggles, entity filter only," \
     in out_e0 and ", subscription FILTERED:" in out_e0, out_e0
 assert "[@] · [ ] · whole subscription · 1 post(s)" in out_e0, out_e0
 assert "@ flips this subscription's filter; Enter changes nothing:" in _stdin_prompts[-1], _stdin_prompts
 
 # digits are honest garbage on a watch — rc-2 zero-write (the plain-channel "no topics to toggle" bound)
-rc_e1, _, err_e1 = run_bs(["-e", "-s", "m_watch"], "1")
+rc_e1, _, err_e1 = run_bs(["-e", "-c", "m_watch"], "1")
 assert rc_e1 == 2 and "no threads to toggle" in err_e1 and bs_flag("m_watch") == 1, (err_e1,)
 
 # `@` flips the entity off FILTERED — report + v0.55 collection narration on re-filter paths alike
-rc_e2, out_e2, _ = run_bs(["-e", "-s", "m_watch"], "@")
+rc_e2, out_e2, _ = run_bs(["-e", "-c", "m_watch"], "@")
 assert rc_e2 == 0 and bs_flag("m_watch") == 0 \
     and "whole subscription — visible" in out_e2 and "Toggled the subscription filter." in out_e2, out_e2
-rc_e3, out_e3, _ = run_bs(["-e", "-s", "m_watch"], "@")   # and back on: narration fires on flips TO filtered
+rc_e3, out_e3, _ = run_bs(["-e", "-c", "m_watch"], "@")   # and back on: narration fires on flips TO filtered
 assert rc_e3 == 0 and bs_flag("m_watch") == 1 \
     and "whole subscription — filtered" in out_e3 and "still sync like any other" in out_e3, out_e3
-rc_e4, _, _ = run_bs(["-e", "-s", "m_watch"], "@")       # leave it visible for the plain-listing pin below
+rc_e4, _, _ = run_bs(["-e", "-c", "m_watch"], "@")       # leave it visible for the plain-listing pin below
 
 # ---- the flags reach the read-only listing (plain subs stays byte-shape, markers included) -------
 bmod_bse.create_board_client = _orig_factory_bse          # tripwire off — restore before later sections reuse it
@@ -4899,15 +4903,14 @@ for _argv in (["board", "channels"], ["board", "aliases"]):
         assert exc.code == 2, (_argv, exc.code)
 
 # kind-addressed view: bare `board view` (no -m, no -s) is a CLEAN rc-2 ConfigError naming BOTH flags —
-# argparse parses it fine now, the runtime guard catches it before any output or DB work.
+# bare `board view` dies in argparse outright now (-c is required=True), no output or DB work.
 out_vn, err_vn = io.StringIO(), io.StringIO()
 try:
     with contextlib.redirect_stdout(out_vn), contextlib.redirect_stderr(err_vn):
-        rc_vn = cli_mod.main(["board", "view", "--config", "boardcfg.toml"])
-finally:
-    pass
-assert rc_vn == 2 and out_vn.getvalue() == "" and err_vn.getvalue().startswith("error:")
-assert "-m/--multi" in err_vn.getvalue() and "-s/--single" in err_vn.getvalue()
+        cli_mod.main(["board", "view", "--config", "boardcfg.toml"])
+    raise AssertionError("bare board view must die in argparse")
+except SystemExit as exc:
+    assert exc.code == 2 and out_vn.getvalue() == "" and "-c" in err_vn.getvalue(), (exc.code, err_vn.getvalue())
 
 # board subscribe contract pins — one entity per invocation, user-chosen `-a` for new subscriptions;
 # everything below dies with a clean rc-2 BEFORE any client is created (touch counter stays empty)
@@ -5183,7 +5186,7 @@ verify_u.close()
 # `#<num>`; the frozen thread keeps its stored history visible (history stays digestible)
 out_view = io.StringIO(); err_view = io.StringIO()
 with contextlib.redirect_stdout(out_view), contextlib.redirect_stderr(err_view):
-    rc_view = cli_mod.main(["board", "view", "-m", "upd_series", "--config", "boardcfg.toml"])
+    rc_view = cli_mod.main(["board", "view", "-c", "upd_series", "--config", "boardcfg.toml"])
 assert rc_view == 0 and err_view.getvalue() == ""
 v_out = out_view.getvalue()
 assert v_out.index("--- Thread: GNULinux thread (#901) ---") < v_out.index("--- Thread: GNULinux thread (renamed) (#701) ---") < v_out.index("--- #702 ---")
@@ -5219,7 +5222,7 @@ assert rc_suba == 0 and "#702 [inactive]" in out_suba.getvalue() and "[inactive]
 assert "https://2ch.su/s/res/702.html" not in out_suba.getvalue()                 # frozen threads carry NO URL either (v0.49)
 
 # resume pass: the frozen thread reappears — listing MEMBERSHIP is the switch; it resumes at its stored watermark.
-# Both spec forms of ONE subscription collapse into a single sync pass (alias + pair dedupe).
+# Repeated specs of ONE subscription collapse into a single sync pass (dedupe).
 cli_u2 = SeriesClient()
 cli_u2.listing = [fake_summary(701, "GNULinux thread (renamed)", _ts901 + 2 * 86400), fake_summary(702, "GNULinux thread (back)", _ts901 - 86400), fake_summary(901, "GNULinux thread", _ts901)]
 cli_u2.after_posts[702] = [FakePost(851, 702, EPOCH, "reply from the frozen thread")]
@@ -5227,7 +5230,7 @@ bmod.create_board_client = lambda: cli_u2
 out_up2 = io.StringIO(); err_up2 = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_up2), contextlib.redirect_stderr(err_up2):
-        rc_up2 = cli_mod.main(["board", "update", "-c", "upd_series", "-c", "s/GNULinux thread", "--config", "boardcfg.toml"])
+        rc_up2 = cli_mod.main(["board", "update", "-c", "upd_series", "-c", "upd_series", "--config", "boardcfg.toml"])
 finally:
     bmod.create_board_client = _orig_client_factory
 assert rc_up2 == 0 and err_up2.getvalue() == ""
@@ -5245,7 +5248,7 @@ verify_u2.close()
 out_rm = io.StringIO(); err_rm = io.StringIO()
 try:
     with contextlib.redirect_stdout(out_rm), contextlib.redirect_stderr(err_rm):
-        rc_rm = cli_mod.main(["board", "unsub", "-m", "upd_series", "-m", "no_such_alias", "--config", "boardcfg.toml"])
+        rc_rm = cli_mod.main(["board", "unsub", "-c", "upd_series", "-c", "no_such_alias", "--config", "boardcfg.toml"])
 finally:
     pass
 assert rc_rm == 2 and "nothing removed" in err_rm.getvalue()
@@ -5255,7 +5258,7 @@ verify_rm.close()
 
 out_rm2 = io.StringIO(); err_rm2 = io.StringIO()
 with contextlib.redirect_stdout(out_rm2), contextlib.redirect_stderr(err_rm2):
-    rc_rm2 = cli_mod.main(["board", "unsub", "-m", "upd_series", "--config", "boardcfg.toml"])
+    rc_rm2 = cli_mod.main(["board", "unsub", "-c", "upd_series", "--config", "boardcfg.toml"])
 assert rc_rm2 == 0 and err_rm2.getvalue() == "" and "Removed s/GNULinux thread [multi] (alias upd_series)" in out_rm2.getvalue()
 verify_rm2 = Store(Path("boards_cli.db"))
 assert verify_rm2.list_board_channels() == []                           # cascade removed the subscription…
@@ -5338,7 +5341,7 @@ def board_chat_stub(settings_, sys_p, user_c):
 
 
 # ---- view: plain + markdown rendering (pure DB, never fetches) ------------------------------------
-rc_v, out_v, err_v = run_board("board", "view", "-m", "s_gnulinux_thread")
+rc_v, out_v, err_v = run_board("board", "view", "-c", "s_gnulinux_thread")
 assert rc_v == 0 and err_v == ""
 head_v = "s_gnulinux_thread (s/GNULinux thread [multi]) — 5 post(s), oldest first · 2 file-only skipped"
 assert out_v.splitlines()[0] == head_v, out_v.splitlines()[0]
@@ -5354,7 +5357,7 @@ assert "post one body\n\n[#103" in out_v, "blank line between posts; file-only #
 assert "unknown(" not in out_v and " → #" not in out_v
 assert "post three body\n>>101" in out_v, "plain view keeps reply refs raw — link syntax is markdown-surface only"
 
-rc_vm, out_vm, err_vm = run_board("board", "view", "-m", "s_gnulinux_thread", "-M")
+rc_vm, out_vm, err_vm = run_board("board", "view", "-c", "s_gnulinux_thread", "-M")
 assert rc_vm == 0 and err_vm == ""
 assert out_vm.splitlines()[0] == "# " + head_v
 assert out_vm.count("### ") == 5                       # text posts only; no ### 102 / ### 105 headings
@@ -5366,24 +5369,31 @@ assert ">>[#101](#101)" in out_vm, "-M wraps 2ch reply refs as anchors"         
 assert "post seven body >>[#104](#104) and [#103](#103)" in out_vm   # both token forms linkified in one pass — no nesting
 
 # Zero-post subscription hits its own honest note; unknown spec is a clean exit-2 before any output.
-rc_ve, out_ve, _ = run_board("board", "view", "-m", "s_other")
+rc_ve, out_ve, _ = run_board("board", "view", "-c", "s_other")
 assert rc_ve == 0 and "s_other (s/Other thread [multi]) — no posts stored" in out_ve
-rc_vu, out_vu, err_vu = run_board("board", "view", "-m", "ghost")
+rc_vu, out_vu, err_vu = run_board("board", "view", "-c", "ghost")
 assert rc_vu == 2 and out_vu == "" and "no such stored board subscription(s)" in err_vu
 # time selectors filter stored rows (pure DB): --day shows only that day's posts
-rc_vd, out_vd, _ = run_board("board", "view", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
+rc_vd, out_vd, _ = run_board("board", "view", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
 assert rc_vd == 0 and "4 post(s)" in out_vd and "post one body" in out_vd, out_vd
-rc_vd2, out_vd2, _ = run_board("board", "view", "-m", "s_gnulinux_thread", "--day", "2026-12-14")
+rc_vd2, out_vd2, _ = run_board("board", "view", "-c", "s_gnulinux_thread", "--day", "2026-12-14")
 assert rc_vd2 == 0 and "no posts in the selected period" in out_vd2, out_vd2
-rc_vd3, _, err_vd3 = run_board("board", "view", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--yesterday")
+rc_vd3, _, err_vd3 = run_board("board", "view", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "--yesterday")
 assert rc_vd3 == 2 and "exactly one" in err_vd3, (rc_vd3, err_vd3)  # two selectors -> PeriodError
 
+# alias/<thread_num> shows only that thread: thread 7 posts 101-103, thread 8 posts 104-106
+rc_vt, out_vt, _ = run_board("board", "view", "-c", "s_gnulinux_thread/7")
+assert rc_vt == 0 and "post one body" in out_vt and "post four body" not in out_vt, out_vt
+assert "thread #7" in out_vt.splitlines()[0], out_vt.splitlines()[0]
+rc_vt2, out_vt2, _ = run_board("board", "view", "-c", "s_gnulinux_thread/999")
+assert rc_vt2 == 0 and "no posts stored" in out_vt2, out_vt2  # unvalidated num: empty scope prints a note
+
 # pair syntax no longer addresses series on this leaf: -m with a BOARD/SUBJECT-FILTER shape is guidance, not resolution
-rc_vg, out_vg, err_vg = run_board("board", "view", "-m", "s/#101 thread")
-assert rc_vg == 2 and "#101" not in (out_vg or "") and "SERIES alias" in err_vg
-# wrong kind is strict the OTHER way too: a series alias under -s names the right flag (-m), exit 2, no output
-rc_vk, out_vk, err_vk = run_board("board", "view", "-s", "s_gnulinux_thread")
-assert rc_vk == 2 and out_vk == "" and "-m s_gnulinux_thread" in err_vk
+rc_vg, out_vg, err_vg = run_board("board", "view", "-c", "s/#101 thread")
+assert rc_vg == 2 and "#101" not in (out_vg or "") and "stored alias" in err_vg
+# unified -c: a series alias resolves directly (no kind flags); alias/<num> scopes to one thread
+rc_vk, out_vk, err_vk = run_board("board", "view", "-c", "s_gnulinux_thread/8")
+assert rc_vk == 0 and "rollover opener" in out_vk and "post one body" not in out_vk, out_vk
 
 # ---- summarize: stubbed LLM + fake api2ch client; every scenario restores both in the finally ------
 try:
@@ -5405,7 +5415,7 @@ try:
 
     cli_s1 = SeriesClient()   # empty listing + no after_posts → sync adopts/polls nothing, stamps freshness
     bmod.create_board_client = lambda: cli_s1
-    rc_s1, out_s1, err_s1 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
+    rc_s1, out_s1, err_s1 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
     assert rc_s1 == 0 and err_s1 == ""
     assert out_s1.startswith("Period: Tue 2026-12-15\n"), out_s1.splitlines()[0]      # shared opener, day description form
     assert "Catching up 1 subscription(s) from the board before summarizing ..." in out_s1
@@ -5452,7 +5462,7 @@ try:
     # --- zero-post subscription: synced (file absent → queued), then an honest empty-period skip ----
     cli_s2 = SeriesClient()
     bmod.create_board_client = lambda: cli_s2
-    rc_s2, out_s2, err_s2 = run_board("board", "summarize", "-m", "s_other", "--day", "2026-12-15")
+    rc_s2, out_s2, err_s2 = run_board("board", "summarize", "-c", "s_other", "--day", "2026-12-15")
     assert rc_s2 == 0 and err_s2 == ""
     assert "[s_other] no posts in period (Tue 2026-12-15)" in out_s2
     assert not dg.board_output_path(board_settings, "s_other", day_pe).exists()
@@ -5464,7 +5474,7 @@ try:
     before_gate = daily_path.read_text(encoding="utf-8")
     gate_client = SeriesClient()
     bmod.create_board_client = lambda: gate_client
-    rc_s3, out_s3, err_s3 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
+    rc_s3, out_s3, err_s3 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
     assert rc_s3 == 0 and err_s3 == ""
     assert gate_client.calls == [], "fully-skipped run never touches the board client factory"
     assert len(board_stub_calls) == 1, "skipped scope makes no LLM call"
@@ -5475,14 +5485,14 @@ try:
     # --- -f regenerates despite the existing file ---------------------------------------------------
     cli_s4 = SeriesClient()
     bmod.create_board_client = lambda: cli_s4
-    rc_s4, out_s4, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "-f")
+    rc_s4, out_s4, _ = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "-f")
     assert rc_s4 == 0 and len(board_stub_calls) == 2 and daily_path.exists() and cli_s4.closed is True
     assert "Done: 1 digest(s) written, 0 error(s)." in out_s4
 
     # --- --stdout: full digest on stdout, narration on stderr, file still written -------------------
     cli_s5 = SeriesClient()
     bmod.create_board_client = lambda: cli_s5
-    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "-f", "--stdout")
+    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "-f", "--stdout")
     assert rc_s5 == 0 and "# s_gnulinux_thread — digest" in out_s5 and "## Posts" in out_s5, out_s5
     assert "Done:" not in out_s5 and "Done: 1 digest(s) written and printed, 0 error(s)." in err_s5, err_s5
     assert "generating digest" in err_s5 and "generating digest" not in out_s5
@@ -5493,7 +5503,7 @@ try:
     before_nf = daily_path.read_text(encoding="utf-8")
     cli_s6 = SeriesClient()
     bmod.create_board_client = lambda: cli_s6
-    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--no-file")
+    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "--no-file")
     assert rc_s6 == 0 and "# s_gnulinux_thread — digest" in out_s6, out_s6
     assert "Done: 1 digest(s) printed, 0 error(s)." in err_s6, err_s6
     assert daily_path.read_text(encoding="utf-8") == before_nf, "--no-file must not touch the file"
@@ -5502,7 +5512,7 @@ try:
     before_tts = daily_path.read_text(encoding="utf-8")
     cli_s7 = SeriesClient()
     bmod.create_board_client = lambda: cli_s7
-    rc_s7, out_s7, err_s7 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--tts")
+    rc_s7, out_s7, err_s7 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15", "--tts")
     assert rc_s7 == 0 and "# s_gnulinux_thread — digest" not in out_s7 and "## Posts" not in out_s7, out_s7
     assert "plain prose paragraphs only" in board_stub_calls[-1][0] and "Do NOT cite" in board_stub_calls[-1][0]
     assert "Done: 1 digest(s) printed, 0 error(s)." in err_s7, err_s7
@@ -5513,14 +5523,14 @@ try:
     bmod.create_board_client = lambda: cli_s8
     hour_path = dg.board_output_path(board_settings, "s_gnulinux_thread",
                                      resolve_periods(board_flags(last_hours=720))[0])
-    rc_s8, out_s8, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--last-hours", "720")
+    rc_s8, out_s8, _ = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--last-hours", "720")
     assert rc_s8 == 0 and hour_path.name == "board_2ch_s_gnulinux_thread_last-720h.md" and hour_path.is_file(), out_s8
     assert "last 720 hours" in out_s8, out_s8
 
     # --- unknown spec never auto-subscribes: ERROR + exit 1; the known scope's file exists → gate skips it ----
     factory_touches: list[int] = []
     bmod.create_board_client = lambda: factory_touches.append(1)
-    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "-m", "ghost", "--day", "2026-12-15")
+    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "-c", "ghost", "--day", "2026-12-15")
     assert rc_s5 == 1 and factory_touches == [], f"unknown spec: zero network work anywhere in the run (rc={rc_s5}, touches={factory_touches})"
     assert len(board_stub_calls) == 6
     assert any("not a stored board subscription — skipping" in l for l in err_s5.splitlines())
@@ -5531,7 +5541,7 @@ try:
     boom_client = SeriesClient()
     boom_client.listing_error = Api2chHTTPError("mirror unreachable", code=503)
     bmod.create_board_client = lambda: boom_client
-    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15")
+    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--day", "2026-12-15")
     assert rc_s6 == 1 and boom_client.closed is True            # lifecycle closes even when the pass fails
     assert any("ERROR syncing s/GNULinux thread (s_gnulinux_thread)" in l for l in err_s6.splitlines())
     assert any("needs a board sync before summarizing but it failed" in l for l in err_s6.splitlines())
@@ -5546,7 +5556,7 @@ try:
     bstore.add_board_posts(gnul_id, [(7, 107, "2026-12-14T20:59:00+00:00", "day-before body")])  # local 23:59 Dec 14
     cli_s7 = SeriesClient()
     bmod.create_board_client = lambda: cli_s7
-    rc_m, out_m, err_m = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--range", "2026-12-14", "2026-12-15")
+    rc_m, out_m, err_m = run_board("board", "summarize", "-c", "s_gnulinux_thread", "--range", "2026-12-14", "2026-12-15")
     assert rc_m == 0 and err_m == ""
     assert out_m.startswith("Periods: 2 selected day(s): 2026-12-14 – 2026-12-15\n")     # shared multi-period opener (en-dash)
     sync_lines = [l for l in out_m.splitlines() if "adopted" in l]
@@ -5593,10 +5603,10 @@ assert "https://2ch.su/s/res/7.html" not in out_call and "https://2ch.su/s/res/8
 assert out_call.index("#7") < out_call.index("#8")
 
 # One unknown spec among a known one: nothing is removed at all (atomicity, board analog of rule 12).
-rc_r0, _, err_r0 = run_board("board", "unsub", "-m", "s_gnulinux_thread", "-m", "ghost")
+rc_r0, _, err_r0 = run_board("board", "unsub", "-c", "s_gnulinux_thread", "-c", "ghost")
 assert rc_r0 == 2 and bstore.find_board_channel("s", "GNULinux thread") is not None
 
-rc_r1, out_r1, _ = run_board("board", "unsub", "-m", "s_other")
+rc_r1, out_r1, _ = run_board("board", "unsub", "-c", "s_other")
 assert rc_r1 == 0 and "Removed s/Other thread [multi] (alias s_other) — 0 post(s)" in out_r1
 assert bstore.find_board_channel("s", "Other thread") is None
 
@@ -5606,7 +5616,7 @@ for artifact in (daily_path, day_before_path):
     assert artifact.exists(), "written digests survive subscription removal"
 
 # Last subscription out → thread rows cascade with it too; the empty-state listing branch still works.
-rc_r2, _, _ = run_board("board", "unsub", "-m", "s_gnulinux_thread")
+rc_r2, _, _ = run_board("board", "unsub", "-c", "s_gnulinux_thread")
 assert rc_r2 == 0 and bstore.find_board_channel("s", "GNULinux thread") is None
 assert bstore.list_board_threads(gnul_id) == []                # lifecycle rows cascade (FK ON DELETE CASCADE)
 rc_c_empty, out_c_empty, _ = run_board("board", "subscriptions")
@@ -5631,18 +5641,20 @@ assert wstore.add_board_posts(watch_id, [
 ]) == 2
 wstore.adopt_board_thread(watch_id, 424242, "Watched thread subject", "2026-12-15T09:30:00+00:00")
 
-# view over the watch is pure DB — alias-addressed like every other surface. All three -s forms resolve to
-# the same row: stored alias, pair form (sentinel lookup) and a full thread URL (anchor-stripped by parse_watch_spec).
-rc_wv, out_wv, err_wv = run_board("board", "view", "-s", "s_424242")
+# view over the watch is pure DB — alias-addressed like every other surface; alias/<own num> works too
+rc_wv, out_wv, err_wv = run_board("board", "view", "-c", "s_424242")
 assert rc_wv == 0 and err_wv == "" and out_wv.splitlines()[0].startswith("s_424242 (s/424242 [single])")   # kind-aware header: the sentinel spec carries the [single] marker
 assert "watched opener" in out_wv and "Watched thread subject (#424242)" in out_wv
-rc_wp, out_wp, err_wp = run_board("board", "view", "-s", "s/424242")
-assert rc_wp == 0 and err_wp == "" and out_wp.splitlines()[0].startswith("s_424242 (s/424242 [single])")   # kind-aware header: the sentinel spec carries the [single] marker
-rc_wu, out_wu, err_wu = run_board("board", "view", "-s", "https://2ch.su/s/res/424242.html#post501")   # anchor accepted and dropped
-assert rc_wu == 0 and err_wu == "" and out_wu.splitlines()[0].startswith("s_424242 (s/424242 [single])")   # kind-aware header: the sentinel spec carries the [single] marker
-# wrong kind is strict: the watch alias under -m names the right flag (-s), exit 2, no output
-rc_wk, out_wk, err_wk = run_board("board", "view", "-m", "s_424242")
-assert rc_wk == 2 and out_wk == "" and "-s" in err_wk
+rc_wv2, out_wv2, _ = run_board("board", "view", "-c", "s_424242/424242")
+assert rc_wv2 == 0 and "Watched thread subject (#424242)" in out_wv2, out_wv2
+# pair/URL forms are subscribe-time only now: -c rejects them, exit 2, no output
+rc_bp, out_bp, err_bp = run_board("board", "view", "-c", "s/424242")   # reads as alias "s" + num -> unknown alias
+assert rc_bp == 2 and out_bp == "" and "no such stored board subscription" in err_bp, (rc_bp, err_bp)
+rc_bp2, out_bp2, err_bp2 = run_board("board", "view", "-c", "https://2ch.su/s/res/424242.html#post501")
+assert rc_bp2 == 2 and out_bp2 == "" and "stored alias" in err_bp2, (rc_bp2, err_bp2)
+# alias/<wrong num> on a watch is a strict error (its thread number is fixed), exit 2, no output
+rc_wk, out_wk, err_wk = run_board("board", "view", "-c", "s_424242/999")
+assert rc_wk == 2 and out_wk == "" and "single-thread watch" in err_wk
 
 # summarize: catch-up polls the watermark AS-IS (one redelivered boundary + one new post), then one LLM pass;
 # the header carries the watch variant line instead of the regex-filter series line, and the filename falls
@@ -5657,7 +5669,7 @@ bmod.create_board_client = lambda: cli_watch
 dg._chat = board_chat_stub
 n_stub_before = len(board_stub_calls)
 try:
-    rc_wd, out_wd, err_wd = run_board("board", "summarize", "-s", "s_424242", "--day", "2026-12-15")
+    rc_wd, out_wd, err_wd = run_board("board", "summarize", "-c", "s_424242", "--day", "2026-12-15")
 finally:
     dg._chat = real_board_chat
     bmod.create_board_client = real_board_factory
@@ -5680,7 +5692,7 @@ assert "watched reply" in wcontent and "## Posts (2)" in wcontent             # 
 gate_touches: list[int] = []
 bmod.create_board_client = lambda: gate_touches.append(1)
 try:
-    rc_wg, out_wg, _ = run_board("board", "summarize", "-s", "s_424242", "--day", "2026-12-15")
+    rc_wg, out_wg, _ = run_board("board", "summarize", "-c", "s_424242", "--day", "2026-12-15")
 finally:
     bmod.create_board_client = real_board_factory
 assert rc_wg == 0 and gate_touches == [] and len(board_stub_calls) == n_stub_before + 1   # existing file → zero network, zero LLM
@@ -5696,7 +5708,7 @@ assert "[inactive]" not in out_wsl                                              
 
 # unsub covers watches identically (`-s`): posts AND lifecycle rows cascade; the written digest is a
 # user artifact and survives (rule 12's board flavor).
-rc_wr, out_wr, err_wr = run_board("board", "unsub", "-s", "s_424242")
+rc_wr, out_wr, err_wr = run_board("board", "unsub", "-c", "s_424242")
 assert rc_wr == 0 and err_wr == "" and watch_path.exists()      # removal never touches written artifacts
 wstore.close()
 _probe = Store(wdb)                                             # fresh reader: the watch row is gone, cascade included
@@ -6484,7 +6496,7 @@ try:
     err_b3 = io.StringIO()
     out_b3 = io.StringIO()
     with contextlib.redirect_stdout(out_b3), contextlib.redirect_stderr(err_b3):
-        rc_b3 = cli_mod.main(["board", "summarize", "--config", "filter_a.toml", "--day", D1, "-m", "bskip"])
+        rc_b3 = cli_mod.main(["board", "summarize", "--config", "filter_a.toml", "--day", D1, "-c", "bskip"])
     assert rc_b3 == 0 and sync_calls[-1] == [cid_skip], (rc_b3, sync_calls)
     assert "warning: bskip is FILTERED" in err_b3.getvalue() and "explicitly targeted" in err_b3.getvalue(), \
         err_b3.getvalue()
@@ -6507,20 +6519,20 @@ try:
     out_bv = io.StringIO()
     err_bv = io.StringIO()
     with contextlib.redirect_stdout(out_bv), contextlib.redirect_stderr(err_bv):
-        rc_bv = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-m", "bvis"])
+        rc_bv = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-c", "bvis"])
     bv_txt = out_bv.getvalue()
     assert rc_bv == 0 and err_bv.getvalue() == "", (rc_bv, err_bv.getvalue())
     assert "TEXT-A" in bv_txt and "TEXT-B" not in bv_txt and "1 post(s) hidden in filtered thread(s)" in bv_txt, bv_txt
 
     out_bo = io.StringIO()
     with contextlib.redirect_stdout(out_bo):
-        rc_bo = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-m", "bonly"])
+        rc_bo = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-c", "bonly"])
     assert rc_bo == 0 and "all 1 post(s) sit in filtered thread(s)" in out_bo.getvalue(), out_bo.getvalue()
 
     err_bs = io.StringIO()
     out_bs = io.StringIO()
     with contextlib.redirect_stdout(out_bs), contextlib.redirect_stderr(err_bs):
-        rc_bs = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-m", "bskip"])
+        rc_bs = cli_mod.main(["board", "view", "--config", "filter_a.toml", "-c", "bskip"])
     assert rc_bs == 0 and "warning: bskip is FILTERED" in err_bs.getvalue(), err_bs.getvalue()
     assert "bskip post two-oh-one" in out_bs.getvalue() and "hidden in filtered thread(s)" not in out_bs.getvalue(), \
         f"an entity bypass must NOT drag thread gating along when no threads are filtered: {out_bs.getvalue()}"
@@ -6805,12 +6817,15 @@ try:
 except SystemExit as exc:
     assert exc.code == 2, (exc.code, err_g.getvalue())
 err_g0 = io.StringIO()
-with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g0):
-    rc_g0 = cli_mod.main(["board", "unsub", "--config", "drycfg.toml"])
-assert rc_g0 == 2 and "-m" in err_g0.getvalue() and "-s" in err_g0.getvalue(), (rc_g0, err_g0.getvalue())
+try:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g0):
+        cli_mod.main(["board", "unsub", "--config", "drycfg.toml"])
+    raise AssertionError("bare board unsub must die in argparse — -c is required")
+except SystemExit as exc:
+    assert exc.code == 2 and "-c" in err_g0.getvalue(), (exc.code, err_g0.getvalue())
 err_u = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_u):
-    rc_u = cli_mod.main(["board", "unsub", "--config", "drycfg.toml", "-m", "nope", "--dry-run"])
+    rc_u = cli_mod.main(["board", "unsub", "--config", "drycfg.toml", "-c", "nope", "--dry-run"])
 assert rc_u == 2 and "nothing removed" in err_u.getvalue(), (rc_u, err_u.getvalue())
 err_u2 = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_u2):
@@ -6822,7 +6837,7 @@ assert rc_u2 == 2 and "nothing removed" in err_u2.getvalue(), (rc_u2, err_u2.get
 out_dryb, err_dryb = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out_dryb), contextlib.redirect_stderr(err_dryb):
     rc_dryb = cli_mod.main(["board", "unsub", "--config", "drycfg.toml",
-                            "-m", "dryseries", "-s", "drywatch", "--dry-run"])
+                            "-c", "dryseries", "-c", "drywatch", "--dry-run"])
 db_txt = out_dryb.getvalue()
 assert rc_dryb == 0 and err_dryb.getvalue() == "", (rc_dryb, db_txt[:300])
 assert "Would remove s/Dry thread [multi] (alias dryseries) — 1 post(s)" in db_txt, db_txt
@@ -6835,7 +6850,7 @@ assert dstore.find_board_channel("s", "7402") is not None   # the watch sentinel
 # real removals right after previews work unchanged — same kind-aware lines in REAL mode, honest cascades
 out_rm1 = io.StringIO()
 with contextlib.redirect_stdout(out_rm1):
-    rc_rm1 = cli_mod.main(["board", "unsub", "--config", "drycfg.toml", "-m", "dryseries"])
+    rc_rm1 = cli_mod.main(["board", "unsub", "--config", "drycfg.toml", "-c", "dryseries"])
 assert rc_rm1 == 0 and "Removed s/Dry thread [multi] (alias dryseries) — 1 post(s)" in out_rm1.getvalue(), out_rm1.getvalue()
 assert dstore.board_posts(bd_did) == [], "posts must really cascade after the real removal"
 out_rm2 = io.StringIO()
