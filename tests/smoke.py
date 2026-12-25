@@ -78,8 +78,8 @@ print("PASS packaging guard: pyproject derives its version from tgdigest.__versi
 
 
 def flags(**over):
-    base = dict(today=False, yesterday=False, day=None, last_days=None, last_hours=None, range_from=None,
-                range_to=None, last_week=False, week=None, month=None, last_month=False, merged=False)
+    base = dict(today=False, yesterday=False, day=None, week=None, month=None, range=None,
+                last_hours=None, last_days=None, last_weeks=None, last_months=None)
     base.update(over)
     return SimpleNamespace(**base)
 
@@ -98,6 +98,7 @@ print("PASS --today boundaries + label")
 p_yest = resolve_periods(flags(yesterday=True), now=now_wed)[0]
 assert p_yest.label == (today - dt.timedelta(days=1)).isoformat()
 assert p_yest.start_local == dt.datetime(2026, 12, 15, 0, 0, tzinfo=MSK)
+assert [p.label for p in resolve_periods(flags(last_days=1), now=now_wed)] == [p_yest.label],     "--yesterday is the --last-days 1 shortcut"
 print("PASS --yesterday boundaries")
 
 p_day = resolve_periods(flags(day="2026-12-10"), now=now_wed)[0]
@@ -117,69 +118,64 @@ except PeriodError as exc:
     assert "future" in str(exc)
 print("PASS --day rejects invalid/future dates")
 
-# union semantics: selectors compose into one deduped, sorted day set (no mutual exclusion anymore)
-p_union = resolve_periods(flags(yesterday=True, day="2026-12-15", last_days=3), now=now_wed)
-assert [p.label for p in p_union] == ["2026-12-13", "2026-12-14", "2026-12-15"], \
-    f"union must dedupe + sort: {[p.label for p in p_union]}"
-print("PASS selectors compose into a deduped, sorted day union")
-
+# exactly one selector: zero or two+ is a clean error (no union/composition anymore)
 try:
     resolve_periods(flags(), now=now_wed)
     raise AssertionError("no selector should be rejected — the CLI never guesses a window")
 except PeriodError as exc:
-    assert "at least one" in str(exc), exc
-print("PASS zero selectors rejected with guidance (never guesses)")
+    assert "exactly one" in str(exc), exc
+for bad_args in (flags(today=True, yesterday=True), flags(day="2026-12-10", last_days=3),
+                 flags(last_hours=6, yesterday=True)):
+    try:
+        resolve_periods(bad_args, now=now_wed)
+        raise AssertionError(f"{bad_args} should be rejected (exactly one selector)")
+    except PeriodError as exc:
+        assert "exactly one" in str(exc), exc
+print("PASS exactly-one-selector rule: zero and multiple selectors rejected")
 
-# --last-days: complete days ending yesterday; caps enforced on both ends
+# --last-days: complete days ending yesterday; any N >= 1 (no cap)
 p_ld = resolve_periods(flags(last_days=3), now=now_wed)
 assert [p.label for p in p_ld] == ["2026-12-13", "2026-12-14", "2026-12-15"], p_ld
-for bad_n in (0, 91):
+assert len(resolve_periods(flags(last_days=200), now=now_wed)) == 200, "no cap on --last-days"
+for bad_n in (0, -1, "x"):
     try:
         resolve_periods(flags(last_days=bad_n), now=now_wed)
-        raise AssertionError(f"--last-days {bad_n} should be rejected")
+        raise AssertionError(f"--last-days {bad_n!r} should be rejected")
     except PeriodError as exc:
-        assert "between 1 and" in str(exc), exc
-print("PASS --last-days expansion (ends yesterday) + cap validation")
+        assert "--last-days" in str(exc), exc
+print("PASS --last-days expansion (ends yesterday), N >= 1, no cap")
 
-# --from/--to: pair enforcement, future/order/span-cap guards
-p_rng = resolve_periods(flags(range_from="2026-12-14", range_to="2026-12-15"), now=now_wed)
+# --range: inclusive two-date form, future/order guards, no span cap
+p_rng = resolve_periods(flags(range=["2026-12-14", "2026-12-15"]), now=now_wed)
 assert [p.label for p in p_rng] == ["2026-12-14", "2026-12-15"]
+assert len(resolve_periods(flags(range=[(today - dt.timedelta(days=399)).isoformat(), today.isoformat()]), now=now_wed)) == 400,     "no span cap on --range"
 tomorrow = (today + dt.timedelta(days=1)).isoformat()
 for bad_args, frag in (
-    (flags(range_from="2026-12-01"), "pair"),            # --to missing
-    (flags(range_to="2026-12-01"), "pair"),              # --from missing
-    (flags(range_from="2026-12-05", range_to="2026-12-01"), "after"),
-    (flags(range_from=tomorrow, range_to=tomorrow), "future"),
-    (flags(range_from=(today - dt.timedelta(days=399)).isoformat(), range_to=today.isoformat()), "cap"),
+    (flags(range=["2026-12-05", "2026-12-01"]), "after"),
+    (flags(range=[tomorrow, tomorrow]), "future"),
+    (flags(range=["2026-12-14"]), "exactly two"),
 ):
     try:
         resolve_periods(bad_args, now=now_wed)
         raise AssertionError(f"{bad_args} should be rejected ({frag})")
     except PeriodError as exc:
         assert frag in str(exc), f"{frag!r} not in {exc}"
-print("PASS --from/--to pair validation + future/order/span-cap rejection")
+print("PASS --range: inclusive expansion, future/order rejection, no span cap")
 
-# weeks: selectors keep their completeness rules; split expands to daily periods,
-# merged collapses to one period with the natural ISO-week label (old weekly file shape)
+# weeks: --last-weeks expands to complete ISO weeks; --week keeps its completeness rules
 this_monday = today - dt.timedelta(days=today.weekday())
-p_week_days = resolve_periods(flags(last_week=True), now=now_wed)
-assert len(p_week_days) == 7 and p_week_days[0].start_local.weekday() == 0
-assert (p_week_days[-1].end_local - p_week_days[0].start_local).days == 7
 last_monday = this_monday - dt.timedelta(weeks=1)
 iso = last_monday.isocalendar()
 week_label = f"{iso[0]}-W{iso[1]:02d}"
-assert [p.label for p in p_week_days] == [(last_monday + dt.timedelta(days=i)).isoformat() for i in range(7)]
-p_wk_merged = resolve_periods(flags(last_week=True, merged=True), now=now_wed)[0]
-assert p_wk_merged.label == week_label
-assert p_wk_merged.start_local == dt.datetime.combine(last_monday, dt.time.min, tzinfo=MSK)
-print(f"PASS week selectors: split -> 7 daily periods; merged -> natural {week_label} label")
-
-# explicit qualified weeks resolving to the same period as --last-week (lenient forms)
-p_explicit = resolve_periods(flags(week=week_label, merged=True), now=now_wed)[0]
-assert (p_explicit.start_local, p_explicit.label) == (p_wk_merged.start_local, p_wk_merged.label)
+p_lw1 = resolve_periods(flags(last_weeks=1), now=now_wed)
+assert len(p_lw1) == 7 and p_lw1[0].start_local.weekday() == 0
+assert [p.label for p in p_lw1] == [(last_monday + dt.timedelta(days=i)).isoformat() for i in range(7)]
+p_lw2 = resolve_periods(flags(last_weeks=2), now=now_wed)
+assert len(p_lw2) == 14 and p_lw2[0].label == (last_monday - dt.timedelta(weeks=1)).isoformat()
+assert resolve_periods(flags(week=week_label), now=now_wed)[0].label == last_monday.isoformat()
 for variant in (f"{iso[0]}W{iso[1]:02d}", f"{iso[0]}-{iso[1]}"):
-    assert resolve_periods(flags(week=variant, merged=True), now=now_wed)[0].label == week_label
-print("PASS --week qualified forms (lenient parsing) match canonical")
+    assert resolve_periods(flags(week=variant), now=now_wed)[0].label == last_monday.isoformat()
+print(f"PASS --last-weeks expansion + --week qualified forms match the last complete week ({week_label})")
 
 try:
     resolve_periods(flags(week="50"), now=now_wed)
@@ -204,17 +200,16 @@ except PeriodError as exc:
     assert "only" in str(exc) and str(max_weeks) in str(exc)
 print(f"PASS --week rejects nonexistent week (2026 has {max_weeks} weeks)")
 
-# months: complete-month rule mirrors weeks; lenient parse; natural merged label
+# months: complete-month rule mirrors weeks; --last-months expands back across months/years
 p_month = resolve_periods(flags(month="2026-11"), now=now_wed)
 assert len(p_month) == 30 and p_month[0].label == "2026-11-01" and p_month[-1].label == "2026-11-30", \
     f"November must expand to its 30 days: {len(p_month)}"
-p_mon_merged = resolve_periods(flags(month="2026-11", merged=True), now=now_wed)[0]
-assert p_mon_merged.label == "2026-11" and "(month 2026-11)" in p_mon_merged.description, p_mon_merged
-assert resolve_periods(flags(month="202611", merged=True), now=now_wed)[0].label == "2026-11"
-p_lm = resolve_periods(flags(last_month=True), now=now_wed)
-assert len(p_lm) == 30 and p_lm[0].label == "2026-11-01", [p.label for p in p_lm[:1]]
-# January rolls back across the year boundary
-p_lm_jan = resolve_periods(flags(last_month=True), now=dt.datetime(2027, 1, 5, tzinfo=MSK))
+assert resolve_periods(flags(month="202611"), now=now_wed)[0].label == "2026-11-01"
+p_lm1 = resolve_periods(flags(last_months=1), now=now_wed)
+assert len(p_lm1) == 30 and p_lm1[0].label == "2026-11-01", [p.label for p in p_lm1[:1]]
+p_lm2 = resolve_periods(flags(last_months=2), now=now_wed)
+assert len(p_lm2) == 61 and p_lm2[0].label == "2026-10-01" and p_lm2[-1].label == "2026-11-30"
+p_lm_jan = resolve_periods(flags(last_months=1), now=dt.datetime(2027, 1, 5, tzinfo=MSK))
 assert len(p_lm_jan) == 31 and p_lm_jan[0].label == "2026-12-01" and p_lm_jan[-1].label == "2026-12-31"
 for bad_args, frag in (
     (flags(month="2026-12"), "not ended"),               # December is still in progress on Dec 16
@@ -227,39 +222,21 @@ for bad_args, frag in (
         raise AssertionError(f"{bad_args} should be rejected ({frag})")
     except PeriodError as exc:
         assert frag in str(exc), f"{frag!r} not in {exc}"
-print("PASS --month/--last-month: expansion, completeness mirror of weeks, natural merged label")
+print("PASS --month/--last-months: expansion, completeness, January roll-back")
 
-# --merged semantics: contiguous-window requirement, range fallback label, single-day no-op shape
-try:
-    resolve_periods(flags(day="2026-12-10", last_days=3, merged=True), now=now_wed)  # {10} + {13,14,15}: gap
-    raise AssertionError("gapped selection under --merged should be rejected")
-except PeriodError as exc:
-    assert "contiguous" in str(exc) and "gap" in str(exc), exc
-p_range_merged = resolve_periods(flags(range_from="2026-12-14", range_to="2026-12-15", merged=True), now=now_wed)[0]
-assert p_range_merged.label == "2026-12-14_2026-12-15" and "(2 days)" in p_range_merged.description, p_range_merged
-p_single_merged = resolve_periods(flags(yesterday=True, merged=True), now=now_wed)[0]
-assert p_single_merged.label == "2026-12-15" and p_single_merged.description == "Tue 2026-12-15", p_single_merged
-print("PASS --merged: gap rejection, inclusive-range label, single-day no-op shape")
-
-# --last-hours: one rolling [now-N, now) period, combinable with day selectors, never --merged
+# --last-hours: one rolling [now-N, now) period, N >= 1, no cap
 p_h = resolve_periods(flags(last_hours=6), now=now_wed)[0]
 assert p_h.label == "last-6h" and p_h.hour_window is True, p_h
 assert p_h.start_local == dt.datetime(2026, 12, 16, 3, 0, tzinfo=MSK) and p_h.end_local == now_wed, p_h
 assert "last 6 hours" in p_h.description and "03:00" in p_h.description and "09:00" in p_h.description, p_h
-combo = resolve_periods(flags(yesterday=True, last_hours=24), now=now_wed)
-assert len(combo) == 2 and combo[0].label == "2026-12-15" and combo[1].label == "last-24h", combo
-for bad_h in (0, 721, "x"):
+assert len(resolve_periods(flags(last_hours=1000), now=now_wed)) == 1, "no cap on --last-hours"
+for bad_h in (0, -1, "x"):
     try:
         resolve_periods(flags(last_hours=bad_h), now=now_wed)
         raise AssertionError(f"--last-hours {bad_h!r} should be rejected")
     except PeriodError as exc:
         assert "--last-hours" in str(exc), exc
-try:
-    resolve_periods(flags(last_hours=6, merged=True), now=now_wed)
-    raise AssertionError("--last-hours with --merged should be rejected")
-except PeriodError as exc:
-    assert "--merged" in str(exc), exc
-print("PASS --last-hours: rolling [now-N, now) window, label/description, combination + cap + --merged rejection")
+print("PASS --last-hours: rolling [now-N, now) window, N >= 1, no cap")
 
 # ------------------------------------------------------- db range queries ----
 store = Store(settings.paths.db)
@@ -1114,48 +1091,42 @@ try:
         f"backfill re-run over existing files must be network-free: {fetch_calls[n_after_j:]}"
     assert "2 skipped (digest exists)" in stdout_j2, stdout_j2
 
-    # K) --merged writes ONE rolling digest under the fixed telegram_<chan>_merged.md name (no date part;
-    # the header states which window it covers) — ordinary stdout narration included
-    dg._chat = lambda s, sys_p, user_c: "CLI digest body (merged)."
+    # K) --range: inclusive two-date form, one catch-up covers both days, per-day files
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (range)."
     out_bufK = io.StringIO()
     with contextlib.redirect_stdout(out_bufK):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
-                           "--to", yday.isoformat(), "--merged", "-c", "@multichan"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--range",
+                           d_earlier.isoformat(), yday.isoformat(), "-c", "@multichan", "-f"])
     stdout_k = out_bufK.getvalue()
-    assert rc == 0 and fetch_calls[-1] == ["multichan"], f"merged run must catch up once: {fetch_calls}"
-    fm = settings.paths.out_dir / "telegram_multichan_merged.md"
-    assert fm.parent == settings.paths.out_dir, \
-        f"{fm}: rolling _merged.md stays at the out/ root (no day folder)"
-    assert not (settings.paths.out_dir / f"telegram_multichan_{d_earlier.isoformat()}_{yday.isoformat()}.md").exists(), \
-        "--merged must NOT write period/range-named files"
-    merged_text = fm.read_text() if fm.is_file() else ""
-    assert "CLI digest body (merged)." in merged_text and "(2 days)" in merged_text, \
-        f"{fm} missing or lacks body/window description:\n{stdout_k!r}"
-    assert "digest written to" in stdout_k and str(fm) in stdout_k, \
-        f"normal narration incl. the path belongs on stdout: {stdout_k!r}"
+    assert rc == 0 and fetch_calls[-1] == ["multichan"], f"range run must catch up once: {fetch_calls}"
+    assert "Periods: 2 selected day(s)" in stdout_k, stdout_k
+    fk1 = settings.paths.out_dir / d_earlier.isoformat() / f"telegram_multichan_{d_earlier.isoformat()}.md"
+    fk2 = settings.paths.out_dir / yday.isoformat() / f"telegram_multichan_{yday.isoformat()}.md"
+    assert fk1.is_file() and fk2.is_file(), f"--range must write per-day files: {stdout_k!r}"
+    assert "CLI digest body (range)." in fk1.read_text() and "2 digest(s) written" in stdout_k, stdout_k
+    assert "digest written to" in stdout_k, f"normal narration incl. the path belongs on stdout: {stdout_k!r}"
 
-    # K2) existing rolling file without -f -> skip note, zero fetch/LLM calls, file untouched
-    dg._chat = lambda s, sys_p, user_c: "MUST NOT BE CALLED (merged skip run)"
+    # K2) existing per-day files without -f -> skip, zero fetch/LLM calls, files untouched
+    dg._chat = lambda s, sys_p, user_c: "MUST NOT BE CALLED (range skip run)"
     n_before_k2 = len(fetch_calls)
-    mtime_m = fm.stat().st_mtime_ns
-    body_m = fm.read_text()
+    body_k1 = fk1.read_text()
     out_bufK2 = io.StringIO()
     with contextlib.redirect_stdout(out_bufK2):
-        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
-                           "--to", yday.isoformat(), "--merged", "-c", "@multichan"])
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--range",
+                           d_earlier.isoformat(), yday.isoformat(), "-c", "@multichan"])
     stdout_k2 = out_bufK2.getvalue()
     assert rc == 0 and len(fetch_calls) == n_before_k2, \
-        f"existing _merged.md must not trigger the fetch phase: {fetch_calls[n_before_k2:]}"
-    assert "multichan_merged.md exists" in stdout_k2 and "1 skipped (digest exists)" in stdout_k2, stdout_k2
-    assert fm.read_text() == body_m and fm.stat().st_mtime_ns == mtime_m, \
-        "skipped rolling file must be untouched"
+        f"existing range files must not trigger the fetch phase: {fetch_calls[n_before_k2:]}"
+    assert "2 skipped (digest exists)" in stdout_k2, stdout_k2
+    assert fk1.read_text() == body_k1, "skipped range file must be untouched"
 
-    # K3) -f refreshes the rolling artifact: catch-up runs and model output replaces it
-    dg._chat = lambda s, sys_p, user_c: "CLI digest body (merged forced)."
-    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--from", d_earlier.isoformat(),
-                       "--to", yday.isoformat(), "--merged", "-c", "@multichan", "-f"])
-    assert rc == 0 and fetch_calls[-1] == ["multichan"], f"-f merged run must catch up: {fetch_calls}"
-    assert "CLI digest body (merged forced)." in fm.read_text(), "-f must overwrite the rolling _merged.md"
+    # K3) -f refreshes per-day files: catch-up runs and model output replaces them
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (range forced)."
+    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--range",
+                       d_earlier.isoformat(), yday.isoformat(), "-c", "@multichan", "-f"])
+    assert rc == 0 and fetch_calls[-1] == ["multichan"], f"-f range run must catch up: {fetch_calls}"
+    assert "CLI digest body (range forced)." in fk1.read_text() \
+        and "CLI digest body (range forced)." in fk2.read_text(), "-f must overwrite range day files"
 
     # L) --last-hours: rolling window writes under out/last-<N>h/ and bypasses the skip gate —
     # a re-run regenerates (catch-up + new model output) even though the file already exists
@@ -1239,7 +1210,7 @@ finally:
 print("PASS CLI: always-on catch-up + progress lines, unrefreshable skip, dead-fetch-phase skip,"
       " unknown channel untouched, overwrite re-run, skip-existing-files default + -f overwrite,"
       " mixed run fetches only digested targets, multi-day split (one catch-up/window + network-free"
-      " backfill re-run) + --merged rolling telegram_<chan>_merged.md artifact (fixed name, skip-if-exists," " -f refresh), subscriptions list (header table with counts + freshness)")
+      " backfill re-run) + --range two-date form, subscriptions list (header table with counts + freshness)")
 
 # ------------------------------------------------- local-time display ---------
 expected_local = dt.datetime.fromisoformat("2026-12-18T21:41:50+00:00").astimezone().strftime("%Y-%m-%d %H:%M")
@@ -5314,9 +5285,8 @@ board_settings = load_settings("boardcfg.toml")
 
 def board_flags(**over):
     base = {
-        "today": False, "yesterday": False, "day": None, "last_days": None, "last_hours": None,
-        "range_from": None, "range_to": None, "last_week": False, "week": None,
-        "month": None, "last_month": False, "merged": False,
+        "today": False, "yesterday": False, "day": None, "week": None, "month": None, "range": None,
+        "last_hours": None, "last_days": None, "last_weeks": None, "last_months": None,
     }
     base.update(over)
     return SimpleNamespace(**base)
@@ -5397,7 +5367,6 @@ try:
     # flows into both forms verbatim — that's how a future imageboard's files will read. Per rule 9's
     # precedent, a file under the PRE-segment name lingers untouched while regeneration writes alongside.
     assert dg.board_output_path(board_settings, "x", day_pe).name == "board_2ch_x_2026-12-15.md"
-    assert dg.board_output_path(board_settings, "x", day_pe, merged=True).name == "board_2ch_x_merged.md"
     assert dg.board_output_path(board_settings, "x", day_pe, source="4chan").name == "board_4chan_x_2026-12-15.md"
     legacy_day = daily_path.parent / ("board_s_gnulinux_thread_" + day_pe.label + ".md")
     legacy_day.parent.mkdir(parents=True, exist_ok=True)   # the writer's mkdir hasn't run yet at this point
@@ -5546,7 +5515,7 @@ try:
     bstore.add_board_posts(gnul_id, [(7, 107, "2026-12-14T20:59:00+00:00", "day-before body")])  # local 23:59 Dec 14
     cli_s7 = SeriesClient()
     bmod.create_board_client = lambda: cli_s7
-    rc_m, out_m, err_m = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--from", "2026-12-14", "--to", "2026-12-15")
+    rc_m, out_m, err_m = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--range", "2026-12-14", "2026-12-15")
     assert rc_m == 0 and err_m == ""
     assert out_m.startswith("Periods: 2 selected day(s): 2026-12-14 – 2026-12-15\n")     # shared multi-period opener (en-dash)
     sync_lines = [l for l in out_m.splitlines() if "adopted" in l]
@@ -5561,24 +5530,6 @@ try:
     assert "- Threads in period: 1\n" in day_before_content                    # single-thread window counts honestly
     assert cli_s7.closed is True
     assert "Done: 1 digest(s) written, 1 skipped (digest exists), 0 error(s)." in out_m
-
-    # --- --merged rolling artifact at the out/ root; skip-if-exists + -f like daily files -----------
-    merged_path = dg.board_output_path(board_settings, "s_gnulinux_thread", day_pe, merged=True)
-    assert merged_path.name == "board_2ch_s_gnulinux_thread_merged.md" and merged_path.parent == board_settings.paths.out_dir
-    cli_s8 = SeriesClient()
-    bmod.create_board_client = lambda: cli_s8
-    rc_mm, out_mm, err_mm = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
-    assert rc_mm == 0 and merged_path.exists() and cli_s8.closed is True
-    merged_content = merged_path.read_text(encoding="utf-8")
-    assert f"- Period: {day_pe.description}" in merged_content, "merged header states which window it covers"
-    assert "- Board series:" in merged_content and "## Posts (4)" in merged_content
-    assert len(board_stub_calls) == 8
-
-    gate_client2 = SeriesClient()
-    bmod.create_board_client = lambda: gate_client2
-    rc_mm2, out_mm2, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
-    assert rc_mm2 == 0 and gate_client2.calls == [] and len(board_stub_calls) == 8
-    assert f"[s_gnulinux_thread] {merged_path} exists — skipping (-f to regenerate)" in out_mm2
 
     # --- zero time selectors: clean exit-2 before any network/LLM work (shared selector contract) ----
     rc_z, _, err_z = run_board("board", "summarize")
@@ -5620,7 +5571,7 @@ assert bstore.find_board_channel("s", "Other thread") is None
 
 # Removing one subscription cascades only ITS posts; digests in out/ are user artifacts, never touched.
 assert len(bstore.board_posts(gnul_id)) == 8                   # the GNULinux history survives untouched
-for artifact in (daily_path, day_before_path, merged_path):
+for artifact in (daily_path, day_before_path):
     assert artifact.exists(), "written digests survive subscription removal"
 
 # Last subscription out → thread rows cascade with it too; the empty-state listing branch still works.
@@ -5632,7 +5583,7 @@ assert rc_c_empty == 0 and "No board subscriptions stored yet" in out_c_empty
 
 print("PASS board view/summarize end-to-end: thread-grouped plain/-M rendering (OP-datetime section order regardless of thread numbers, bare-number labels on subject-less seeds, frozen history visible, file-only skipped+counted, two-segment no-author entries, italic local stamps, `>>` reply-ref anchors on -M/tails only — raw in plain view/prompt/summary body), single-pass digest with catch-up-once-for-whole-selection + prompt/system/header/tail pins (grouped sections, threads-in-period stat),"
       " skip-gate zero-network pins, -f regeneration, unknown-spec leniency (ERROR + exit 1, never auto-subscribed), un-syncable ERROR path,"
-      " empty-period honest skip, merged rolling artifact at the out/ root, subscriptions listing (--all markers, OP-time thread lines) +"
+      " empty-period honest skip, --range multi-day selection, subscriptions listing (--all markers, OP-time thread lines) +"
       " `unsub` removal with posts/thread-row cascade honesty and artifact survival")
 
 bstore.close()
@@ -5815,7 +5766,7 @@ for _argv in (["update", "-c", "x"], ["update", "--today"], ["subscriptions", "-
 err_g0 = io.StringIO()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_g0):
     rc_g0 = cli_mod.main(["summarize", "--config", "globalcfg.toml"])
-assert rc_g0 == 2 and "at least one time selector" in err_g0.getvalue(), (rc_g0, err_g0.getvalue())
+assert rc_g0 == 2 and "exactly one time selector" in err_g0.getvalue(), (rc_g0, err_g0.getvalue())
 
 gsettings = load_settings("globalcfg.toml")
 gst = Store(gsettings.paths.db)
@@ -5927,22 +5878,17 @@ credentials = "empty_creds.toml"
     assert rcF == 0 and len(fetch_calls) > n_f_e and len(sync_calls) > n_s_e, \
         f"-f must re-run both providers' catch-ups: {fetch_calls[n_f_e:]}, {sync_calls[n_s_e:]}"
 
-    # G) --merged rolling artifacts: prefixed fixed names at the out/ root on BOTH provider sides, with
-    #    the same skip-if-exists contract (rerun = zero network, four skip lines)
-    with contextlib.redirect_stdout(io.StringIO()):
-        rcG = cli_mod.main(["summarize", "--yesterday", "--merged", "--config", "globalcfg.toml"])
-    assert rcG == 0, rcG
-    for name in ("telegram_gchan_merged.md", "telegram_dup_merged.md", "board_2ch_gsub_merged.md", "board_2ch_dup_merged.md"):
-        p = gsettings.paths.out_dir / name
-        assert p.is_file() and "Global digest body." in p.read_text(), f"missing {p}"
-    n_f_g, n_s_g = len(fetch_calls), len(sync_calls)
-    outG2 = io.StringIO()
-    with contextlib.redirect_stdout(outG2):
-        rcG2 = cli_mod.main(["summarize", "--yesterday", "--merged", "--config", "globalcfg.toml"])
-    stdout_g2 = outG2.getvalue()
-    assert rcG2 == 0 and len(fetch_calls) == n_f_g and len(sync_calls) == n_s_g, \
-        f"rolling artifacts must gate like daily files: {stdout_g2}"
-    assert stdout_g2.count("exists — skipping") == 4, stdout_g2
+    # G) retired time flags die in argparse outright: --merged, --from/--to, --last-week, --last-month
+    for _argv in (["summarize", "--yesterday", "--merged", "--config", "globalcfg.toml"],
+                  ["summarize", "--from", "2026-12-14", "--to", "2026-12-15", "--config", "globalcfg.toml"],
+                  ["summarize", "--last-week", "--config", "globalcfg.toml"],
+                  ["summarize", "--last-month", "--config", "globalcfg.toml"]):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cli_mod.main(_argv)
+            raise AssertionError(f"retired flag must die in argparse: {_argv}")
+        except SystemExit as exc:
+            assert exc.code == 2, (_argv, exc.code)
 
     # G2) --no-file on the global leaf: both providers print their digests to stdout (banners on
     #     stderr) and no file is written — the flag passes through to both orchestrators
@@ -6020,9 +5966,9 @@ finally:
 gst.close()
 
 print("PASS global commands: top-level update/summarize span both providers (no specifiers on update; full"
-      " time-selector surface + -f/--merged parity on summarize), phase-isolated failures with honest"
+      " time-selector surface + -f parity on summarize), phase-isolated failures with honest"
       " aggregated Done lines, provider-prefixed digest names keep identical cross-provider tokens apart,"
-      " skip-gate zero-network reruns and rolling merged artifacts at the out/ root; top-level subscriptions"
+      " skip-gate zero-network reruns; top-level subscriptions"
       " lists both providers read-only — telegram first, board second under shared banners, with --all"
       " passing through to the frozen-board side only")
 

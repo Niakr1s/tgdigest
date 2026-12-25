@@ -501,7 +501,7 @@ def posts_markdown(rows, senders=None, sections=None, section_heading: str = "To
 
 
 def output_path(settings: Settings, store: Store, tg_id: int, username: str | None,
-                thread_id: int | None, period: Period, *, merged: bool = False) -> Path:
+                thread_id: int | None, period: Period) -> Path:
     """Resolve one scope's digest file path — the alias contract (rules 9/15).
 
     Shared by the writer below and the CLI's skip-if-exists gate so both always agree on names.
@@ -517,14 +517,11 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
       never collide (individually-subscribed topic aliases died with v0.40 — every topic digest is
       anchored to its channel).
 
-    Daily digests live in a per-period subdirectory of out/ — `out/<period.label>/<name>.md`;
-    split-mode labels are plain dates, so that reads as one folder per day. Filenames keep the
-    period suffix too, staying meaningful when copied out of the folder.
-
-    `merged=True` swaps the period label for the fixed rolling suffix `_merged.md` and stays at
-    the out/ root — a rolling artifact has no date and therefore no day folder; which window it
-    covers is stated in the header (rule 6). Files written before a naming change are never renamed
-    or removed — they linger as user artifacts while gates only recognize new names.
+    Digests live in a per-period subdirectory of out/ — `out/<period.label>/<name>.md`; labels
+    are plain dates (or `last-<N>h` for rolling windows), so that reads as one folder per day.
+    Filenames keep the period suffix too, staying meaningful when copied out of the folder. Files
+    written before a naming change are never renamed or removed — they linger as user artifacts
+    while gates only recognize new names.
     """
     base = store.channel_alias(tg_id)
     if not base:
@@ -533,12 +530,12 @@ def output_path(settings: Settings, store: Store, tg_id: int, username: str | No
             f"channel {ident} has no stored alias — digest filenames are alias-only since v0.41; "
             f"assign one with `tgdigest telegram sub -c <spec> -a <token>`"
         )
-    suffix = "merged" if merged else period.label
+    suffix = period.label
     if thread_id is not None:
         name = f"telegram_{base}_t{thread_id}_{suffix}.md"
     else:
         name = f"telegram_{base}_{suffix}.md"
-    directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
+    directory = settings.paths.out_dir / period.label
     return directory / name
 
 
@@ -552,7 +549,6 @@ def summarize_channel(
     *,
     thread_id: int | None = None,
     topic_title: str | None = None,
-    merged: bool = False,
     tts: bool = False,
     write_file: bool = True,
     to_stdout: bool = False,
@@ -586,10 +582,7 @@ def summarize_channel(
     heading. `tts=True` (--tts) omits the header and that section entirely and switches the system
     prompt to spoken plain prose (no ids/citations/URLs), and the body is not linkified.
 
-    `merged=True` (the `--merged` CLI mode) writes under the fixed rolling name
-    `telegram_<scope>_merged.md` instead of a period label: one artifact per scope with no date in its
-    name, governed by the same skip-if-exists/`-f` contract as daily files. Which window it
-    covers is stated in its `- Period:` header line.
+    Which window it covers is stated in its `- Period:` header line.
     """
     def note(msg: str) -> None:
         # Narration goes to stderr in --stdout mode so stdout carries digest text only.
@@ -648,9 +641,9 @@ def summarize_channel(
     # Resolve the target path HERE rather than at write time (when a file is written): since v0.41
     # filenames are alias-only, so a tokenless scope is refused before any LLM call can burn model
     # tokens on output that could never be written. The shared helper keeps this writer and the CLI's
-    # skip gate in agreement on names (daily digests under out/<period.label>/, --merged scopes at its
+    # skip gate in agreement on names (daily digests under out/<period.label>/).
     # root). Stdout-only runs name no file, so no alias is needed there.
-    path = output_path(settings, store, tg_id, username, thread_id, period, merged=merged) if write_file else None
+    path = output_path(settings, store, tg_id, username, thread_id, period) if write_file else None
 
     # Resolve author identities once per run (pure-DB cache lookups; no network here). Unresolved
     # senders simply render unknown(<id>) in prompt lines and tail entries. Posts authored by
@@ -733,7 +726,7 @@ def summarize_channel(
         # LLM call) via the shared helper, so the CLI's skip-if-exists gate and this writer can never
         # disagree on the target name.
         assert path is not None
-        path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
+        path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder
         path.write_text(text, encoding="utf-8")
         note(f"[{scope_label}] digest written to {path}")
     return text, path
@@ -820,26 +813,25 @@ def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit:
 
 def board_output_path(
     settings: Settings, alias: str, period: Period, *,
-    merged: bool = False, source: str = DEFAULT_BOARD_PROVIDER,
+    source: str = DEFAULT_BOARD_PROVIDER,
 ) -> Path:
     """Resolve one subscription's digest file path — the shared gate/writer name source.
 
     Board analog of `output_path`: daily files land under
-    `out/<period.label>/board_<source>_<alias>_<label>.md`, `--merged` scopes use the fixed rolling
-    `board_<source>_<alias>_merged.md` at the out/ root. The source segment makes artifacts
+    `out/<period.label>/board_<source>_<alias>_<label>.md`. The source segment makes artifacts
     self-describing detached from any DB — a copied `board_2ch_g_thread.md` says what it is — and keeps
     future imageboards (`board_4chan_…`) collision-free even under one shared alias pool. It defaults to
     boards.DEFAULT_BOARD_PROVIDER ('2ch': every stored row today), so gate/writer callers pass nothing
     until rows carry their own source column. Unlike Telegram, board aliases are NOT NULL and immutable
     after subscribe (user-chosen `-a` tokens), so there is no username/tg<id>/topic fallback chain —
     the alias IS the file part."""
-    name = f"board_{source}_{alias}_{'merged' if merged else period.label}.md"
-    directory = settings.paths.out_dir if merged else settings.paths.out_dir / period.label
+    name = f"board_{source}_{alias}_{period.label}.md"
+    directory = settings.paths.out_dir / period.label
     return directory / name
 
 
 def summarize_board(
-    settings: Settings, store: Store, row, period: Period, *, merged: bool = False,
+    settings: Settings, store: Store, row, period: Period, *,
     tts: bool = False, write_file: bool = True, to_stdout: bool = False,
 ) -> tuple[str, Path | None] | None:
     """Build a Markdown digest of one board subscription's posts within `period` (and write it
@@ -963,8 +955,8 @@ def summarize_board(
 
     path = None
     if write_file:
-        path = board_output_path(settings, alias, period, merged=merged)  # source defaults to '2ch'; rows carry their own once a second imageboard lands (AGENTS design note)
-        path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
+        path = board_output_path(settings, alias, period)  # source defaults to '2ch'; rows carry their own once a second imageboard lands (AGENTS design note)
+        path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder
         path.write_text(text, encoding="utf-8")
         note(f"[{alias}] digest written to {path}")
     return text, path

@@ -26,7 +26,7 @@ from .fetch import (
     parse_channel_topic,
 )
 from .manifest import apply_manifest, build_manifest, read_manifest_file, write_manifest_file
-from .periods import LAST_DAYS_CAP, LAST_HOURS_CAP, PeriodError, resolve_periods
+from .periods import PeriodError, resolve_periods
 
 # v0.41 leaf rename: `sub`/`subs` are the canonical spellings; the old long names keep working as
 # HIDDEN aliases (injected into each subparser action's _name_parser_map by _build_parser — never
@@ -69,26 +69,34 @@ CLEANUP_RETENTION_DAYS = 30
 def _add_time_selectors(p: argparse.ArgumentParser) -> None:
     """The shared time-selector surface of every `summarize` leaf (telegram + boards).
 
-    Each selector adds its days to one union (overlaps dedupe); at least one is required — enforced
-    by periods.resolve_periods, which reads the same dest names on either parser. Kept identical
-    across providers so period semantics can never drift between them."""
-    p.add_argument("--today", action="store_true", help="add today's posts (local time)")
-    p.add_argument("--yesterday", action="store_true", help="add yesterday's posts (local time)")
-    p.add_argument("--day", metavar="YYYY-MM-DD", help="add one specific day, e.g. 2026-12-18")
+    Exactly ONE selector per run — enforced by periods.resolve_periods, which reads the same dest
+    names on either parser. Kept identical across providers so period semantics can never drift
+    between them. `--last-*` counts take any N >= 1 (no caps); `--today`/`--yesterday` are
+    shortcuts for the current and previous calendar day."""
+    p.add_argument("--today", action="store_true", help="today's posts (local time)")
+    p.add_argument("--yesterday", action="store_true", help="yesterday's posts (local time) — same as --last-days 1")
+    p.add_argument("--day", metavar="YYYY-MM-DD", help="one specific day, e.g. 2026-12-18")
+    p.add_argument("--week", metavar="YYYY-Www", help="one specific completed ISO week, year required, e.g. 2026-W50")
+    p.add_argument("--month", metavar="YYYY-MM", help="one specific completed calendar month, e.g. 2026-11")
     p.add_argument(
-        "--last-days", type=int, metavar="N",
-        help=f"add the last N complete days, ending yesterday (1–{LAST_DAYS_CAP})",
+        "--range", nargs=2, metavar=("FROM", "TO"),
+        help="inclusive day range, e.g. --range 2026-12-14 2026-12-15 (neither date in the future)",
     )
-    p.add_argument("--from", dest="range_from", metavar="YYYY-MM-DD", help="range start (pair with --to)")
-    p.add_argument("--to", dest="range_to", metavar="YYYY-MM-DD", help="range end, inclusive (pair with --from)")
-    p.add_argument("--last-week", action="store_true", help="add the most recent complete ISO week (Mon–Sun, local time)")
-    p.add_argument("--week", metavar="YYYY-Www", help="add a specific completed ISO week, year required, e.g. 2026-W50")
-    p.add_argument("--month", metavar="YYYY-MM", help="add a specific completed calendar month, e.g. 2026-11")
-    p.add_argument("--last-month", action="store_true", help="add the previous calendar month (always complete)")
     p.add_argument(
         "--last-hours", type=int, metavar="N",
-        help=f"add one rolling window of the last N hours ending now (1–{LAST_HOURS_CAP}); "
-             "combines with day selectors as an extra period, cannot be used with --merged",
+        help="one rolling window of the last N hours ending now (N >= 1)",
+    )
+    p.add_argument(
+        "--last-days", type=int, metavar="N",
+        help="the last N complete days, ending yesterday (N >= 1)",
+    )
+    p.add_argument(
+        "--last-weeks", type=int, metavar="N",
+        help="the last N complete ISO weeks (Mon–Sun, local time; N >= 1)",
+    )
+    p.add_argument(
+        "--last-months", type=int, metavar="N",
+        help="the last N complete calendar months (N >= 1)",
     )
 
 
@@ -178,17 +186,10 @@ def _build_parser() -> argparse.ArgumentParser:
     gsum = sub.add_parser(
         "summarize",
         help="write Markdown digests for EVERY stored scope of both providers over a selection of "
-             "days; each is caught up/synced from its provider before digesting. Time selectors "
-             "combine — each adds its days to the selection, overlaps dedupe; at least one is required",
+             "days; each is caught up/synced from its provider before digesting. Exactly one time "
+             "selector per run",
     )
     _add_time_selectors(gsum)
-    gsum.add_argument(
-        "--merged", action="store_true",
-        help="write ONE rolling digest per scope as telegram_<scope>_merged.md / "
-             "board_2ch_<alias>_merged.md instead of one file per day (selection must be contiguous; "
-             "fixed names with no date — the headers show which window they cover, and -f refreshes "
-             "existing ones)",
-    )
     gsum.add_argument(
         "-f", "--force", action="store_true",
         help="regenerate digests even when the output file already exists "
@@ -298,16 +299,9 @@ def _build_parser() -> argparse.ArgumentParser:
     summarize = tg_sub.add_parser(
         "summarize", parents=[common],
         help="write Markdown digests for a selection of days; targets are caught up "
-             "from Telegram before digesting. Time selectors combine — each adds its days to the "
-             "selection, overlaps dedupe; at least one is required. Default: one digest per day",
+             "from Telegram before digesting. Exactly one time selector per run; one digest per day",
     )
     _add_time_selectors(summarize)
-    summarize.add_argument(
-        "--merged", action="store_true",
-        help="write ONE rolling digest per scope as telegram_<scope>_merged.md instead of "
-             "one file per day (selection must be contiguous; fixed name with no date — the header "
-             "shows which window it covers, and -f refreshes an existing one)",
-    )
     summarize.add_argument(
         "-f", "--force", action="store_true",
         help="regenerate digests even when the output file already exists "
@@ -454,16 +448,9 @@ def _build_parser() -> argparse.ArgumentParser:
     bsum = bd_sub.add_parser(
         "summarize",
         help="write Markdown digests for a selection of days; subscriptions are synced from the "
-             "board before digesting. Time selectors combine — each adds its days to the selection, "
-             "overlaps dedupe; at least one is required. Default: one digest per day",
+             "board before digesting. Exactly one time selector per run; one digest per day",
     )
     _add_time_selectors(bsum)
-    bsum.add_argument(
-        "--merged", action="store_true",
-        help="write ONE rolling digest per subscription as board_2ch_<alias>_merged.md instead of one "
-             "file per day (selection must be contiguous; fixed name with no date — the header shows "
-             "which window it covers, and -f refreshes an existing one)",
-    )
     bsum.add_argument(
         "-f", "--force", action="store_true",
         help="regenerate digests even when the output file already exists "
@@ -1441,9 +1428,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
     """Resolve the day selection into periods, catch up the targets that will actually be digested, then digest them.
 
     Every time selector contributes days to one union; by default each selected day gets its own
-    digest (chronological), and `--merged` collapses a contiguous selection into ONE rolling digest
-    per scope under the fixed name `telegram_<scope>_merged.md` — one artifact with no date in its name,
-    governed by exactly the same skip-if-exists/`-f` contract as daily files. Which window it covers
+    digest (chronological), one digest per selected day. Which window it covers
     is stated in its header.
     A scope whose output file already exists is skipped outright for that period — no fetch, no LLM
     call — unless `-f`/`--force` asks for regeneration: an existing digest is a user artifact (rule
@@ -1474,7 +1459,6 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
     from .digest import output_path, summarize_channel
 
     periods = resolve_periods(args)
-    merged = bool(getattr(args, "merged", False))
     stdout_mode, write_file, tts = _summarize_output_flags(args)
     _print_period_opener(periods, to_stderr=stdout_mode)
     force = bool(getattr(args, "force", False))
@@ -1489,7 +1473,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
     # call — unless -f. A channel stays in the catch-up queue while ANY of its scopes still lacks a
     # file for ANY selected period (multi-day backfill digests only the missing days). Topic slots are
     # numeric ids passed through unvalidated on both sides of the run, so gate and digest loop always
-    # agree. Under `--merged` the same gate checks each scope's fixed `_merged.md` rolling file instead
+    # agree.
     # of period-dated ones.
     # Catch-up plan keyed by channel: which scopes still need a refresh (None = the whole channel,
     # an int = one forum topic). Materialized below into fetch-phase tasks once every scope is seen.
@@ -1511,7 +1495,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
         if not always and write_file and not force and store.channel_alias(tg_id) \
                 and not any(getattr(pe, "hour_window", False) for pe in periods):
             if all(
-                output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
+                output_path(settings, store, tg_id, row["username"], tid, pe).exists()
                 for pe in periods
             ):
                 return              # every selected day already digested — this scope needs no work
@@ -1623,13 +1607,12 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
             filtered_scope = not explicit_specs and int(row["disabled"])
             # Existence gate again at write time, per period: a channel enters catch-up when ANY of
             # its scopes misses ANY period, so each scope's own file still gets its individual check —
-            # a default run never overwrites anything without -f, and the rolling `_merged.md` name
-            # gates exactly like a period-dated one. Only ALIASED scopes gate at all (v0.41: an
+            # a default run never overwrites anything without -f. Only ALIASED scopes gate at all (v0.41: an
             # unnameable legacy row falls through to the digest loop, which refuses it per-target).
             # --last-hours windows and --no-file runs bypass it (no stable file to check).
             if not filtered_scope and write_file and not force and store.channel_alias(tg_id) \
                     and not getattr(period, "hour_window", False):
-                existing = output_path(settings, store, tg_id, row["username"], tid, period, merged=merged)
+                existing = output_path(settings, store, tg_id, row["username"], tid, period)
                 if existing.exists():
                     skipped += 1
                     print(f"[{_tg_token(row)}] {existing} exists — skipping (-f to regenerate)",
@@ -1650,7 +1633,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
                 topic_title = store.topic_title(tg_id, tid) if tid is not None else None
                 result = summarize_channel(
                     settings, store, tg_id, row["username"], row["title"], period,
-                    thread_id=tid, topic_title=topic_title, merged=merged,
+                    thread_id=tid, topic_title=topic_title,
                     tts=tts, write_file=write_file, to_stdout=stdout_mode,
                 )
                 if result:
@@ -2300,7 +2283,6 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     Board sibling of `_run_summarize` with the same contracts: every selector contributes days to one
     union; by default each selected day gets its own digest (chronological) under out/<label>/, and
-    `--merged` collapses a contiguous selection into ONE rolling `board_2ch_<alias>_merged.md` per subscription.
     A scope whose output file already exists is skipped outright for that period — no sync, no LLM call —
     unless `-f` asks for regeneration (an existing digest is a user artifact). Unlike Telegram there are
     no topic slots and aliases never change after subscribe, so kind-addressed targets (`-m` series /
@@ -2315,7 +2297,6 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     from .digest import board_output_path, summarize_board
 
     periods = resolve_periods(args)
-    merged = bool(getattr(args, "merged", False))
     stdout_mode, write_file, tts = _summarize_output_flags(args)
     _print_period_opener(periods, to_stderr=stdout_mode)
     force = bool(getattr(args, "force", False))
@@ -2378,7 +2359,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
         if not ungated and write_file and not force \
                 and not any(getattr(pe, "hour_window", False) for pe in periods) \
                 and all(
-            board_output_path(settings, str(row["alias"]), pe, merged=merged).exists() for pe in periods
+            board_output_path(settings, str(row["alias"]), pe).exists() for pe in periods
         ):
             continue  # every selected day already digested — nothing to sync or regenerate
         to_sync.append(row)
@@ -2410,7 +2391,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
             # skips the existence gate too: an "exists — skipping" line would describe a digest that
             # can never happen. Explicit -m/-s targets bypass everything here, as always.
             filtered_scope = default_path and int(row["disabled"])
-            existing = board_output_path(settings, alias, period, merged=merged)
+            existing = board_output_path(settings, alias, period)
             if not filtered_scope and write_file and not force \
                     and not getattr(period, "hour_window", False) and existing.exists():
                 skipped += 1
@@ -2429,7 +2410,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                 continue   # caught up but never digested on the default path (v0.55)
             try:
                 result = summarize_board(
-                    settings, store, row, period, merged=merged,
+                    settings, store, row, period,
                     tts=tts, write_file=write_file, to_stdout=stdout_mode,
                 )
                 if result:
