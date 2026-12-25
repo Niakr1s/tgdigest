@@ -6970,6 +6970,20 @@ with Store("cleanup_dry.db") as dstore:
     assert [r["message_id"] for r in dstore.channel_posts(7603)] == [201, 202], "dry-run wrote nothing"
     assert {int(r["thread_num"]) for r in dstore.list_board_threads(cid_d)} == {45}, "nothing evicted in dry mode"
 
+# --keep-days overrides the 30-day default: keep only the last day on the dry store (fresh, old data)
+out_kd = io.StringIO()
+with contextlib.redirect_stdout(out_kd):
+    rc_kd = cli_mod.main(["cleanup", "--keep-days", "1", "--config", "cleandrycfg.toml"])
+assert rc_kd == 0 and "Pruned 2 telegram post(s) older than 1 days." in out_kd.getvalue(), out_kd.getvalue()
+with Store("cleanup_dry.db") as dstore:
+    assert dstore.channel_posts(7603) == [], "--keep-days 1 prunes both posts (2 days old is older than 1)"
+    assert {int(r["thread_num"]) for r in dstore.list_board_threads(cid_d)} == set(), "old thread record evicted at keep-days 1"
+# --keep-days 0 is a clean rc-2, never a prune-everything
+err_kd = io.StringIO()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_kd):
+    rc_kd0 = cli_mod.main(["cleanup", "--keep-days", "0", "--config", "cleandrycfg.toml"])
+assert rc_kd0 == 2 and "at least 1" in err_kd.getvalue(), (rc_kd0, err_kd.getvalue())
+
 # empty store honesty: the shared EMPTY config from section C — no rows to touch, clean rc-0 note
 out_cl3 = io.StringIO()
 with contextlib.redirect_stdout(out_cl3):

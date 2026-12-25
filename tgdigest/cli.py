@@ -60,8 +60,8 @@ def _env_epilog() -> str:
     return "environment variables (each overrides its config key for one run):\n" + rows
 
 
-# `tgdigest cleanup` retention window — hardcoded 30 days by design (v0.47); promoting it to a --days flag
-# later is one line. The cutoff is computed UTC-aware and compared against the ISO-UTC text format every
+# `tgdigest cleanup` retention window — 30 days by default (v0.47), overridable per run with
+# --keep-days N. The cutoff is computed UTC-aware and compared against the ISO-UTC text format every
 # date column stores, strictly older than it.
 CLEANUP_RETENTION_DAYS = 30
 
@@ -228,9 +228,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     gclean = sub.add_parser(
         "cleanup",
-        help="remove posts older than 30 days from the database — telegram and board in one pure-DB pass "
-             "(zero network). Emptied board thread records are evicted; a thread that reappears is "
-             "re-adopted fresh. Digests already written in out/ are never touched",
+        help="remove posts older than the retention window from the database — telegram and board in one "
+             "pure-DB pass (zero network). Emptied board thread records are evicted; a thread that "
+             "reappears is re-adopted fresh. Digests already written in out/ are never touched",
+    )
+    gclean.add_argument(
+        "--keep-days", type=int, metavar="N", default=CLEANUP_RETENTION_DAYS,
+        help=f"retention window in days (default {CLEANUP_RETENTION_DAYS}); posts strictly older "
+             "than N days are pruned",
     )
     gclean.add_argument(
         "--dry-run", action="store_true", dest="dry_run",
@@ -2456,7 +2461,8 @@ def _run_global(settings: Settings, args: argparse.Namespace) -> int:
     if args.command == "import":
         return _global_import(settings, args.path)
     if args.command == "cleanup":
-        return _global_cleanup(settings, dry_run=getattr(args, "dry_run", False))
+        return _global_cleanup(settings, dry_run=getattr(args, "dry_run", False),
+                               keep_days=getattr(args, "keep_days", CLEANUP_RETENTION_DAYS))
     raise ConfigError(f"unknown global command {args.command!r}")  # argparse guards this; defensive only
 
 
@@ -2600,8 +2606,8 @@ def _global_import(settings: Settings, path: str) -> int:
     return 0
 
 
-def _global_cleanup(settings: Settings, *, dry_run: bool = False) -> int:
-    """Delete posts older than CLEANUP_RETENTION_DAYS from BOTH providers — pure DB, zero network.
+def _global_cleanup(settings: Settings, *, dry_run: bool = False, keep_days: int = CLEANUP_RETENTION_DAYS) -> int:
+    """Delete posts older than `keep_days` days from BOTH providers — pure DB, zero network.
 
     One all-or-nothing transaction (rule 12's shape): `posts` and `board_posts` strictly older than the
     UTC cutoff are pruned, then board thread lifecycle records left with ZERO stored posts are evicted —
@@ -2610,7 +2616,9 @@ def _global_cleanup(settings: Settings, *, dry_run: bool = False) -> int:
     update and watermark-less board threads top up via full fetches. Subscriptions, tokens, the users cache
     and digests already written in out/ are untouched artifacts; --dry-run previews identical counts with
     zero writes (the destructive-surface house rule)."""
-    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=CLEANUP_RETENTION_DAYS)).isoformat()
+    if keep_days < 1:
+        raise ConfigError(f"--keep-days must be at least 1 — got {keep_days}")
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=keep_days)).isoformat()
     try:
         with Store(settings.paths.db) as store:
             counts = store.prune_older_than(cutoff, apply=not dry_run)
@@ -2619,7 +2627,7 @@ def _global_cleanup(settings: Settings, *, dry_run: bool = False) -> int:
         return 1
 
     verb = "Would prune" if dry_run else "Pruned"
-    age = f"older than {CLEANUP_RETENTION_DAYS} days"
+    age = f"older than {keep_days} days"
     if not counts["posts"] and not counts["board_posts"]:
         print(f"Nothing to prune — no posts {age}.", flush=True)
         return 0
