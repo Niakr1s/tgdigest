@@ -1657,10 +1657,14 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *
                     digested += 1
                     if stdout_mode:
                         # --tts digests start with a spoken lead-in naming window+source, so a
-                        # `---` separator would only be read aloud as noise — separate by blank
-                        # line alone; other stdout modes keep the markdown separator.
-                        if printed and not tts:
-                            print("---", flush=True)
+                        # `---` separator would only be read aloud as noise — separate by a blank
+                        # line alone (the lead-in marks the new section audibly); other stdout
+                        # modes keep the markdown separator.
+                        if printed:
+                            if not tts:
+                                print("---", flush=True)
+                            else:
+                                print()  # blank line only — digests must not run together
                         sys.stdout.write(result[0])
                         printed += 1
             except Exception as exc:  # noqa: BLE001 — keep going with other targets
@@ -2432,10 +2436,14 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
                     digested += 1
                     if stdout_mode:
                         # --tts digests start with a spoken lead-in naming window+source, so a
-                        # `---` separator would only be read aloud as noise — separate by blank
-                        # line alone; other stdout modes keep the markdown separator.
-                        if printed and not tts:
-                            print("---", flush=True)
+                        # `---` separator would only be read aloud as noise — separate by a blank
+                        # line alone (the lead-in marks the new section audibly); other stdout
+                        # modes keep the markdown separator.
+                        if printed:
+                            if not tts:
+                                print("---", flush=True)
+                            else:
+                                print()  # blank line only — digests must not run together
                         sys.stdout.write(result[0])
                         printed += 1
             except Exception as exc:  # noqa: BLE001 — keep going with other targets

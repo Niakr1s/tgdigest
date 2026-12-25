@@ -504,7 +504,7 @@ tts_result = dg.summarize_channel(settings, store, TG_LANG, "langchan", "Lang Ch
 assert tts_result is not None and tts_result[1] is None, tts_result
 tts_text = tts_result[0]
 assert "plain prose paragraphs only" in tts_sys[-1] and "Do NOT cite" in tts_sys[-1], tts_sys[-1]
-assert "lead-in sentence naming the window" in tts_sys[-1], tts_sys[-1]  # spoken header, LLM-generated
+assert "lead-in sentence naming the window and the source explicitly" in tts_sys[-1], tts_sys[-1]  # spoken header, LLM-generated
 assert "appended below" not in tts_sys[-1] and "Anchor links" not in tts_sys[-1] \
     and "Output only plain prose paragraphs" in tts_sys[-1], tts_sys[-1]
 # the Window: context line reaches the prompt only in tts mode (non-tts headers stay byte-identical)
@@ -1133,7 +1133,7 @@ try:
     assert "# freshchan — digest" not in out_bufO.getvalue() and "## Posts" not in out_bufO.getvalue(), \
         "--tts output must have no header and no posts tail"
     assert "plain prose paragraphs only" in tts_sys_cli[-1] and "Do NOT cite" in tts_sys_cli[-1], tts_sys_cli[-1]
-    assert "lead-in sentence naming the window" in tts_sys_cli[-1], tts_sys_cli[-1]
+    assert "lead-in sentence naming the window and the source explicitly" in tts_sys_cli[-1], tts_sys_cli[-1]
     assert "---" not in out_bufO.getvalue(), "--tts separates digests by lead-in, never by ---"
     assert "Done: 1 digest(s) printed" in err_bufO.getvalue(), err_bufO.getvalue()
     assert f3.read_text() == body_before_o and f3.stat().st_mtime_ns == mtime_o, \
@@ -5884,6 +5884,8 @@ credentials = "empty_creds.toml"
     assert stdout_g4.count("Global digest body.") == 4, f"all four scopes must print in tts mode: {stdout_g4!r}"
     assert "---" not in stdout_g4 and "# " not in stdout_g4 and "## Posts" not in stdout_g4, \
         f"--tts output must be headerless prose with no separators: {stdout_g4!r}"
+    # digests must not run together: each subsequent one is preceded by a blank line
+    assert stdout_g4.count("\n\nGlobal digest body.") == 3, f"expected blank-line separation:\n{stdout_g4!r}"
     assert "digest(s) printed" in stderr_g4, stderr_g4
 
     # H) top-level subscriptions: aggregated read-only listing — telegram section FIRST, board second,

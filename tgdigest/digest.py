@@ -164,10 +164,12 @@ def _tts_variant(base: str, *, kind: str) -> str:
          "  programmatically after your digest anyway.",
          "- Never include a list of the posts: no posts section is appended."),
         ("- Output only Markdown body text: no top-level title, no preamble.",
-         "- Open with one short spoken lead-in sentence naming the window and the channel/thread\n"
-         "  (from the Window/Channel lines above), e.g. a 'news for the last hour' style opener —\n"
-         "  then narrate. Output only plain prose paragraphs, separated by blank lines: no top-level\n"
-         "  title, no preamble beyond that lead-in, no markdown, no headings or bullets."),
+         "- Open with one short spoken lead-in sentence naming the window and the source explicitly\n"
+         "  — the channel name or thread/series, from the Window/Channel/Thread series lines above\n"
+         "  (do not only say 'for the last hour' — always name where it is from), e.g. a 'news for\n"
+         "  the last hour' style opener — then narrate. Output only plain prose paragraphs,\n"
+         "  separated by blank lines: no top-level title, no preamble beyond that lead-in, no\n"
+         "  markdown, no headings or bullets."),
     ]
     text = base
     for old, new in pairs:
