@@ -68,6 +68,8 @@ class LLMSettings:
 class DigestSettings:
     per_post_char_limit: int = 0  # 0 = off; >0 truncates unusually long posts before sending
     fetch_limit: int = 200        # caps how many new posts a single digest prompt can cover
+    context_posts: int = 30       # pre-window posts shown to the summarizer for understanding only
+    #                              (never summarized/cited, never in the ## Posts tail); 0 = off
     language: str = "auto"        # summarizer output language: "auto" (majority of posts) or any natural-language name ("russian", ...)
 
 
@@ -103,6 +105,14 @@ def _get_int(section: dict, key: str, default: int, section_name: str) -> int:
         return int(section.get(key, default))
     except (TypeError, ValueError):
         raise ConfigError(f"config [{section_name}].{key}: expected an integer") from None
+
+
+def _non_negative_int(section: dict, key: str, default: int, section_name: str) -> int:
+    """_get_int plus a >= 0 guard (0 means off/disabled for its key)."""
+    value = _get_int(section, key, default, section_name)
+    if value < 0:
+        raise ConfigError(f"config [{section_name}].{key}: must be >= 0, got {value}")
+    return value
 
 
 def _get_float(section: dict, key: str, default: float, section_name: str) -> float:
@@ -319,6 +329,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             per_post_char_limit=_get_int(
                 dig, "per_post_char_limit", DigestSettings.per_post_char_limit, "digest"
             ),
+            context_posts=_non_negative_int(dig, "context_posts", DigestSettings.context_posts, "digest"),
             fetch_limit=fetch_limit,   # [digest].fetch_limit; TGDIGEST_FETCH_LIMIT env override (env wins)
             # free-form natural-language name; blank/whitespace falls back to the default ("auto")
             language=(_get_str(dig, "language", DigestSettings.language, "digest").strip()

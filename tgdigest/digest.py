@@ -427,17 +427,26 @@ def post_line(row, per_post_char_limit: int, senders=None) -> str:
     return f"[{' | '.join(parts)}]\n{text}"
 
 
-def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, senders=None, sections=None, window: str | None = None) -> str:
+def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, senders=None, sections=None, window: str | None = None, context=None) -> str:
     """Prompt body. Flat (plain channel / single-topic run): `Channel:` header + chronological
     lines. Forum-shaped whole-channel runs pass `sections` from forum_sections() and get the same
     topic-grouped structure `view` prints — NULL bucket first, then topics by earliest post.
     `window` (the period description, --tts only) adds a `Window:` line so the spoken lead-in
-    can name the time window; non-tts prompts keep their header byte-identical."""
+    can name the time window; non-tts prompts keep their header byte-identical. `context` (the
+    last pre-window text posts) is prepended as a clearly-marked background section the model
+    must use only to understand replies — never summarize or cite it (quote briefly, in full
+    mode, when an in-window post replies to one; paraphrase in --tts)."""
+    prefix = ""
+    if context:
+        prefix = ("Context (posts before the window — background only: use them to understand replies "
+                  "and references, do not summarize or cite them; quote briefly when an in-window post "
+                  "replies to one):\n\n"
+                  + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in context) + "\n\n")
     if not sections:
         header = f"Channel: {channel_label}\nPosts ({len(rows)}), chronological:\n\n"
         if window:
             header = f"Window: {window}\n" + header
-        return header + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in rows)
+        return prefix + header + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in rows)
     header = (
         f"Channel: {channel_label}\nPosts ({len(rows)}), grouped by forum topic — sections below,"
         " each chronological (posts with no topic stamp first):\n\n"
@@ -445,7 +454,7 @@ def _posts_user_content(channel_label: str, rows, per_post_char_limit: int, send
     if window:
         header = f"Window: {window}\n" + header
     blocks = [f"--- Topic: {label} ---\n" + "\n\n".join(post_line(r, per_post_char_limit, senders) for r in grp) for label, grp in sections]
-    return header + "\n\n".join(blocks)
+    return prefix + header + "\n\n".join(blocks)
 
 
 def _markdown_block(r, senders, linkify=None) -> str:
@@ -620,6 +629,20 @@ def summarize_channel(
         note(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
+    # Pre-window context (v0.61): the last [digest].context_posts stored text posts before the
+    # window, for understanding replies/references only — never summarized, cited or tailed.
+    # Catch-up already stores them from prior syncs, so this is pure-DB; an empty result (first
+    # run) just digests without context. Disabled topics are excluded whole-channel, like rows.
+    context: list = []
+    if settings.digest.context_posts > 0:
+        raw_context = store.posts_before(tg_id, period.start_utc.isoformat(),
+                                         settings.digest.context_posts, thread_id=thread_id)
+        if thread_id is None:
+            disabled = store.disabled_topic_ids(tg_id)
+            if disabled:
+                raw_context = [r for r in raw_context if _row_thread_id(r) not in disabled]
+        context = [r for r in raw_context if (r["text"] or "").strip()]
+
     # Resolve the target path HERE rather than at write time (when a file is written): since v0.41
     # filenames are alias-only, so a tokenless scope is refused before any LLM call can burn model
     # tokens on output that could never be written. The shared helper keeps this writer and the CLI's
@@ -631,7 +654,7 @@ def summarize_channel(
     # senders simply render unknown(<id>) in prompt lines and tail entries. Posts authored by
     # the host chat itself (broadcast channels, anonymous admins) get its stored identity instead —
     # fetch never sends that id to GetUsers, so it is absent from the users cache by design.
-    sender_ids = {sid for r in rows if (sid := _row_sender_id(r)) is not None}
+    sender_ids = {sid for r in (*rows, *context) if (sid := _row_sender_id(r)) is not None}
     senders = store.sender_rows(sender_ids) if sender_ids else {}
     if tg_id in sender_ids:
         senders[tg_id] = channel_sender_row(username, title)
@@ -656,7 +679,7 @@ def summarize_channel(
         settings,
         _summarize_system_prompt(settings.digest.language, tts=tts),
         _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections,
-            window=period.description if tts else None),
+            window=period.description if tts else None, context=context or None),
     )
     if not tts:
         # Summary body passes through as the model wrote it — except mention linkification: bare
@@ -690,6 +713,7 @@ def summarize_channel(
         + f"- Posts in period: {len(rows)} "
         f"(message ids {rows[0]['message_id']}–{rows[-1]['message_id']})"
         + (f", skipped {skipped_empty} without text" if skipped_empty else "")
+        + (f", {len(context)} context post(s) before window" if context else "")
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
@@ -762,19 +786,26 @@ def board_sections(rows, meta=None) -> list[tuple[str, list]]:
     return sections
 
 
-def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit: int, sections=None, window: str | None = None) -> str:
+def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit: int, sections=None, window: str | None = None, context=None) -> str:
     """Board prompt body — series header plus the same per-thread sections `board view` prints.
 
     Thread-series posts are ONE continuing conversation across roll-overs (the system prompt says
     so), but presentation is grouped exactly like the view: OP-datetime-ordered thread sections,
     each chronological inside. Post lines stay author-less (`[#<post_id> | <timestamp>]`) — 2ch
     exposes no reliable authorship. The flat fallback only serves rows without thread attribution.
-    `window` (the period description, --tts only) adds a `Window:` line for the spoken lead-in."""
+    `window` (the period description, --tts only) adds a `Window:` line for the spoken lead-in.
+    `context` (last pre-window text posts, shaped like rows) is prepended as a clearly-marked
+    background section — understand replies only, never summarize or cite it."""
+    prefix = ""
+    if context:
+        prefix = ("Context (posts before the window — background only: use them to understand replies "
+                  "and references, do not summarize or cite them):\n\n"
+                  + "\n\n".join(post_line(r, per_post_char_limit) for r in context) + "\n\n")
     if not sections:
         header = f"Thread series: {alias}\nPosts ({len(rows)}), chronological:\n\n"
         if window:
             header = f"Window: {window}\n" + header
-        return header + "\n\n".join(post_line(r, per_post_char_limit) for r in rows)
+        return prefix + header + "\n\n".join(post_line(r, per_post_char_limit) for r in rows)
     header = (
         f"Thread series: {alias}\nPosts ({len(rows)}), grouped by thread — sections below,"
         " each chronological:\n\n"
@@ -782,7 +813,7 @@ def _board_posts_user_content(alias: str, rows: list[dict], per_post_char_limit:
     if window:
         header = f"Window: {window}\n" + header
     blocks = [f"--- {lab} ---\n" + "\n\n".join(post_line(r, per_post_char_limit) for r in grp) for lab, grp in sections]
-    return header + "\n\n".join(blocks)
+    return prefix + header + "\n\n".join(blocks)
 
 
 def board_output_path(
@@ -863,6 +894,19 @@ def summarize_board(
         note(f"[{alias}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
+    # Pre-window context (v0.61): last [digest].context_posts stored text posts before the window,
+    # for understanding replies only — never summarized, cited or tailed. Filtered threads are
+    # excluded whole-series, like rows; watches have no thread-level gate, like rows.
+    context: list = []
+    if settings.digest.context_posts > 0:
+        raw_context = store.board_posts_before(int(row["id"]), period.start_utc.isoformat(),
+                                               settings.digest.context_posts)
+        if row["thread_num"] is None:
+            filt = {int(t["thread_num"]) for t in store.list_board_threads(int(row["id"])) if int(t["disabled"])}
+            if filt:
+                raw_context = [r for r in raw_context if int(r["thread_num"]) not in filt]
+        context = board_post_rows([r for r in raw_context if (r["text"] or "").strip()])
+
     shaped = board_post_rows(kept)
     meta = {int(t["thread_num"]): (str(t["subject"] or ""), str(t["created_ts"] or "")) for t in store.list_board_threads(int(row["id"]))}
     sections = board_sections(shaped, meta)  # OP-datetime order — the same structure view prints and subscriptions lists by
@@ -873,7 +917,7 @@ def summarize_board(
         settings,
         _board_summarize_system_prompt(settings.digest.language, tts=tts),
         _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit, sections,
-            window=period.description if tts else None),
+            window=period.description if tts else None, context=context or None),
     )
     if not tts:
         # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file
@@ -902,6 +946,7 @@ def summarize_board(
         + f"- Posts in period: {len(rows)} (post ids {shaped[0]['message_id']}–{shaped[-1]['message_id']})"
         + (f", skipped {skipped_empty} without text" if skipped_empty else "")
         + (f", {hidden} hidden in filtered thread(s)" if hidden else "")
+        + (f", {len(context)} context post(s) before window" if context else "")
         + f"\n- Threads in period: {threads_in_period}\n"
         + f"- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"

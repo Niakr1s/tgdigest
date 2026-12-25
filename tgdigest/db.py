@@ -428,6 +428,22 @@ class Store:
             params.append(thread_id)
         return self._conn.execute(sql + " ORDER BY message_id", params).fetchall()
 
+    def posts_before(self, tg_id: int, end_iso: str, limit: int, thread_id: int | None = None) -> list[sqlite3.Row]:
+        """The last `limit` posts strictly before `end_iso` (UTC ISO string), oldest first —
+        the summarizer's pre-window context. `thread_id` restricts to one forum topic (same
+        semantics as posts_in_range). limit <= 0 returns []."""
+        if limit <= 0:
+            return []
+        sql = ("SELECT message_id, date, text, sender_id, thread_id, reply_to_msg_id FROM posts "
+               "WHERE channel_tg_id = ? AND date < ?")
+        params: list = [tg_id, end_iso]
+        if thread_id is not None:
+            sql += " AND thread_id = ?"
+            params.append(thread_id)
+        rows = self._conn.execute(sql + " ORDER BY message_id DESC LIMIT ?", [*params, limit]).fetchall()
+        rows.reverse()  # newest-first fetch -> oldest-first display, like posts_in_range
+        return rows
+
     def channel_posts(self, tg_id: int, thread_id: int | None = None) -> list[sqlite3.Row]:
         """Every stored post of one channel (optionally one forum topic), oldest first —
         the `view` command's source."""
@@ -729,6 +745,19 @@ class Store:
             "WHERE channel_id = ? AND date >= ? AND date < ? ORDER BY post_num",
             (channel_id, start_iso, end_iso),
         ).fetchall()
+
+    def board_posts_before(self, channel_id: int, end_iso: str, limit: int) -> list[sqlite3.Row]:
+        """The last `limit` posts strictly before `end_iso`, oldest first by post_num — the
+        summarizer's pre-window context (board analog of posts_before). limit <= 0 returns []."""
+        if limit <= 0:
+            return []
+        rows = self._conn.execute(
+            "SELECT thread_num, post_num, date, text FROM board_posts "
+            "WHERE channel_id = ? AND date < ? ORDER BY post_num DESC LIMIT ?",
+            (channel_id, end_iso, limit),
+        ).fetchall()
+        rows.reverse()
+        return rows
 
     def board_posts(self, channel_id: int) -> list[sqlite3.Row]:
         """Every stored post of one subscription, oldest first by post_num — the `board view` source.

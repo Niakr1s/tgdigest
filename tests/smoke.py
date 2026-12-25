@@ -277,6 +277,14 @@ rows = store.posts_in_range(TG, lo, hi)
 assert [r["message_id"] for r in rows] == [1, 2], [r["message_id"] for r in rows]
 print("PASS posts_in_range boundary semantics (start inclusive, end exclusive)")
 
+# posts_before: last N strictly-before, oldest first; limit 0 -> []
+assert [r["message_id"] for r in store.posts_before(TG, lo, 10)] == [4]
+assert [r["message_id"] for r in store.posts_before(TG, hi, 10)] == [1, 2, 4], \
+    "strictly before hi (post #3 sits exactly at hi, excluded), message_id order like posts_in_range"
+assert [r["message_id"] for r in store.posts_before(TG, hi, 1)] == [4]  # highest message_id before hi
+assert store.posts_before(TG, lo, 0) == []
+print("PASS posts_before: last-N strictly-before, oldest-first, limit guard")
+
 before_changes = store.conn.total_changes
 store.insert_posts(TG, [(2, "2026-12-15T12:00:00+00:00", "dup")])
 assert store.conn.total_changes == before_changes  # dedupe still works
@@ -465,6 +473,16 @@ except ConfigError as exc:
     assert "[digest].language: expected a string" in str(exc), exc
 else:
     raise AssertionError("non-string language must be a config error")
+# context_posts: default 30, 0 disables, negative/non-integer -> clean ConfigError
+assert settings.digest.context_posts == 30
+lang_p.write_text("[digest]\ncontext_posts = 0\n")
+assert load_settings(lang_p).digest.context_posts == 0
+lang_p.write_text("[digest]\ncontext_posts = -1\n")
+try:
+    load_settings(lang_p)
+    raise AssertionError("negative context_posts must be a config error")
+except ConfigError as exc:
+    assert "context_posts" in str(exc), exc
 lang_p.unlink()
 
 TG_LANG = 1025
@@ -513,6 +531,23 @@ assert dg._posts_user_content("chan", [_w_row], 0, window="last 1 hour: 10:33 �
 assert not dg._posts_user_content("chan", [_w_row], 0).startswith("Window:")
 assert "# langchan" not in tts_text and "## Posts" not in tts_text, tts_text  # no header, no history
 assert "(#1)" in tts_text and "[#1](#1)" not in tts_text, tts_text  # un-linkified body
+
+# pre-window context (v0.61): post #4 (2026-12-14) reaches the prompt as Context, never the tail;
+# header annotates it. context_posts defaults to 30 in the harness config.
+ctx_calls: list[tuple[str, str]] = []
+def ctx_stub(s_, sys_p, user_c):
+    ctx_calls.append((sys_p, user_c))
+    return "Ctx digest body."
+dg._chat = ctx_stub
+_, ctx_path = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+ctx_user = ctx_calls[-1][1]
+assert ctx_user.startswith("Context (posts before the window"), ctx_user[:120]
+assert "before period — excluded" in ctx_user and ctx_user.index("before period — excluded") < ctx_user.index("Channel: testchannel"), \
+    "context must precede the in-window header"
+ctx_content = ctx_path.read_text()
+assert ", 1 context post(s) before window" in ctx_content, ctx_content.splitlines()[:10]
+assert "## Posts (2)" in ctx_content and "before period — excluded" not in ctx_content, \
+    "context posts must never appear in the ## Posts tail"
 
 TG_NF = 1026
 store.add_channel(TG_NF, "nofilechan", "No File Chan")
@@ -5339,17 +5374,20 @@ try:
     assert "thread series' dominant language" in sys_p1, "auto language rule references the thread series"
     # User content pins — the same per-thread grouping `board view` prints (bare labels on this
     # subject-less seed), alias header, two-segment post lines with local stamps, no author anywhere.
-    assert user_p1.startswith("Thread series: s_gnulinux_thread\nPosts (4), grouped by thread — sections below, each chronological:\n\n")
+    assert user_p1.startswith("Context (posts before the window"), "pre-window context leads the prompt"
+    assert "ancient noise" in user_p1 and user_p1.index("ancient noise") < user_p1.index("Thread series: s_gnulinux_thread"), \
+        "the only pre-window post reaches the prompt as context, before the main header"
+    assert "Thread series: s_gnulinux_thread\nPosts (4), grouped by thread — sections below, each chronological:\n\n" in user_p1
     assert "--- #7 ---" in user_p1 and user_p1.index("[#101") < user_p1.index("--- #8 ---")   # OP-ordered sections
     assert "[#101 | 2026-12-15 12:30]" in user_p1 and "[#106 | 2026-12-15 18:00]" in user_p1
     assert "post three body\n>>101" in user_p1, "prompt keeps reply refs raw — no link syntax anywhere in it"
-    assert "ancient noise" not in user_p1, "post outside the period never reaches the prompt"
     assert '"type": "file"' not in user_p1 and " | unknown(" not in user_p1
 
     content_s1 = daily_path.read_text(encoding="utf-8")
     assert "# s_gnulinux_thread — digest" in content_s1
     assert "- Board series: 2ch /s/ · threads matching `GNULinux thread` (all matching numbered threads, roll-overs included)" in content_s1
     assert "- Posts in period: 6 (post ids 101–106), skipped 2 without text" in content_s1   # en-dash range; file-only counted
+    assert ", 1 context post(s) before window" in content_s1, "header annotates the context used"
     assert "- Threads in period: 2\n" in content_s1                            # both seeded threads represented inside the window
     assert f"- Period: {day_pe.description} · times shown in" in content_s1
     assert "[#101](#101)" in content_s1, "stubbed citation linkified to its own tail anchor (rule 9 board analog)"
