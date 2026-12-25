@@ -1434,7 +1434,7 @@ def _refresh_tasks(store: Store, specs: list[str]) -> tuple[list[tuple[int | str
     return tasks, unknown
 
 
-def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
+def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace, *, printed_before: int = 0) -> tuple[int, int]:
     """Resolve the day selection into periods, catch up the targets that will actually be digested, then digest them.
 
     Every time selector contributes days to one union; by default each selected day gets its own
@@ -1610,7 +1610,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         for row in by_id2.values():
             add_target((int(row["tg_id"]), None), row)
 
-    printed = 0  # digests already emitted to stdout (separates successive --stdout digests with ---)
+    printed = printed_before  # digests already emitted to stdout (separates successive --stdout digests with ---)
     for period in periods:  # chronological; split mode yields one period per selected day
         for tg_id, tid, row in targets:
             # v0.55: a default-path FILTERED scope never digests — its one report already went out at
@@ -1669,7 +1669,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
     if filtered:
         done += f", {filtered} filtered"
     print(done + f", {failures} error(s).", file=sys.stderr if stdout_mode else None)
-    return 1 if failures else 0
+    return (1 if failures else 0), printed
 
 
 # --- board commands -----------------------------------------------------------
@@ -2285,7 +2285,7 @@ async def _board_sync_phase(store: Store, rows, *, to_stderr: bool = False) -> s
     return synced
 
 
-def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namespace) -> int:
+def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namespace, *, printed_before: int = 0) -> tuple[int, int]:
     """Resolve the day selection into periods, sync subscriptions that will actually be digested, then digest them.
 
     Board sibling of `_run_summarize` with the same contracts: every selector contributes days to one
@@ -2389,7 +2389,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     digested = 0
     skipped = 0
-    printed = 0  # digests already emitted to stdout (separates successive --stdout digests with ---)
+    printed = printed_before  # digests already emitted to stdout (separates successive --stdout digests with ---)
     for period in periods:  # chronological; split mode yields one period per selected day
         for row in candidates:
             cid = int(row["id"])
@@ -2440,7 +2440,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     if filtered:
         done += f", {filtered} filtered"
     print(done + f", {failures} error(s).", file=sys.stderr if stdout_mode else None)
-    return 1 if failures else 0
+    return (1 if failures else 0), printed
 
 
 # --- global (cross-provider) commands --------------------------------------------------
@@ -2532,10 +2532,12 @@ def _global_summarize(settings: Settings, args: argparse.Namespace) -> int:
     narr = sys.stderr if stdout_mode else None
     with Store(settings.paths.db) as store:
         print("Telegram:", file=narr, flush=True)
-        rc_tg = _run_summarize(settings, store, args)
+        rc_tg, printed_tg = _run_summarize(settings, store, args)
         print(file=narr)  # breathing room between the two providers' output on one screenful
         print("Board subscriptions:", file=narr, flush=True)
-        rc_bd = _run_board_summarize(settings, store, args)
+        # The telegram printed count carries into the board phase so the first board digest
+        # is --- -separated from the last telegram one (no stray separator if either printed none).
+        rc_bd, _printed_bd = _run_board_summarize(settings, store, args, printed_before=printed_tg)
     return 1 if (rc_tg or rc_bd) else 0
 
 
@@ -2722,7 +2724,8 @@ def _run_telegram(settings: Settings, args: argparse.Namespace) -> int:
             return _cmd_subscribe(settings, store, args)
 
         # summarize (default command path)
-        return _run_summarize(settings, store, args)
+        rc, _printed = _run_summarize(settings, store, args)
+        return rc
 
 
 def _run_board(settings: Settings, args: argparse.Namespace) -> int:
@@ -2847,7 +2850,8 @@ def _run_board(settings: Settings, args: argparse.Namespace) -> int:
 
     # summarize (default command path — every leaf is explicitly dispatched above; this is the fall-through)
     with Store(settings.paths.db) as store:
-        return _run_board_summarize(settings, store, args)
+        rc, _printed = _run_board_summarize(settings, store, args)
+        return rc
 
 
 def _board_alias_check(alias_raw: str) -> None:

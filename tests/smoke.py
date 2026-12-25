@@ -5839,6 +5839,11 @@ credentials = "empty_creds.toml"
     assert "Telegram:" in stderr_g3 and "Board subscriptions:" in stderr_g3 and "Telegram:" not in stdout_g3, \
         f"banners must move to stderr in stdout mode: {stderr_g3!r}"
     assert "digest(s) printed" in stderr_g3 and "digest(s) printed" not in stdout_g3, stderr_g3
+    # Cross-phase separator: 4 digests must be joined by exactly 3 digest-boundary --- lines
+    # (internal header/tail --- lines are followed by body/## Posts, never by a next H1)
+    assert stdout_g3.count("\n---\n# ") == 3, f"expected 3 cross-digest separators:\n{stdout_g3!r}"
+    assert stdout_g3.index("# dup — digest") < stdout_g3.index("\n---\n# gsub — digest") \
+        < stdout_g3.index("# gsub — digest"), "board phase's first digest must be --- -separated from telegram's last"
 
     # H) top-level subscriptions: aggregated read-only listing — telegram section FIRST, board second,
     #    under the same phase banners; --all passes through to the BOARD side only. Freeze one extra
