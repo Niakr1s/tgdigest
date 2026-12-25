@@ -1,12 +1,17 @@
 """Time-period resolution for digests, in the machine's local timezone.
 
-All periods are half-open intervals [start_local, end_local) of aware local midnights.
+All periods are half-open intervals [start_local, end_local) of aware local datetimes
+(day periods are midnight-to-midnight; `--last-hours` periods are a rolling window ending at
+`now`, so their bounds are clock times, not midnights).
 
 Selection model: every time selector contributes calendar *days* to a set; a run digests their
-union (overlapping/repeated selections dedupe). At least one selector is required — the CLI never
-guesses a default window. By default each selected day becomes its own daily period (one digest
-per day); `--merged` collapses a *contiguous* selection into a single period spanning it (a gap
-under --merged is a clean error instead of silently widening the window).
+union (overlapping/repeated selections dedupe). `--last-hours N` contributes one extra rolling
+period `[now - N hours, now)` appended after the day periods (it cannot dedupe against days, so
+an overlap digests the same posts twice, once per period). At least one selector is required —
+the CLI never guesses a default window. By default each selected day becomes its own daily period
+(one digest per day); `--merged` collapses a *contiguous* selection into a single period spanning
+it (a gap under --merged is a clean error instead of silently widening the window; --merged with
+--last-hours is rejected outright).
 
 Completeness rules are per selector and survive from the old single-period model: ISO weeks and
 calendar months must be complete (an in-progress or future week/month is rejected, naming its end
@@ -34,20 +39,26 @@ _BARE_WEEK_RE = re.compile(r"^\d{1,3}$")
 MONTH_RE = re.compile(r"^(\d{4})-?(\d{1,2})$")
 _DATE_HELP = "expects YYYY-MM-DD (e.g. 2026-12-18)"
 LAST_DAYS_CAP = 90
+LAST_HOURS_CAP = 720  # 30 days of rolling window
 RANGE_SPAN_CAP = 365
 _PERIOD_HELP = (
     "specify at least one time selector: --today | --yesterday | --day YYYY-MM-DD | "
-    "--last-days N | --from D --to D | --last-week | --week YYYY-Www | --month YYYY-MM | --last-month"
+    "--last-days N | --last-hours N | --from D --to D | --last-week | --week YYYY-Www | "
+    "--month YYYY-MM | --last-month"
 )
 
 
 @dataclass(frozen=True)
 class Period:
-    start_local: dt.datetime  # inclusive, aware local midnight of the first day
-    end_local: dt.datetime    # exclusive, aware local midnight after the last day
-    label: str                # output-file part: "2026-12-18", "2026-W50", "2026-11" or "2026-12-01_2026-12-07"
+    start_local: dt.datetime  # inclusive, aware local datetime (midnight for day periods)
+    end_local: dt.datetime    # exclusive, aware local datetime (midnight after the last day, or `now`
+    #                           for --last-hours rolling windows)
+    label: str                # output-file part: "2026-12-18", "2026-W50", "2026-11",
+    #                           "2026-12-01_2026-12-07" or "last-6h" (rolling --last-hours window)
     description: str          # human-readable range for the digest header
     tz_label: str             # display name of the timezone used
+    hour_window: bool = False  # True for a --last-hours rolling window — such periods have no
+    #                           stable date label, so callers bypass the skip-if-exists gate for them
 
     @property
     def start_utc(self) -> dt.datetime:
@@ -231,7 +242,9 @@ def resolve_periods(args, *, now: dt.datetime | None = None) -> list[Period]:
     month → `YYYY-MM`), otherwise an inclusive `first_last` range.
 
     `args` is any object exposing the selector attributes (today/yesterday/day/last_days/
-    range_from/range_to/last_week/week/month/last_month/merged — missing ones read as unset).
+    last_hours/range_from/range_to/last_week/week/month/last_month/merged — missing ones read as
+    unset). `--last-hours N` adds one rolling period `[now - N hours, now)` after the day periods;
+    it is rejected under `--merged` (a rolling window has no contiguous day span).
     `now` is injectable for tests; when omitted, the current time in the system timezone is used.
     """
     if now is None:
@@ -240,14 +253,36 @@ def resolve_periods(args, *, now: dt.datetime | None = None) -> list[Period]:
     else:
         tz = now.tzinfo or local_tz()
 
+    last_hours_v = getattr(args, "last_hours", None)
+    hour_period: Period | None = None
+    if last_hours_v is not None:
+        try:
+            n = int(last_hours_v)
+        except (TypeError, ValueError):
+            raise PeriodError(f"--last-hours expects a whole number of hours, got {last_hours_v!r}") from None
+        if not 1 <= n <= LAST_HOURS_CAP:
+            raise PeriodError(f"--last-hours must be between 1 and {LAST_HOURS_CAP} — got {n}")
+        if getattr(args, "merged", False):
+            raise PeriodError("--last-hours is a rolling window ending at now — it cannot be combined "
+                              "with --merged (which needs one contiguous span of days)")
+        hour_period = Period(
+            start_local=now - dt.timedelta(hours=n),
+            end_local=now,
+            label=f"last-{n}h",
+            description=f"last {n} hour{'s' if n != 1 else ''}: "
+                        f"{now - dt.timedelta(hours=n):%Y-%m-%d %H:%M} – {now:%Y-%m-%d %H:%M}",
+            tz_label=getattr(tz, "key", None) or (now.strftime("%Z") if now else str(tz)),
+            hour_window=True,
+        )
+
     days = _selected_days(args, now.date())
-    if not days:
+    if not days and hour_period is None:
         raise PeriodError(_PERIOD_HELP)
 
     tz_label = getattr(tz, "key", None) or (now.strftime("%Z") if now else str(tz))
 
     if not getattr(args, "merged", False):
-        return [
+        periods = [
             Period(
                 start_local=_midnight(d, tz),
                 end_local=_midnight(d + dt.timedelta(days=1), tz),
@@ -257,6 +292,9 @@ def resolve_periods(args, *, now: dt.datetime | None = None) -> list[Period]:
             )
             for d in days
         ]
+        if hour_period is not None:
+            periods.append(hour_period)
+        return periods
 
     # merged: one period over the whole (contiguous) selection
     for prev, cur in zip(days, days[1:]):

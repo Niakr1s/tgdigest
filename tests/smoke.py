@@ -78,7 +78,7 @@ print("PASS packaging guard: pyproject derives its version from tgdigest.__versi
 
 
 def flags(**over):
-    base = dict(today=False, yesterday=False, day=None, last_days=None, range_from=None,
+    base = dict(today=False, yesterday=False, day=None, last_days=None, last_hours=None, range_from=None,
                 range_to=None, last_week=False, week=None, month=None, last_month=False, merged=False)
     base.update(over)
     return SimpleNamespace(**base)
@@ -241,6 +241,26 @@ p_single_merged = resolve_periods(flags(yesterday=True, merged=True), now=now_we
 assert p_single_merged.label == "2026-12-15" and p_single_merged.description == "Tue 2026-12-15", p_single_merged
 print("PASS --merged: gap rejection, inclusive-range label, single-day no-op shape")
 
+# --last-hours: one rolling [now-N, now) period, combinable with day selectors, never --merged
+p_h = resolve_periods(flags(last_hours=6), now=now_wed)[0]
+assert p_h.label == "last-6h" and p_h.hour_window is True, p_h
+assert p_h.start_local == dt.datetime(2026, 12, 16, 3, 0, tzinfo=MSK) and p_h.end_local == now_wed, p_h
+assert "last 6 hours" in p_h.description and "03:00" in p_h.description and "09:00" in p_h.description, p_h
+combo = resolve_periods(flags(yesterday=True, last_hours=24), now=now_wed)
+assert len(combo) == 2 and combo[0].label == "2026-12-15" and combo[1].label == "last-24h", combo
+for bad_h in (0, 721, "x"):
+    try:
+        resolve_periods(flags(last_hours=bad_h), now=now_wed)
+        raise AssertionError(f"--last-hours {bad_h!r} should be rejected")
+    except PeriodError as exc:
+        assert "--last-hours" in str(exc), exc
+try:
+    resolve_periods(flags(last_hours=6, merged=True), now=now_wed)
+    raise AssertionError("--last-hours with --merged should be rejected")
+except PeriodError as exc:
+    assert "--merged" in str(exc), exc
+print("PASS --last-hours: rolling [now-N, now) window, label/description, combination + cap + --merged rejection")
+
 # ------------------------------------------------------- db range queries ----
 store = Store(settings.paths.db)
 TG = 1001
@@ -313,7 +333,7 @@ def fake_chat(s, system_prompt, user_content):
     return f"Digest body fragment {len(calls)}."
 
 dg._chat = fake_chat
-path = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+_, path = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
 assert path == expected_file and path.is_file()
 assert len(calls) == 1, f"expected exactly 1 LLM call (single-pass), got {len(calls)}"
 content = path.read_text()
@@ -323,7 +343,7 @@ for fragment in ("# testchannel — digest", "Posts in period: 2", "message ids 
     assert fragment in content, f"missing {fragment!r} in digest header/body"
 
 # re-run regenerates (overwrites) the same file — deterministic idempotency
-path2 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+_, path2 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
 assert path2 == expected_file and len(calls) == 2
 dg._chat = real_chat
 print("PASS single-pass digest written + overwrite on re-run")
@@ -341,7 +361,7 @@ def cite_chat(s, system_prompt, user_content):
             "grouped (#3, #4) and invented (#999) refs all pass through verbatim.")
 
 dg._chat = cite_chat
-path3 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
+_, path3 = dg.summarize_channel(settings, store, TG, "testchannel", "Test Channel", period)
 c3 = path3.read_text()
 # the summary body keeps its wording but every #<id> mention becomes an in-file anchor link (rule 9):
 assert "[#1](#1)" in c3, c3                        # paren ref keeps its parens around the link
@@ -368,7 +388,7 @@ store.insert_posts(TG13, [
     (2, "2026-12-15T06:00:00+00:00", ""),  # media-only -> skipped everywhere
 ])
 dg._chat = cite_chat
-p_mix = dg.summarize_channel(settings, store, TG13, "mixchan", "Mixed", period)
+_, p_mix = dg.summarize_channel(settings, store, TG13, "mixchan", "Mixed", period)
 c_mix = p_mix.read_text()
 assert "## Posts (1)" in c_mix and "text survives" in c_mix, c_mix
 assert "skipped 1 without text" in c_mix, c_mix
@@ -379,7 +399,7 @@ TG14 = 1014
 store.add_channel(TG14, None, "No Name")  # username-less: plain-### headings work without any public URL
 store.set_channel_alias(TG14, "nonamechan")   # v0.41: filenames are alias-only — every digest scope needs its token
 store.insert_posts(TG14, [(1, lo, "anon post")])
-p_anon = dg.summarize_channel(settings, store, TG14, None, "No Name", period)
+_, p_anon = dg.summarize_channel(settings, store, TG14, None, "No Name", period)
 c_anon = p_anon.read_text()
 assert p_anon.name == "telegram_nonamechan_2026-12-15.md" and p_anon.parent == settings.paths.out_dir / "2026-12-15", \
         f"{p_anon}: daily digests live in per-period subdirectories of out/"
@@ -402,7 +422,7 @@ def cite_one_chat(s, system_prompt, user_content):
     return "Only one thing happened today (#1)."
 
 dg._chat = cite_one_chat
-p_cx = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
+_, p_cx = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
 c_cx = p_cx.read_text()
 assert "## Posts (2)" in c_cx and "### 1\n\n*2026-12-15 03:00*\n\ncited post text" in c_cx, c_cx
 assert "uncited in-period post" in c_cx and "### 2" in c_cx, "the tail holds every period post, cited or not"
@@ -412,7 +432,7 @@ def no_cite_chat(s, system_prompt, user_content):
     return "Nothing notable today — quiet day."
 
 dg._chat = no_cite_chat
-p_zero = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
+_, p_zero = dg.summarize_channel(settings, store, TGX, "citechan", "Cited Chan", period)
 c_zero = p_zero.read_text()
 assert "Nothing notable today" in c_zero and "## Posts (2)" in c_zero, c_zero
 assert "### 1\n\n*2026-12-15 03:00*\n\ncited post text" in c_zero, "zero-citation run still appends the full tail"
@@ -471,6 +491,32 @@ ru_sys = sys_caps[-1]
 assert "Write the entire digest in Russian," in ru_sys and "majority" not in ru_sys, ru_sys
 dg._chat = real_chat
 print("PASS summarizer language: auto default + explicit translation rule; config parsing (blank/non-string guards)")
+
+# --no-history / write_file=False writer contract (telegram): prompt switches to inline quotes,
+# no ## Posts tail, body not linkified; stdout-only runs name no file and narrate on stderr
+nh_sys: list[str] = []
+def nh_stub(s_, sys_p, user_c):
+    nh_sys.append(sys_p)
+    return "Body citing (#1) and quoting “ein Beitrag auf Deutsch”."
+dg._chat = nh_stub
+_, nh_path = dg.summarize_channel(settings, store, TG_LANG, "langchan", "Lang Channel", period, include_posts=False)
+nh_content = nh_path.read_text()
+assert "Do NOT cite" in nh_sys[-1] and "quote the key" in nh_sys[-1], nh_sys[-1]
+assert "appended below" not in nh_sys[-1] and "Anchor links" not in nh_sys[-1], nh_sys[-1]
+assert "## Posts" not in nh_content and "(#1)" in nh_content and "[#1](#1)" not in nh_content, nh_content
+assert "quoting “ein Beitrag auf Deutsch”." in nh_content
+
+TG_NF = 1026
+store.add_channel(TG_NF, "nofilechan", "No File Chan")
+store.set_channel_alias(TG_NF, "nofilechan")
+store.insert_posts(TG_NF, [(1, lo, "no-file post")])
+nf_result = dg.summarize_channel(settings, store, TG_NF, "nofilechan", "No File Chan", period,
+                                 write_file=False, to_stdout=True)
+assert nf_result is not None and nf_result[1] is None and "# nofilechan — digest" in nf_result[0], nf_result
+assert not (settings.paths.out_dir / "2026-12-15" / "telegram_nofilechan_2026-12-15.md").exists(), \
+    "write_file=False must not create the digest file"
+dg._chat = real_chat
+print("PASS --no-history writer: quote-prompt, no tail, un-linkified body; write_file=False returns text only")
 
 # empty period -> None, no file; textless posts never reach the LLM
 empty_period = Period(
@@ -1018,6 +1064,63 @@ try:
     assert rc == 0 and fetch_calls[-1] == ["multichan"], f"-f merged run must catch up: {fetch_calls}"
     assert "CLI digest body (merged forced)." in fm.read_text(), "-f must overwrite the rolling _merged.md"
 
+    # L) --last-hours: rolling window writes under out/last-<N>h/ and bypasses the skip gate —
+    # a re-run regenerates (catch-up + new model output) even though the file already exists
+    store.insert_posts(TG3, [(99, dt.datetime.now(dt.timezone.utc).isoformat(), "just-now post")])
+    cli_mod._fetch_phase = spy_success
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (last-hours)."
+    out_bufL = io.StringIO()
+    with contextlib.redirect_stdout(out_bufL):
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--last-hours", "2", "-c", "@freshchan"])
+    fh = settings.paths.out_dir / "last-2h" / "telegram_freshchan_last-2h.md"
+    assert rc == 0 and fetch_calls[-1] == ["freshchan"] and fh.is_file(), f"hour digest missing:\n{out_bufL.getvalue()!r}"
+    assert "last 2 hours" in out_bufL.getvalue() and "CLI digest body (last-hours)." in fh.read_text()
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (last-hours again)."
+    out_bufL2 = io.StringIO()
+    with contextlib.redirect_stdout(out_bufL2):
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--last-hours", "2", "-c", "@freshchan"])
+    assert rc == 0 and fetch_calls[-1] == ["freshchan"], "--last-hours must bypass the skip gate"
+    assert "CLI digest body (last-hours again)." in fh.read_text(), "hour digest must regenerate on re-run"
+
+    # M) --stdout: full digest text on stdout, narration on stderr, file still written
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (stdout)."
+    out_bufM = io.StringIO(); err_bufM = io.StringIO()
+    with contextlib.redirect_stdout(out_bufM), contextlib.redirect_stderr(err_bufM):
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday",
+                           "-c", "@freshchan", "-f", "--stdout"])
+    out_m, err_m = out_bufM.getvalue(), err_bufM.getvalue()
+    assert rc == 0 and "# freshchan — digest" in out_m and "CLI digest body (stdout)." in out_m \
+        and "## Posts" in out_m, f"stdout must carry the full digest:\n{out_m!r}"
+    assert "Period: Thu" in err_m and "generating digest" in err_m \
+        and "Period: Thu 2026-12-24\n" not in out_m and "generating digest" not in out_m, \
+        f"narration must move to stderr (the digest header's own '- Period:' line stays):\n{out_m!r}\n---\n{err_m!r}"
+    assert "Done: 1 digest(s) written and printed" in err_m, err_m
+    assert "CLI digest body (stdout)." in f3.read_text(), "--stdout must not suppress the file"
+
+    # N) --no-file implies --stdout: digest prints, file untouched (skip gate bypassed — no -f needed)
+    body_before_n = fmix.read_text(); mtime_n = fmix.stat().st_mtime_ns
+    dg._chat = lambda s, sys_p, user_c: "CLI digest body (no-file)."
+    out_bufN = io.StringIO(); err_bufN = io.StringIO()
+    with contextlib.redirect_stdout(out_bufN), contextlib.redirect_stderr(err_bufN):
+        rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday",
+                           "-c", "@skipmix", "--no-file"])
+    assert rc == 0 and "CLI digest body (no-file)." in out_bufN.getvalue(), out_bufN.getvalue()
+    assert "Done: 1 digest(s) printed" in err_bufN.getvalue(), err_bufN.getvalue()
+    assert fmix.read_text() == body_before_n and fmix.stat().st_mtime_ns == mtime_n, \
+        "--no-file must not touch the existing file"
+
+    # O) --no-history: file has no ## Posts tail and the stubbed prompt asks for inline quotes
+    nh_sys_cli: list[str] = []
+    def nh_cli_chat(s_, sys_p, user_c):
+        nh_sys_cli.append(sys_p)
+        return "CLI digest body (no-history)."
+    dg._chat = nh_cli_chat
+    rc = cli_mod.main(["telegram", "summarize", "--config", "config.toml", "--yesterday",
+                       "-c", "@freshchan", "-f", "--no-history"])
+    assert rc == 0 and "Do NOT cite" in nh_sys_cli[-1] and "quote the key" in nh_sys_cli[-1], nh_sys_cli[-1]
+    assert "## Posts" not in f3.read_text() and "CLI digest body (no-history)." in f3.read_text(), \
+        "--no-history file must have no posts tail"
+
 finally:
     cli_mod._fetch_phase = real_fetch_phase
     dg._chat = real_chat3
@@ -1066,7 +1169,7 @@ assert out_buf3.getvalue().count("Removed @removable") == 1, "duplicate specs mu
 # survive as user artifacts (rules 9/12).
 dg_prev_chat = dg._chat
 dg._chat = lambda s, sys_p, user_c: "kept body."
-f5 = dg.summarize_channel(settings, store, TG5, "freshchan2", "Fresh Channel 2", p_yest_real)
+_, f5 = dg.summarize_channel(settings, store, TG5, "freshchan2", "Fresh Channel 2", p_yest_real)
 dg._chat = dg_prev_chat
 assert f5 is not None and f5.is_file(), "fixture digest must exist before removal"
 with contextlib.redirect_stdout(io.StringIO()):
@@ -1463,7 +1566,7 @@ def chat_coll(s_, sys_p, user_c):
 
 
 dg._chat = chat_coll
-p_coll = dg.summarize_channel(settings, store, TG_COLL, "collapsechan", "Collapse Chan", period)
+_, p_coll = dg.summarize_channel(settings, store, TG_COLL, "collapsechan", "Collapse Chan", period)
 dg._chat = prev_chat_coll
 assert p_coll is not None and flat_body in p_coll.read_text(), f"digest tail must collapse too: {p_coll}"
 assert "**Recipe.**\n\n" not in captured_coll[-1], f"prompt must carry collapsed text: {captured_coll[-1]!r}"
@@ -1710,7 +1813,7 @@ try:
         return stub
 
     dg._chat = make_stub("Root (#100) and child (#300).")
-    pa = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
+    _, pa = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
                               thread_id=TA, topic_title="Alpha topic")
     fa = settings.paths.out_dir / period.label / f"telegram_forumgroup_t{TA}_{period.label}.md"
     assert pa == fa and fa.is_file(), f"topic digest must land at {fa}"
@@ -1730,7 +1833,7 @@ try:
     assert "beta reply" in ta_content and "[#100](#100)" in ta_content, "citations linkify into anchors (rule 9)"
 
     dg._chat = make_stub("Gamma (#200).")
-    pb = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
+    _, pb = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period,
                               thread_id=TB, topic_title="Beta topic")
     fb = settings.paths.out_dir / period.label / f"telegram_forumgroup_t{TB}_{period.label}.md"
     assert pb == fb and fb.is_file()
@@ -1745,13 +1848,13 @@ try:
     # zero-citation re-run overwrites the same file — tail is citation-independent, so it stays;
     # uncached title -> "#id"
     dg._chat = make_stub("No refs here.")
-    pb2 = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period, thread_id=TB)
+    _, pb2 = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period, thread_id=TB)
     assert pb2 == fb and "## Posts (1)" in fb.read_text() and "- Topic: #502" in fb.read_text()
 
     # -- whole-channel digest of a forum: prompt grouped by topic stamp (NULL bucket first, then
     # topics ordered by earliest post), NULL-thread posts included & citable; plain channel stays flat
     dg._chat = make_stub("General (#201) plus root (#100).")
-    pw = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period)
+    _, pw = dg.summarize_channel(settings, store, TG_FORUM, "forumgroup", "Forum Group", period)
     fw = settings.paths.out_dir / period.label / f"telegram_forumgroup_{period.label}.md"
     assert pw == fw and fw.is_file()
     cw = caps[-1]
@@ -2253,7 +2356,7 @@ def sender_chat(s, system_prompt, user_content):
 
 real_chat_senders = dg._chat
 dg._chat = sender_chat
-p_sender = dg.summarize_channel(settings, store, SENDER_TG, "sendertest", "Sender Test", period)
+_, p_sender = dg.summarize_channel(settings, store, SENDER_TG, "sendertest", "Sender Test", period)
 assert p_sender is not None
 prompt_txt = cap["content"]
 assert "[#1 | unknown(3199) | 2026-12-15 13:00]" in prompt_txt, f"stamped-but-unresolved sender shows unknown(<id>): {prompt_txt!r}"
@@ -2471,7 +2574,7 @@ try:
 
     cap["content"] = ""
     dg._chat = sender_chat_bcast
-    p_bc = dg.summarize_channel(settings, store, SENDER_TG4, "bcasttest", "Broadcast Test", period)
+    _, p_bc = dg.summarize_channel(settings, store, SENDER_TG4, "bcasttest", "Broadcast Test", period)
     dg._chat = real_chat_senders
     assert "[#50 | bcasttest(3205) |" in cap["content"], cap["content"]
     assert "### 50\n\n*bcasttest(3205) ·" in p_bc.read_text(), "tail shows channel-as-sender too"
@@ -2766,16 +2869,16 @@ print("PASS view via aliases: bare channel + numeric composite scoping; alias sl
 
 # -- digest filename contract: v0.41 — ALIAS ONLY; every topic scope keeps the _t<id> infix ----------
 dg._chat = lambda s, sys_p, user_c: "Body (#10)."
-p_av_t = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period,
+_, p_av_t = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period,
                               thread_id=710, topic_title="Subscriptions")
 assert p_av_t == settings.paths.out_dir / period.label / f"telegram_aliasview_t710_{period.label}.md" and p_av_t.is_file(), p_av_t
-p_av_w = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period)
+_, p_av_w = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period)
 assert p_av_w == settings.paths.out_dir / period.label / f"telegram_aliasview_{period.label}.md" and p_av_w.is_file(), p_av_w
 # topics without enumeration rows keep the numeric-id infix — same contract for every topic now
 store.insert_posts(TG_AV, [(13, "2026-12-15T13:00:00+00:00", "orphan thread post")])
 store.conn.execute("UPDATE posts SET thread_id=999 WHERE channel_tg_id=? AND message_id=13", (TG_AV,))
 store.conn.commit()
-p_av_n = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period, thread_id=999)
+_, p_av_n = dg.summarize_channel(settings, store, TG_AV, "aliasview", "Alias View Forum", period, thread_id=999)
 assert p_av_n == settings.paths.out_dir / period.label / f"telegram_aliasview_t999_{period.label}.md" and p_av_n.is_file(), p_av_n
 # v0.41: the tg<id>/username fallbacks are DEAD — write surfaces refuse rows that carry no token,
 # naming the fix; read-only listings keep showing bare ids honestly (pinned in the subs section below).
@@ -2801,7 +2904,7 @@ TG_FIX = 5123
 store.add_channel(TG_FIX, None, "Fixed Later")
 store.set_channel_alias(TG_FIX, "fixtok")
 store.insert_posts(TG_FIX, [(1, "2026-12-15T12:00:00+00:00", "fixed post")])
-p_fix = dg.summarize_channel(settings, store, TG_FIX, None, "Fixed Later", period)
+_, p_fix = dg.summarize_channel(settings, store, TG_FIX, None, "Fixed Later", period)
 assert p_fix == settings.paths.out_dir / period.label / f"telegram_fixtok_{period.label}.md" and p_fix.is_file(), p_fix
 
 # -- CLI summarize: numeric composite end-to-end + disabled-topic refusal + lenient unknowns ----
@@ -5089,7 +5192,7 @@ board_settings = load_settings("boardcfg.toml")
 
 def board_flags(**over):
     base = {
-        "today": False, "yesterday": False, "day": None, "last_days": None,
+        "today": False, "yesterday": False, "day": None, "last_days": None, "last_hours": None,
         "range_from": None, "range_to": None, "last_week": False, "week": None,
         "month": None, "last_month": False, "merged": False,
     }
@@ -5251,12 +5354,45 @@ try:
     assert rc_s4 == 0 and len(board_stub_calls) == 2 and daily_path.exists() and cli_s4.closed is True
     assert "Done: 1 digest(s) written, 0 error(s)." in out_s4
 
+    # --- --stdout: full digest on stdout, narration on stderr, file still written -------------------
+    cli_s5 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s5
+    rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "-f", "--stdout")
+    assert rc_s5 == 0 and "# s_gnulinux_thread — digest" in out_s5 and "## Posts" in out_s5, out_s5
+    assert "Done:" not in out_s5 and "Done: 1 digest(s) written and printed, 0 error(s)." in err_s5, err_s5
+    assert "generating digest" in err_s5 and "generating digest" not in out_s5
+
+    # --- --no-file implies --stdout: prints, existing file untouched (no -f needed) ----------------
+    before_nf = daily_path.read_text(encoding="utf-8")
+    cli_s6 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s6
+    rc_s6, out_s6, err_s6 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--no-file")
+    assert rc_s6 == 0 and "# s_gnulinux_thread — digest" in out_s6, out_s6
+    assert "Done: 1 digest(s) printed, 0 error(s)." in err_s6, err_s6
+    assert daily_path.read_text(encoding="utf-8") == before_nf, "--no-file must not touch the file"
+
+    # --- --no-history: no ## Posts tail; prompt asks for inline quotes instead of citations ---------
+    cli_s7 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s7
+    rc_s7, out_s7, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "-f", "--no-history")
+    assert rc_s7 == 0 and "Do NOT cite" in board_stub_calls[-1][0] and "quote the key" in board_stub_calls[-1][0]
+    assert "## Posts" not in daily_path.read_text(encoding="utf-8")
+
+    # --- --last-hours (board): rolling window writes under out/last-<N>h/ -------------------------
+    cli_s8 = SeriesClient()
+    bmod.create_board_client = lambda: cli_s8
+    hour_path = dg.board_output_path(board_settings, "s_gnulinux_thread",
+                                     resolve_periods(board_flags(last_hours=720))[0])
+    rc_s8, out_s8, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--last-hours", "720")
+    assert rc_s8 == 0 and hour_path.name == "board_2ch_s_gnulinux_thread_last-720h.md" and hour_path.is_file(), out_s8
+    assert "last 720 hours" in out_s8, out_s8
+
     # --- unknown spec never auto-subscribes: ERROR + exit 1; the known scope's file exists → gate skips it ----
     factory_touches: list[int] = []
     bmod.create_board_client = lambda: factory_touches.append(1)
     rc_s5, out_s5, err_s5 = run_board("board", "summarize", "-m", "s_gnulinux_thread", "-m", "ghost", "--day", "2026-12-15")
     assert rc_s5 == 1 and factory_touches == [], f"unknown spec: zero network work anywhere in the run (rc={rc_s5}, touches={factory_touches})"
-    assert len(board_stub_calls) == 2
+    assert len(board_stub_calls) == 6
     assert any("not a stored board subscription — skipping" in l for l in err_s5.splitlines())
     assert "Done: 0 digest(s) written, 1 skipped (digest exists), 1 error(s)." in out_s5
 
@@ -5269,7 +5405,7 @@ try:
     assert rc_s6 == 1 and boom_client.closed is True            # lifecycle closes even when the pass fails
     assert any("ERROR syncing s/GNULinux thread (s_gnulinux_thread)" in l for l in err_s6.splitlines())
     assert any("needs a board sync before summarizing but it failed" in l for l in err_s6.splitlines())
-    assert len(board_stub_calls) == 2, "failed sync: no LLM call"
+    assert len(board_stub_calls) == 6, "failed sync: no LLM call"
     assert not daily_path.exists() and "Done: 0 digest(s) written, 1 error(s)." in out_s6
 
     # --- multi-day selection: ONE catch-up for the whole window, only the missing day digested ------
@@ -5287,8 +5423,8 @@ try:
     assert len(sync_lines) == 1, f"exactly one catch-up narration line for the whole selection: {sync_lines}"
     day_before_path = dg.board_output_path(board_settings, "s_gnulinux_thread", resolve_periods(board_flags(day="2026-12-14"))[0])
     assert day_before_path.exists() and f"[s_gnulinux_thread] {daily_path} exists — skipping" in out_m
-    assert len(board_stub_calls) == 3, "only the missing day gets a digest pass"
-    sys_p7, user_p7 = board_stub_calls[2]
+    assert len(board_stub_calls) == 7, "only the missing day gets a digest pass"
+    sys_p7, user_p7 = board_stub_calls[6]
     assert "--- #7 ---" in user_p7 and "[#107 | 2026-12-14 23:59]" in user_p7 and "post one body" not in user_p7   # grouped shape + window boundaries hold (half-open)
     day_before_content = day_before_path.read_text(encoding="utf-8")
     assert "day-before body" in day_before_content and "- Posts in period: 1 (post ids 107–107)" in day_before_content
@@ -5306,12 +5442,12 @@ try:
     merged_content = merged_path.read_text(encoding="utf-8")
     assert f"- Period: {day_pe.description}" in merged_content, "merged header states which window it covers"
     assert "- Board series:" in merged_content and "## Posts (4)" in merged_content
-    assert len(board_stub_calls) == 4
+    assert len(board_stub_calls) == 8
 
     gate_client2 = SeriesClient()
     bmod.create_board_client = lambda: gate_client2
     rc_mm2, out_mm2, _ = run_board("board", "summarize", "-m", "s_gnulinux_thread", "--day", "2026-12-15", "--merged")
-    assert rc_mm2 == 0 and gate_client2.calls == [] and len(board_stub_calls) == 4
+    assert rc_mm2 == 0 and gate_client2.calls == [] and len(board_stub_calls) == 8
     assert f"[s_gnulinux_thread] {merged_path} exists — skipping (-f to regenerate)" in out_mm2
 
     # --- zero time selectors: clean exit-2 before any network/LLM work (shared selector contract) ----
@@ -5677,6 +5813,19 @@ credentials = "empty_creds.toml"
     assert rcG2 == 0 and len(fetch_calls) == n_f_g and len(sync_calls) == n_s_g, \
         f"rolling artifacts must gate like daily files: {stdout_g2}"
     assert stdout_g2.count("exists — skipping") == 4, stdout_g2
+
+    # G2) --no-file on the global leaf: both providers print their digests to stdout (banners on
+    #     stderr) and no file is written — the flag passes through to both orchestrators
+    outG3, errG3 = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(outG3), contextlib.redirect_stderr(errG3):
+        rcG3 = cli_mod.main(["summarize", "--yesterday", "--no-file", "--config", "globalcfg.toml"])
+    stdout_g3, stderr_g3 = outG3.getvalue(), errG3.getvalue()
+    assert rcG3 == 0, (rcG3, stdout_g3, stderr_g3)
+    for token in ("# gchan — digest", "# dup — digest", "# gsub — digest"):
+        assert token in stdout_g3, f"global --no-file must print every digest: {stdout_g3!r}"
+    assert "Telegram:" in stderr_g3 and "Board subscriptions:" in stderr_g3 and "Telegram:" not in stdout_g3, \
+        f"banners must move to stderr in stdout mode: {stderr_g3!r}"
+    assert "digest(s) printed" in stderr_g3 and "digest(s) printed" not in stdout_g3, stderr_g3
 
     # H) top-level subscriptions: aggregated read-only listing — telegram section FIRST, board second,
     #    under the same phase banners; --all passes through to the BOARD side only. Freeze one extra

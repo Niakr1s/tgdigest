@@ -26,7 +26,7 @@ from .fetch import (
     parse_channel_topic,
 )
 from .manifest import apply_manifest, build_manifest, read_manifest_file, write_manifest_file
-from .periods import LAST_DAYS_CAP, PeriodError, resolve_periods
+from .periods import LAST_DAYS_CAP, LAST_HOURS_CAP, PeriodError, resolve_periods
 
 # v0.41 leaf rename: `sub`/`subs` are the canonical spellings; the old long names keep working as
 # HIDDEN aliases (injected into each subparser action's _name_parser_map by _build_parser — never
@@ -85,6 +85,45 @@ def _add_time_selectors(p: argparse.ArgumentParser) -> None:
     p.add_argument("--week", metavar="YYYY-Www", help="add a specific completed ISO week, year required, e.g. 2026-W50")
     p.add_argument("--month", metavar="YYYY-MM", help="add a specific completed calendar month, e.g. 2026-11")
     p.add_argument("--last-month", action="store_true", help="add the previous calendar month (always complete)")
+    p.add_argument(
+        "--last-hours", type=int, metavar="N",
+        help=f"add one rolling window of the last N hours ending now (1–{LAST_HOURS_CAP}); "
+             "combines with day selectors as an extra period, cannot be used with --merged",
+    )
+
+
+def _add_output_flags(p: argparse.ArgumentParser) -> None:
+    """The shared output surface of every `summarize` leaf (telegram + boards + global).
+
+    `--stdout` prints each digest's full text to stdout (in addition to the file, unless
+    `--no-file`); `--no-file` suppresses the file write and implies `--stdout`; `--no-history`
+    omits the appended `## Posts` section and switches the system prompt to inline quotes."""
+    p.add_argument(
+        "--stdout", action="store_true",
+        help="print each digest's full text to stdout as it is generated (one after another, "
+             "separated by ---); progress narration moves to stderr so stdout stays pipe-clean. "
+             "The file is still written unless --no-file is given",
+    )
+    p.add_argument(
+        "--no-file", action="store_true", dest="no_file",
+        help="do not write digest files — implies --stdout (digests print to stdout only); "
+             "the skip-if-exists gate is bypassed since there is no file to check",
+    )
+    p.add_argument(
+        "--no-history", action="store_true", dest="no_history",
+        help="omit the appended `## Posts` message-history section; the system prompt then asks "
+             "the model to quote key source posts inline instead of citing ids/links",
+    )
+
+
+def _summarize_output_flags(args: argparse.Namespace) -> tuple[bool, bool, bool]:
+    """Resolved `(stdout_mode, write_file, include_posts)` for a summarize run.
+
+    `--no-file` implies `--stdout` (a digest with nowhere to go would be discarded); when
+    `stdout_mode` is set, orchestration narration goes to stderr so stdout carries digest text
+    only. Missing attributes (unit-test namespaces) read as the defaults."""
+    no_file = bool(getattr(args, "no_file", False))
+    return bool(getattr(args, "stdout", False) or no_file), not no_file, not bool(getattr(args, "no_history", False))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -152,6 +191,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="regenerate digests even when the output file already exists "
              "(default: scopes whose digest file is present are skipped)",
     )
+    _add_output_flags(gsum)
 
     gsub = sub.add_parser(
         "subs",
@@ -270,6 +310,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="regenerate digests even when the output file already exists "
              "(default: targets whose digest file is present are skipped)",
     )
+    _add_output_flags(summarize)
 
     tsub = tg_sub.add_parser(
         "subs",
@@ -425,6 +466,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="regenerate digests even when the output file already exists "
              "(default: subscriptions whose digest file is present are skipped)",
     )
+    _add_output_flags(bsum)
     bsum.add_argument(
         "-m", "--multi", action="append", dest="multis", metavar="SERIES-ALIAS",
         help="thread-series target — a stored SERIES alias (see `board subs`) — repeatable. "
@@ -525,15 +567,25 @@ def _fmt_ts(value: str | None) -> str:
     return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def _print_period_opener(periods) -> None:
-    """The shared Period/Periods opener line for summarize runs (telegram + boards)."""
+def _print_period_opener(periods, *, to_stderr: bool = False) -> None:
+    """The shared Period/Periods opener line for summarize runs (telegram + boards).
+
+    Narration goes to stderr when `to_stderr` (the --stdout mode), so stdout carries digest
+    text only. Selections containing a --last-hours rolling window say so instead of
+    claiming every period is a day."""
     if len(periods) == 1:
-        print(f"Period: {periods[0].description}", flush=True)
+        print(f"Period: {periods[0].description}", file=sys.stderr if to_stderr else None, flush=True)
+    elif any(getattr(p, "hour_window", False) for p in periods):
+        print(
+            f"Periods: {len(periods)} selected (incl. a rolling --last-hours window): "
+            f"{periods[0].label} – {periods[-1].label}",
+            file=sys.stderr if to_stderr else None, flush=True,
+        )
     else:
         print(
             f"Periods: {len(periods)} selected day(s): "
             f"{periods[0].label} – {periods[-1].label}",
-            flush=True,
+            file=sys.stderr if to_stderr else None, flush=True,
         )
 
 
@@ -1419,7 +1471,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     periods = resolve_periods(args)
     merged = bool(getattr(args, "merged", False))
-    _print_period_opener(periods)
+    stdout_mode, write_file, include_posts = _summarize_output_flags(args)
+    _print_period_opener(periods, to_stderr=stdout_mode)
     force = bool(getattr(args, "force", False))
     # split specs into (channel part, topic slot | None); garbage specs raise ConfigError → exit 2.
     # The slot is a NUMERIC topic id (int) or None for whole-channel runs since v0.40.
@@ -1449,7 +1502,10 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         # v0.41: only ALIASED scopes can ever have a digest file to skip — an unnameable legacy row
         # (no stored token) always needs work and surfaces the refusal in the digest loop itself,
         # per-target with rule 10's leniency (never here, or one bad row would sink the whole run).
-        if not always and not force and store.channel_alias(tg_id):
+        # --last-hours rolling windows and --no-file runs bypass the gate: a rolling window has no
+        # stable date label, and there is no file to check when nothing is written.
+        if not always and write_file and not force and store.channel_alias(tg_id) \
+                and not any(getattr(pe, "hour_window", False) for pe in periods):
             if all(
                 output_path(settings, store, tg_id, row["username"], tid, pe, merged=merged).exists()
                 for pe in periods
@@ -1486,7 +1542,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         for r in by_id.values():
             if int(r["disabled"]):
                 filtered += 1
-                print(f"[{_tg_token(r)}] FILTERED — catching up; digest skipped", flush=True)
+                print(f"[{_tg_token(r)}] FILTERED — catching up; digest skipped",
+                      file=sys.stderr if stdout_mode else None, flush=True)
                 queue_channel(r, None, always=True)
             else:
                 queue_channel(r, None)
@@ -1504,7 +1561,8 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
 
     refreshed: set[tuple[int, int | None]] = set()  # successful (tg_id, anchor) pairs — task-granular
     if to_fetch:
-        print(f"Catching up {len(to_fetch)} target(s) from Telegram before summarizing ...", flush=True)
+        print(f"Catching up {len(to_fetch)} target(s) from Telegram before summarizing ...",
+              file=sys.stderr if stdout_mode else None, flush=True)
         try:
             results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
             for res in results:
@@ -1551,6 +1609,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         for row in by_id2.values():
             add_target((int(row["tg_id"]), None), row)
 
+    printed = 0  # digests already emitted to stdout (separates successive --stdout digests with ---)
     for period in periods:  # chronological; split mode yields one period per selected day
         for tg_id, tid, row in targets:
             # v0.55: a default-path FILTERED scope never digests — its one report already went out at
@@ -1563,11 +1622,14 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
             # a default run never overwrites anything without -f, and the rolling `_merged.md` name
             # gates exactly like a period-dated one. Only ALIASED scopes gate at all (v0.41: an
             # unnameable legacy row falls through to the digest loop, which refuses it per-target).
-            if not filtered_scope and not force and store.channel_alias(tg_id):
+            # --last-hours windows and --no-file runs bypass it (no stable file to check).
+            if not filtered_scope and write_file and not force and store.channel_alias(tg_id) \
+                    and not getattr(period, "hour_window", False):
                 existing = output_path(settings, store, tg_id, row["username"], tid, period, merged=merged)
                 if existing.exists():
                     skipped += 1
-                    print(f"[{_tg_token(row)}] {existing} exists — skipping (-f to regenerate)", flush=True)
+                    print(f"[{_tg_token(row)}] {existing} exists — skipping (-f to regenerate)",
+                          file=sys.stderr if stdout_mode else None, flush=True)
                     continue
             if tg_id in needs and (tg_id, None) not in refreshed and (tg_id, tid) not in refreshed:
                 failures += 1
@@ -1582,23 +1644,30 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
                 continue   # caught up but never digested on the default path (v0.55)
             try:
                 topic_title = store.topic_title(tg_id, tid) if tid is not None else None
-                path = summarize_channel(
+                result = summarize_channel(
                     settings, store, tg_id, row["username"], row["title"], period,
                     thread_id=tid, topic_title=topic_title, merged=merged,
+                    include_posts=include_posts, write_file=write_file, to_stdout=stdout_mode,
                 )
-                if path:
+                if result:
                     digested += 1
+                    if stdout_mode:
+                        if printed:
+                            print("---", flush=True)
+                        sys.stdout.write(result[0])
+                        printed += 1
             except Exception as exc:  # noqa: BLE001 — keep going with other targets
                 failures += 1
                 spec_disp = _tg_token(row) + (f"/{tid}" if tid is not None else "")
                 print(f"ERROR digesting {spec_disp}: {exc}", file=sys.stderr)
 
-    done = f"Done: {digested} digest(s) written"
+    done = f"Done: {digested} digest(s) " + ("printed" if not write_file else
+                                            ("written and printed" if stdout_mode else "written"))
     if skipped:
         done += f", {skipped} skipped (digest exists)"
     if filtered:
         done += f", {filtered} filtered"
-    print(done + f", {failures} error(s).")
+    print(done + f", {failures} error(s).", file=sys.stderr if stdout_mode else None)
     return 1 if failures else 0
 
 
@@ -2235,7 +2304,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     periods = resolve_periods(args)
     merged = bool(getattr(args, "merged", False))
-    _print_period_opener(periods)
+    stdout_mode, write_file, include_posts = _summarize_output_flags(args)
+    _print_period_opener(periods, to_stderr=stdout_mode)
     force = bool(getattr(args, "force", False))
 
     # Resolve ALL targets first (garbage/wrong-kind syntax raises ConfigError → exit 2 before any work);
@@ -2280,7 +2350,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
         for r in store.list_board_channels():
             if int(r["disabled"]):
                 filtered += 1
-                print(f"[{r['alias']}] FILTERED — catching up; digest skipped", flush=True)
+                print(f"[{r['alias']}] FILTERED — catching up; digest skipped",
+                      file=sys.stderr if stdout_mode else None, flush=True)
             candidates.append(r)
 
     # Skip gate: a subscription is caught up only while SOME selected period still lacks its digest
@@ -2291,7 +2362,10 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
     to_sync = []
     for row in candidates:
         ungated = default_path and int(row["disabled"])
-        if not ungated and not force and all(
+        # --last-hours windows and --no-file runs bypass the gate (no stable file to check).
+        if not ungated and write_file and not force \
+                and not any(getattr(pe, "hour_window", False) for pe in periods) \
+                and all(
             board_output_path(settings, str(row["alias"]), pe, merged=merged).exists() for pe in periods
         ):
             continue  # every selected day already digested — nothing to sync or regenerate
@@ -2299,7 +2373,8 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     synced_ids: set[int] = set()
     if to_sync:
-        print(f"Catching up {len(to_sync)} subscription(s) from the board before summarizing ...", flush=True)
+        print(f"Catching up {len(to_sync)} subscription(s) from the board before summarizing ...",
+              file=sys.stderr if stdout_mode else None, flush=True)
         try:
             synced_ids = asyncio.run(_board_sync_phase(store, to_sync))
         except Exception as exc:  # noqa: BLE001 — e.g. missing api2ch / mirror down; skip unrefreshable ones
@@ -2312,6 +2387,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
 
     digested = 0
     skipped = 0
+    printed = 0  # digests already emitted to stdout (separates successive --stdout digests with ---)
     for period in periods:  # chronological; split mode yields one period per selected day
         for row in candidates:
             cid = int(row["id"])
@@ -2323,9 +2399,11 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
             # can never happen. Explicit -m/-s targets bypass everything here, as always.
             filtered_scope = default_path and int(row["disabled"])
             existing = board_output_path(settings, alias, period, merged=merged)
-            if not filtered_scope and not force and existing.exists():
+            if not filtered_scope and write_file and not force \
+                    and not getattr(period, "hour_window", False) and existing.exists():
                 skipped += 1
-                print(f"[{alias}] {existing} exists — skipping (-f to regenerate)", flush=True)
+                print(f"[{alias}] {existing} exists — skipping (-f to regenerate)",
+                      file=sys.stderr if stdout_mode else None, flush=True)
                 continue
             if cid in sync_queued and cid not in synced_ids:
                 failures += 1
@@ -2338,19 +2416,28 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
             if filtered_scope:
                 continue   # caught up but never digested on the default path (v0.55)
             try:
-                path = summarize_board(settings, store, row, period, merged=merged)
-                if path:
+                result = summarize_board(
+                    settings, store, row, period, merged=merged,
+                    include_posts=include_posts, write_file=write_file, to_stdout=stdout_mode,
+                )
+                if result:
                     digested += 1
+                    if stdout_mode:
+                        if printed:
+                            print("---", flush=True)
+                        sys.stdout.write(result[0])
+                        printed += 1
             except Exception as exc:  # noqa: BLE001 — keep going with other targets
                 failures += 1
                 print(f"ERROR digesting {alias}: {exc}", file=sys.stderr)
 
-    done = f"Done: {digested} digest(s) written"
+    done = f"Done: {digested} digest(s) " + ("printed" if not write_file else
+                                            ("written and printed" if stdout_mode else "written"))
     if skipped:
         done += f", {skipped} skipped (digest exists)"
     if filtered:
         done += f", {filtered} filtered"
-    print(done + f", {failures} error(s).")
+    print(done + f", {failures} error(s).", file=sys.stderr if stdout_mode else None)
     return 1 if failures else 0
 
 
@@ -2439,11 +2526,13 @@ def _global_summarize(settings: Settings, args: argparse.Namespace) -> int:
     either surface, so a zero-selector or incomplete week/month is a clean exit-2 PeriodError before
     any work (whichever orchestrator resolves first raises — both would). Exit 1 if either provider
     had failures."""
+    stdout_mode, _write_file, _include_posts = _summarize_output_flags(args)
+    narr = sys.stderr if stdout_mode else None
     with Store(settings.paths.db) as store:
-        print("Telegram:", flush=True)
+        print("Telegram:", file=narr, flush=True)
         rc_tg = _run_summarize(settings, store, args)
-        print()  # breathing room between the two providers' output on one screenful
-        print("Board subscriptions:", flush=True)
+        print(file=narr)  # breathing room between the two providers' output on one screenful
+        print("Board subscriptions:", file=narr, flush=True)
         rc_bd = _run_board_summarize(settings, store, args)
     return 1 if (rc_tg or rc_bd) else 0
 

@@ -110,15 +110,52 @@ def _language_rule(language: str, subject: str = "channel's") -> str:
             "bullets included; proper nouns may stay original where no established translation exists.")
 
 
-def _summarize_system_prompt(language: str) -> str:
+def _no_history_variant(base: str, *, id_word: str) -> str:
+    """The --no-history form of a summarizer prompt: no posts section will be appended, so
+    citations pointing at it would dangle — the model must quote key source evidence inline
+    (verbatim, in quotation marks) instead of citing ids or links. Derived from the with-posts
+    base by swapping the three bullets that promise an appended section; a missing pattern means
+    the base prompt drifted and the swap would silently leave a stale promise in place."""
+    citation_old = (
+        f"- Reference {id_word} ids sparingly in parentheses like (#123) so readers can locate\n"
+        "  a post later; cite plain ids only — never write URLs yourself. Anchor links are\n"
+        "  added to your citations programmatically afterwards, and every cited id has its\n"
+        "  own `### <id>` heading in the posts section appended after your digest."
+    )
+    citation_new = (
+        f"- Do NOT cite {id_word} ids with (#123) or write links — no posts section will be\n"
+        "  appended after your digest, so citations would point nowhere. Instead quote the key\n"
+        "  words of the source post inline, verbatim and in quotation marks, inside the bullet\n"
+        "  that covers it, so the reader sees the evidence itself. Quote only what matters;\n"
+        "  paraphrase the rest."
+    )
+    pairs = [
+        ("the full posts are appended below anyway.",
+         "no posts section is appended, so quote the key evidence inline instead (see below)."),
+        (citation_old, citation_new),
+        ("- Never include a list of the posts: every post of the period is appended\n"
+         "  programmatically after your digest anyway.",
+         "- Never include a list of the posts: no posts section is appended."),
+    ]
+    text = base
+    for old, new in pairs:
+        if old not in text:
+            raise RuntimeError(f"no-history prompt template drifted — expected bullet not found: {old[:60]!r}")
+        text = text.replace(old, new)
+    return text
+
+
+def _summarize_system_prompt(language: str, *, include_posts: bool = True) -> str:
     """The Telegram summarizer system prompt with its final rule pinned to the output language."""
-    return SUMMARIZE_SYSTEM_PROMPT + "\n" + _language_rule(language)
+    base = SUMMARIZE_SYSTEM_PROMPT if include_posts else _no_history_variant(SUMMARIZE_SYSTEM_PROMPT, id_word="message")
+    return base + "\n" + _language_rule(language)
 
 
-def _board_summarize_system_prompt(language: str) -> str:
+def _board_summarize_system_prompt(language: str, *, include_posts: bool = True) -> str:
     """The board (2ch thread series) variant — same writing/substance/citation rules, no-author
     data shape instead of channel authors and forum topics."""
-    return BOARD_SUMMARIZE_SYSTEM_PROMPT + "\n" + _language_rule(language, subject="thread series'")
+    base = BOARD_SUMMARIZE_SYSTEM_PROMPT if include_posts else _no_history_variant(BOARD_SUMMARIZE_SYSTEM_PROMPT, id_word="message")
+    return base + "\n" + _language_rule(language, subject="thread series'")
 
 
 class DigestError(Exception):
@@ -467,8 +504,17 @@ def summarize_channel(
     thread_id: int | None = None,
     topic_title: str | None = None,
     merged: bool = False,
-) -> Path | None:
-    """Write a Markdown digest of one channel's posts within `period`.
+    include_posts: bool = True,
+    write_file: bool = True,
+    to_stdout: bool = False,
+) -> tuple[str, Path | None] | None:
+    """Build a Markdown digest of one channel's posts within `period` (and write it to a file
+    unless `write_file=False`).
+
+    Returns `(text, path)` — the rendered digest text and the written file path (`None` when
+    `write_file=False`, e.g. stdout-only runs), or `None` on an empty period. The caller prints
+    `text` when the CLI's `--stdout` mode is in effect; with `write_file=False` the alias-only
+    filename contract does not apply (no file is named), so tokenless legacy rows digest fine.
 
     When `thread_id` is set the digest covers only that forum topic's posts (NULL-thread
     "general" posts stay out); its file carries the channel-anchored `_t<topic_id>` infix so two
@@ -486,17 +532,21 @@ def summarize_channel(
     surfaces only) — a period whose posts are all inside disabled topics prints an honest note and
     writes nothing; topic-scoped runs include whatever is targeted regardless of state.
 
-    The file always ends with a `## Posts (<N>)` section: every text post of the period rendered
+    By default the digest ends with a `## Posts (<N>)` section: every text post of the period rendered
     in `view -M` shape (same shared renderer, same topic grouping), each under its own `### <id>`
-    heading. Nothing is linkified programmatically — citations stay bare and re-runs are fully
-    deterministic: contents depend only on period + DB state, never on which ids the model cited.
+    heading. `include_posts=False` (--no-history) omits that section and switches the system prompt
+    to inline verbatim quotes instead of id citations, and the body is not linkified (anchors would
+    point at a tail that no longer exists).
 
     `merged=True` (the `--merged` CLI mode) writes under the fixed rolling name
     `telegram_<scope>_merged.md` instead of a period label: one artifact per scope with no date in its
     name, governed by the same skip-if-exists/`-f` contract as daily files. Which window it
-    covers is stated in its `- Period:` header line. Returns the written path (None on an empty
-    period) either way.
+    covers is stated in its `- Period:` header line.
     """
+    def note(msg: str) -> None:
+        # Narration goes to stderr in --stdout mode so stdout carries digest text only.
+        print(msg, file=sys.stderr if to_stdout else None, flush=True)
+
     # v0.49 ALIAS-LED flip: every label surface of a telegram digest leads with the stored TOKEN —
     # the same chain cli._tg_token uses (alias > @username > bare numeric id), mirroring board
     # digests' alias-led stdout/H1/prompt contract and the handle-first display rule. Titles no longer
@@ -519,23 +569,24 @@ def summarize_channel(
             rows = kept_rows
     if not rows:
         if excluded:
-            print(f"[{scope_label}] {excluded} post(s) in period, all inside disabled topic(s) — "
-                  f"enable them (`tgdigest telegram subs -e -c <spec>`) to digest them")
+            note(f"[{scope_label}] {excluded} post(s) in period, all inside disabled topic(s) — "
+                 f"enable them (`tgdigest telegram subs -e -c <spec>`) to digest them")
         else:
-            print(f"[{scope_label}] no posts in period ({period.description})")
+            note(f"[{scope_label}] no posts in period ({period.description})")
         return None
 
     rows_with_text = [r for r in rows if (r["text"] or "").strip()]
     skipped_empty = len(rows) - len(rows_with_text)
     if not rows_with_text:
-        print(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize")
+        note(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
-    # Resolve the target path HERE rather than at write time: since v0.41 filenames are alias-only,
-    # so a tokenless scope is refused before any LLM call can burn model tokens on output that could
-    # never be written. The shared helper keeps this writer and the CLI's skip gate in agreement on
-    # names (daily digests under out/<period.label>/, --merged scopes at its root).
-    path = output_path(settings, store, tg_id, username, thread_id, period, merged=merged)
+    # Resolve the target path HERE rather than at write time (when a file is written): since v0.41
+    # filenames are alias-only, so a tokenless scope is refused before any LLM call can burn model
+    # tokens on output that could never be written. The shared helper keeps this writer and the CLI's
+    # skip gate in agreement on names (daily digests under out/<period.label>/, --merged scopes at its
+    # root). Stdout-only runs name no file, so no alias is needed there.
+    path = output_path(settings, store, tg_id, username, thread_id, period, merged=merged) if write_file else None
 
     # Resolve author identities once per run (pure-DB cache lookups; no network here). Unresolved
     # senders simply render unknown(<id>) in prompt lines and tail entries. Posts authored by
@@ -559,21 +610,23 @@ def summarize_channel(
             n_topics = len({int(_row_thread_id(r)) for r in rows_with_text if _row_thread_id(r) is not None})
 
     # Progress line before the (slow) model call — without it a run looks silent exactly while
-    # the LLM is working. stdout info; errors keep going to stderr (rule 10).
-    print(f"[{scope_label}] {len(rows_with_text)} text post(s) — generating digest ...", flush=True)
+    # the LLM is working. Narration (stderr in --stdout mode); errors keep going to stderr (rule 10).
+    note(f"[{scope_label}] {len(rows_with_text)} text post(s) — generating digest ...")
 
     body = _chat(
         settings,
-        _summarize_system_prompt(settings.digest.language),
+        _summarize_system_prompt(settings.digest.language, include_posts=include_posts),
         _posts_user_content(scope_label, rows_with_text, settings.digest.per_post_char_limit, senders, sections),
     )
-    # summary body passes through as the model wrote it — except mention linkification: bare
-    # `#<id>` citations become clickable in-file anchors (`_md_links`, rule 9). Every in-period
-    # text post has a `### <id>` heading in the appended posts section below for readers to jump
-    # to; invented/out-of-period refs turn into inert links rather than staying bare. No URLs and
-    # no external links are ever generated, and the transform is deterministic — tails stay
-    # citation-independent (see rule 9).
-    body = _md_links(body)
+    if include_posts:
+        # Summary body passes through as the model wrote it — except mention linkification: bare
+        # `#<id>` citations become clickable in-file anchors (`_md_links`, rule 9). Every in-period
+        # text post has a `### <id>` heading in the appended posts section below for readers to jump
+        # to; invented/out-of-period refs turn into inert links rather than staying bare. No URLs
+        # and no external links are ever generated, and the transform is deterministic — tails stay
+        # citation-independent (see rule 9). Without the posts section anchors would dangle, so
+        # --no-history bodies stay verbatim.
+        body = _md_links(body)
 
     # -- write output file ------------------------------------------------------
     # Generation stamp renders in system-local time: the database stores UTC only, every
@@ -600,20 +653,24 @@ def summarize_channel(
         + f"\n- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
-    # The digest always ends with the full posts section for this period — the same markdown
-    # rendering `view -M` prints (topic-grouped on forum-shaped whole-channel runs), so citations
-    # resolve against it and re-runs are deterministic: file contents depend only on the period
-    # and DB state, never on which ids the model happened to cite.
-    posts_section = f"## Posts ({len(rows_with_text)})\n\n" + posts_markdown(rows_with_text, senders, sections)
-    text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
-    # File naming follows the alias contract (rule 9) — `path` was resolved up front (before the LLM
-    # call) via the shared helper, so the CLI's skip-if-exists gate and this writer can never disagree
-    # on the target name.
-    path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
-    path.write_text(text, encoding="utf-8")
-
-    print(f"[{scope_label}] digest written to {path}")
-    return path
+    if include_posts:
+        # The digest ends with the full posts section for this period — the same markdown
+        # rendering `view -M` prints (topic-grouped on forum-shaped whole-channel runs), so
+        # citations resolve against it and re-runs are deterministic: contents depend only on the
+        # period and DB state, never on which ids the model happened to cite.
+        posts_section = f"## Posts ({len(rows_with_text)})\n\n" + posts_markdown(rows_with_text, senders, sections)
+        text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
+    else:
+        text = header + body.rstrip() + "\n"
+    if write_file:
+        # File naming follows the alias contract (rule 9) — `path` was resolved up front (before the
+        # LLM call) via the shared helper, so the CLI's skip-if-exists gate and this writer can never
+        # disagree on the target name.
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
+        path.write_text(text, encoding="utf-8")
+        note(f"[{scope_label}] digest written to {path}")
+    return text, path
 
 
 # --- board provider: 2ch thread-series digests -------------------------------------------------------
@@ -704,16 +761,21 @@ def board_output_path(
 
 
 def summarize_board(
-    settings: Settings, store: Store, row, period: Period, *, merged: bool = False
-) -> Path | None:
-    """Write a Markdown digest of one board subscription's posts within `period`.
+    settings: Settings, store: Store, row, period: Period, *, merged: bool = False,
+    include_posts: bool = True, write_file: bool = True, to_stdout: bool = False,
+) -> tuple[str, Path | None] | None:
+    """Build a Markdown digest of one board subscription's posts within `period` (and write it
+    to a file unless `write_file=False`). Returns `(text, path)` — rendered text and the written
+    file path (`None` when `write_file=False`), or `None` when nothing could be digested.
 
     Board sibling of `summarize_channel`, same contracts: header stats (post-id range from the
     board-wide post nums, file-only posts counted-but-not-prompted per rule 7), summary body passed
     through verbatim except citation linkification (`_md_links` — anchors point at each cited post's
     own `### <id>` heading in the appended tail; no external URLs are ever generated), and the
-    always-appended `## Posts (<N>)` section rendered by the shared `posts_markdown` — rows shaped
-    via `board_post_rows`, so entries carry bare headings + italic timestamps with NO author segment.
+    `## Posts (<N>)` section rendered by the shared `posts_markdown` — rows shaped via
+    `board_post_rows`, so entries carry bare headings + italic timestamps with NO author segment.
+    `include_posts=False` (--no-history) omits the tail, switches the prompt to inline verbatim
+    quotes, and leaves the body un-linkified (anchors would dangle).
 
     Presentation is thread-grouped like `board view`: posts split into per-thread sections ordered
     by OP-post datetime (the board_threads registry, never the thread number), both in the prompt
@@ -725,11 +787,15 @@ def summarize_board(
 
     The model prompt is the board system prompt (`_board_summarize_system_prompt`) with the same
     `[digest].language` directive as Telegram; progress lines match the Telegram shape so both
-    namespaces narrate identically. Returns the written path (None when nothing could be digested)."""
+    namespaces narrate identically."""
+    def note(msg: str) -> None:
+        # Narration goes to stderr in --stdout mode so stdout carries digest text only.
+        print(msg, file=sys.stderr if to_stdout else None, flush=True)
+
     alias = str(row["alias"])
     rows = store.board_posts_in_range(int(row["id"]), period.start_utc.isoformat(), period.end_utc.isoformat())
     if not rows:
-        print(f"[{alias}] no posts in period ({period.description})")
+        note(f"[{alias}] no posts in period ({period.description})")
         return None
 
     # v0.51 read-time exclusion (SERIES only): filtered threads' posts stay stored but drop out of
@@ -743,32 +809,33 @@ def summarize_board(
             rows = visible_rows
 
     if not rows:
-        print(f"[{alias}] all {hidden} post(s) in period sit in filtered thread(s) — nothing to summarize")
+        note(f"[{alias}] all {hidden} post(s) in period sit in filtered thread(s) — nothing to summarize")
         return None
 
     kept = [r for r in rows if (r["text"] or "").strip()]  # file-only posts count in the header, never reach the prompt (rule 7)
     skipped_empty = len(rows) - len(kept)
     if not kept:
-        print(f"[{alias}] {len(rows)} post(s) in period, none with text — nothing to summarize")
+        note(f"[{alias}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
     shaped = board_post_rows(kept)
     meta = {int(t["thread_num"]): (str(t["subject"] or ""), str(t["created_ts"] or "")) for t in store.list_board_threads(int(row["id"]))}
     sections = board_sections(shaped, meta)  # OP-datetime order — the same structure view prints and subscriptions lists by
     hidden_note = f" ({hidden} post(s) hidden in filtered thread(s))" if hidden else ""
-    print(f"[{alias}] {len(kept)} text post(s) — generating digest ...{hidden_note}", flush=True)
+    note(f"[{alias}] {len(kept)} text post(s) — generating digest ...{hidden_note}")
 
     body = _chat(
         settings,
-        _board_summarize_system_prompt(settings.digest.language),
+        _board_summarize_system_prompt(settings.digest.language, include_posts=include_posts),
         _board_posts_user_content(alias, shaped, settings.digest.per_post_char_limit, sections),
     )
-    # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file
-    # anchors; invented/out-of-period refs stay inert rather than bare. Deterministic — tails never
-    # depend on which ids the model cited. Board-specific: 2ch's `>>` reply form is deliberately NOT
-    # wrapped here — wrapping applies to markdown surfaces only (view -M + the posts tail below), so
-    # a quoted ref in the summary body stays verbatim.
-    body = _md_links(body)
+    if include_posts:
+        # Same linkification contract as Telegram digests (rule 9): bare `#<id>` refs become in-file
+        # anchors; invented/out-of-period refs stay inert rather than bare. Deterministic — tails never
+        # depend on which ids the model cited. Board-specific: 2ch's `>>` reply form is deliberately NOT
+        # wrapped here — wrapping applies to markdown surfaces only (view -M + the posts tail below), so
+        # a quoted ref in the summary body stays verbatim. --no-history leaves the body verbatim.
+        body = _md_links(body)
 
     run_now = dt.datetime.now().astimezone()  # system-local stamp, like every other timestamp surface
     threads_in_period = len({int(r["thread_num"]) for r in rows})  # header stats count everything stored — file-only activity included
@@ -793,12 +860,16 @@ def summarize_board(
         + f"- Period: {period.description} · times shown in {period.tz_label}\n"
         f"- Generated: {run_now:%Y-%m-%d %H:%M} · model `{settings.llm.model}`\n\n---\n\n"
     )
-    posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped, sections=sections, section_heading="", linkify=_board_md_links)
-    text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
+    if include_posts:
+        posts_section = f"## Posts ({len(kept)})\n\n" + posts_markdown(shaped, sections=sections, section_heading="", linkify=_board_md_links)
+        text = header + body.rstrip() + "\n\n---\n\n" + posts_section + "\n"
+    else:
+        text = header + body.rstrip() + "\n"
 
-    path = board_output_path(settings, alias, period, merged=merged)  # source defaults to '2ch'; rows carry their own once a second imageboard lands (AGENTS design note)
-    path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
-    path.write_text(text, encoding="utf-8")
-
-    print(f"[{alias}] digest written to {path}")
-    return path
+    path = None
+    if write_file:
+        path = board_output_path(settings, alias, period, merged=merged)  # source defaults to '2ch'; rows carry their own once a second imageboard lands (AGENTS design note)
+        path.parent.mkdir(parents=True, exist_ok=True)  # creates the day folder (or plain out/ for merged)
+        path.write_text(text, encoding="utf-8")
+        note(f"[{alias}] digest written to {path}")
+    return text, path
