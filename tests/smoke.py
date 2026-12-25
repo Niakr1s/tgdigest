@@ -2998,6 +2998,17 @@ u_txt = out_du.getvalue()
 assert f"Updating id {TG_ID} (nameless_group) ..." in u_txt and "nameless_group: +1 new post(s)" in u_txt, u_txt
 assert "aliases filled" not in u_txt + d_txt
 
+# to_stderr=True (summarize --stdout mode): opener + result lines go to stderr, stdout stays clean;
+# the default (above) keeps them on stdout for fetch/update
+out_de, err_de = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out_de), contextlib.redirect_stderr(err_de):
+    # re-deliver the already-stored #2: dedupe keeps the post count at 2 for the view pin below
+    res_de, fails_de = asyncio.run(fmod.update_all(ForumClient([ForumMsg(2, "again")]), store, settings,
+                                                   [str(TG_ID)], to_stderr=True))
+assert fails_de == 0 and out_de.getvalue() == "", f"to_stderr must keep stdout clean: {out_de.getvalue()!r}"
+assert f"Updating id {TG_ID} (nameless_group) ..." in err_de.getvalue() \
+    and "nameless_group: +0 new post(s)" in err_de.getvalue(), err_de.getvalue()
+
 # @username surfaces stay bit-for-bit: no parens even when the channel has no stored alias —
 # downloads never assign one now; only `subscribe -a` does
 TG_UN = 5151
@@ -5361,6 +5372,8 @@ try:
     assert rc_s5 == 0 and "# s_gnulinux_thread — digest" in out_s5 and "## Posts" in out_s5, out_s5
     assert "Done:" not in out_s5 and "Done: 1 digest(s) written and printed, 0 error(s)." in err_s5, err_s5
     assert "generating digest" in err_s5 and "generating digest" not in out_s5
+    assert "adopted" in err_s5 and "adopted" not in out_s5, \
+        f"sync result lines must move to stderr in --stdout mode: {out_s5!r}"
 
     # --- --no-file implies --stdout: prints, existing file untouched (no -f needed) ----------------
     before_nf = daily_path.read_text(encoding="utf-8")
@@ -5715,7 +5728,7 @@ real_chat_g = dg._chat
 sync_calls: list[list[int]] = []
 
 
-async def spy_sync_g(store_, rows):
+async def spy_sync_g(store_, rows, *, to_stderr: bool = False):
     """Board catch-up that succeeds for every queued row with zero network — offline-safe stand-in."""
     sync_calls.append([int(r["id"]) for r in rows])
     return {int(r["id"]) for r in rows}
@@ -6310,7 +6323,7 @@ sync_calls: list[list[int]] = []
 bvis_llm: list = []
 
 
-async def spy_board_sync(store_, rows):
+async def spy_board_sync(store_, rows, *, to_stderr: bool = False):
     ids = [int(r["id"]) for r in rows]
     sync_calls.append(ids)
     return set(ids)

@@ -1325,16 +1325,17 @@ async def _login_async(settings: Settings) -> None:
         await client.disconnect()
 
 
-async def _fetch_phase(settings: Settings, store: Store, specs: list | None, *, mode: str = "window"):
+async def _fetch_phase(settings: Settings, store: Store, specs: list | None, *, mode: str = "window", to_stderr: bool = False):
     """One client lifecycle around `fetch_all`/`update_all`. Targets are plain live specs (username/
-    peer id) or `(spec, tid)` tuples — a tuple anchors that ONE refresh to a single forum topic."""
+    peer id) or `(spec, tid)` tuples — a tuple anchors that ONE refresh to a single forum topic.
+    Opener/result narration goes to stderr when `to_stderr` (summarize --stdout mode only)."""
     from .fetch import fetch_all, start_client, update_all
 
     client = await start_client(settings)
     try:
         if mode == "catchup":
-            return await update_all(client, store, settings, specs)
-        return await fetch_all(client, store, settings, specs)
+            return await update_all(client, store, settings, specs, to_stderr=to_stderr)
+        return await fetch_all(client, store, settings, specs, to_stderr=to_stderr)
     finally:
         await client.disconnect()
 
@@ -1564,7 +1565,7 @@ def _run_summarize(settings: Settings, store: Store, args: argparse.Namespace) -
         print(f"Catching up {len(to_fetch)} target(s) from Telegram before summarizing ...",
               file=sys.stderr if stdout_mode else None, flush=True)
         try:
-            results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup"))
+            results, _fetch_failures = asyncio.run(_fetch_phase(settings, store, to_fetch, mode="catchup", to_stderr=stdout_mode))
             for res in results:
                 refreshed.add((int(res.tg_id), getattr(res, "thread_id", None)))
         except Exception as exc:  # noqa: BLE001 — e.g. missing credentials / proxy down; keep going with fresh channels
@@ -2241,14 +2242,15 @@ def _cmd_board_list(board_code: str) -> int:
     return 0
 
 
-async def _board_sync_phase(store: Store, rows) -> set[int]:
+async def _board_sync_phase(store: Store, rows, *, to_stderr: bool = False) -> set[int]:
     """One async catch-up phase for `board summarize` — client lifecycle mirrors subscribe's.
 
     Each queued subscription gets exactly ONE sync pass covering the whole multi-day selection (ids
     are monotonic per thread, so one successful pass after a period's end makes that period complete).
     Per-subscription failures print ERROR lines and continue with the others — an unrefreshable
     subscription is simply left out of `synced` and skipped at digest time rather than digested from
-    stale data. The client is closed in finally even when a pass fails."""
+    stale data. The client is closed in finally even when a pass fails. Sync result lines go to
+    stderr when `to_stderr` (summarize --stdout mode only)."""
     from . import boards as bdmod
 
     try:
@@ -2277,7 +2279,7 @@ async def _board_sync_phase(store: Store, rows) -> set[int]:
                 line += f", froze {len(res.deactivated)}"
             if res.reactivated:
                 line += f", resumed {len(res.reactivated)}"
-            print(line, flush=True)
+            print(line, file=sys.stderr if to_stderr else None, flush=True)
     finally:
         await client.close()
     return synced
@@ -2376,7 +2378,7 @@ def _run_board_summarize(settings: Settings, store: Store, args: argparse.Namesp
         print(f"Catching up {len(to_sync)} subscription(s) from the board before summarizing ...",
               file=sys.stderr if stdout_mode else None, flush=True)
         try:
-            synced_ids = asyncio.run(_board_sync_phase(store, to_sync))
+            synced_ids = asyncio.run(_board_sync_phase(store, to_sync, to_stderr=stdout_mode))
         except Exception as exc:  # noqa: BLE001 — e.g. missing api2ch / mirror down; skip unrefreshable ones
             print(
                 f"ERROR catching up {len(to_sync)} subscription(s) from the board: {exc} — "

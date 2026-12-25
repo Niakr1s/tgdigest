@@ -552,7 +552,7 @@ async def _download_newer(client, entity, store: Store, tg_id: int, *, min_id: i
     return new, topics_cached, stamped, senders_cached
 
 
-async def fetch_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None) -> FetchResult:
+async def fetch_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None, to_stderr: bool = False) -> FetchResult:
     """Window import: the newest `fetch_limit` posts of one channel (0 = unlimited),
     regardless of what is already stored. A `thread_id` anchors the window to ONE forum topic."""
     entity = await resolve_channel(client, spec)
@@ -567,7 +567,7 @@ async def fetch_channel(client, store: Store, settings: Settings, spec: int | st
     return FetchResult(tg_id=tg_id, username=username, title=title, new_posts=new, forum_topics=topics_cached, thread_stamped=stamped, senders_cached=senders_cached, thread_id=thread_id)
 
 
-async def update_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None) -> FetchResult:
+async def update_channel(client, store: Store, settings: Settings, spec: int | str, *, thread_id: int | None = None, to_stderr: bool = False) -> FetchResult:
     """Catch-up: every post newer than what is already stored, uncapped — except the empty bookmark.
 
     Whole-channel runs resume at the channel's bookmark; a `thread_id`-scoped run resumes at that
@@ -616,7 +616,7 @@ async def update_channel(client, store: Store, settings: Settings, spec: int | s
         limit = settings.digest.fetch_limit if settings.digest.fetch_limit > 0 else None
         scope = (f"newest {settings.digest.fetch_limit} post(s) per [digest].fetch_limit; TGDIGEST_FETCH_LIMIT=0 for full history"
                  if limit is not None else "[digest].fetch_limit = 0 — unlimited window, full history")
-        print(f"{label}: no stored posts — window bootstrap ({scope})", flush=True)
+        print(f"{label}: no stored posts — window bootstrap ({scope})", file=sys.stderr if to_stderr else None, flush=True)
         new, topics_cached, stamped, senders_cached = await _download_newer(
             client, entity, store, tg_id, min_id=None, limit=limit)
     else:
@@ -715,13 +715,15 @@ async def subscribe_channel(client, store: Store, settings: Settings, spec: int 
                            forum_topics=topics_cached, thread_stamped=stamped)
 
 
-async def _run_targets(client, store: Store, settings: Settings, tasks, worker, verb: str):
+async def _run_targets(client, store: Store, settings: Settings, tasks, worker, verb: str, *, to_stderr: bool = False):
     """Run one per-target download function over the targets. Per-target errors are printed and
     skipped so one bad target cannot abort the run.
 
     Targets are plain specs or `(spec, tid)` tuples — a tuple's topic id anchors that ONE refresh to
     a single forum topic (its progress label carries the `/tid` suffix). Plain-spec callers keep the
-    exact legacy shape; `None` means every stored channel (whole-channel scope only)."""
+    exact legacy shape; `None` means every stored channel (whole-channel scope only). Opener and
+    result narration goes to stderr when `to_stderr` (the summarize --stdout mode, so stdout carries
+    digest text only); the default keeps every other caller byte-identical."""
     if tasks:
         targets = tasks
     else:
@@ -753,9 +755,9 @@ async def _run_targets(client, store: Store, settings: Settings, tasks, worker, 
             bare_user = spec.lstrip("@").lower()   # live specs are bare usernames; tolerate @-marked direct calls
             base = aliases_by_user.get(bare_user) or f"@{bare_user}"
         label = f"{base}/{tid}" if tid is not None else base
-        print(f"{verb} {label} ...", flush=True)
+        print(f"{verb} {label} ...", file=sys.stderr if to_stderr else None, flush=True)
         try:
-            result = await worker(client, store, settings, spec, thread_id=tid)
+            result = await worker(client, store, settings, spec, thread_id=tid, to_stderr=to_stderr)
         except Exception as exc:  # noqa: BLE001 — report and continue with other targets
             failures += 1
             print(f"ERROR {label}: {exc}", file=sys.stderr, flush=True)
@@ -779,17 +781,17 @@ async def _run_targets(client, store: Store, settings: Settings, tasks, worker, 
             line += f" · forum: {result.forum_topics} topic(s), {result.thread_stamped} post(s) stamped"
         if result.senders_cached:
             line += f" · senders: {result.senders_cached} resolved"
-        print(line, flush=True)
+        print(line, file=sys.stderr if to_stderr else None, flush=True)
     return results, failures
 
 
-async def fetch_all(client, store: Store, settings: Settings, tasks) -> tuple[list[FetchResult], int]:
+async def fetch_all(client, store: Store, settings: Settings, tasks, *, to_stderr: bool = False) -> tuple[list[FetchResult], int]:
     """Window-import every targeted channel (newest `fetch_limit` posts each). Targets are plain
     specs or `(spec, topic_id)` tuples for anchored single-topic windows."""
-    return await _run_targets(client, store, settings, tasks, fetch_channel, "Fetching")
+    return await _run_targets(client, store, settings, tasks, fetch_channel, "Fetching", to_stderr=to_stderr)
 
 
-async def update_all(client, store: Store, settings: Settings, tasks) -> tuple[list[FetchResult], int]:
+async def update_all(client, store: Store, settings: Settings, tasks, *, to_stderr: bool = False) -> tuple[list[FetchResult], int]:
     """Catch every stored channel up to now (uncapped). Unknown channels error per-target. A tuple's
     topic id resumes at that topic's own watermark instead of the whole-channel bookmark."""
-    return await _run_targets(client, store, settings, tasks, update_channel, "Updating")
+    return await _run_targets(client, store, settings, tasks, update_channel, "Updating", to_stderr=to_stderr)
