@@ -68,8 +68,10 @@ class LLMSettings:
 class DigestSettings:
     per_post_char_limit: int = 0  # 0 = off; >0 truncates unusually long posts before sending
     fetch_limit: int = 200        # caps how many new posts a single digest prompt can cover
-    context_posts: int = 30       # pre-window posts shown to the summarizer for understanding only
-    #                              (never summarized/cited, never in the ## Posts tail); 0 = off
+    context_min: int = 5          # pre-window context floor: at least this many stored text posts
+    #                              before the window (never summarized/cited, never in the tail)
+    context_max: int = 30         # pre-window context ceiling; actual depth = clamp(in-range
+    #                              text posts, context_min, context_max); 0 disables context
     language: str = "auto"        # summarizer output language: "auto" (majority of posts) or any natural-language name ("russian", ...)
 
 
@@ -113,6 +115,19 @@ def _non_negative_int(section: dict, key: str, default: int, section_name: str) 
     if value < 0:
         raise ConfigError(f"config [{section_name}].{key}: must be >= 0, got {value}")
     return value
+
+
+def _context_bound(section: dict, key: str, default: int, section_name: str) -> int:
+    """One context bound (context_min/context_max): non-negative int, and the retired
+    [digest].context_posts key is a migration error — silently ignoring it would quietly
+    revert an old config to the new defaults."""
+    if "context_posts" in section:
+        raise ConfigError(
+            "[digest].context_posts was replaced by [digest].context_min / [digest].context_max "
+            f"(defaults {DigestSettings.context_min}/{DigestSettings.context_max}) — "
+            "set those instead"
+        )
+    return _non_negative_int(section, key, default, section_name)
 
 
 def _get_float(section: dict, key: str, default: float, section_name: str) -> float:
@@ -309,6 +324,13 @@ def load_settings(path: str | Path | None = None) -> Settings:
         if fetch_limit < 0:
             raise ConfigError(f"TGDIGEST_FETCH_LIMIT must be >= 0 (0 = unlimited window), got {fetch_limit}")
 
+    context_min = _context_bound(dig, "context_min", DigestSettings.context_min, "digest")
+    context_max = _context_bound(dig, "context_max", DigestSettings.context_max, "digest")
+    if context_max > 0 and context_min > context_max:  # max == 0 disables context outright
+        raise ConfigError(
+            f"config [digest].context_min ({context_min}) must be <= [digest].context_max ({context_max})"
+        )
+
     return Settings(
         telegram=TelegramSettings(
             api_id=api_id,
@@ -329,7 +351,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
             per_post_char_limit=_get_int(
                 dig, "per_post_char_limit", DigestSettings.per_post_char_limit, "digest"
             ),
-            context_posts=_non_negative_int(dig, "context_posts", DigestSettings.context_posts, "digest"),
+            context_min=context_min,
+            context_max=context_max,
             fetch_limit=fetch_limit,   # [digest].fetch_limit; TGDIGEST_FETCH_LIMIT env override (env wins)
             # free-form natural-language name; blank/whitespace falls back to the default ("auto")
             language=(_get_str(dig, "language", DigestSettings.language, "digest").strip()

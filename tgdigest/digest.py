@@ -629,14 +629,16 @@ def summarize_channel(
         note(f"[{scope_label}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
-    # Pre-window context (v0.61): the last [digest].context_posts stored text posts before the
-    # window, for understanding replies/references only — never summarized, cited or tailed.
-    # Catch-up already stores them from prior syncs, so this is pure-DB; an empty result (first
-    # run) just digests without context. Disabled topics are excluded whole-channel, like rows.
+    # Pre-window context (v0.61): the last clamp(in-range text posts, context_min, context_max)
+    # stored text posts before the window, for understanding replies/references only — never
+    # summarized, cited or tailed. Catch-up already stores them from prior syncs, so this is
+    # pure-DB; an empty result (first run) just digests without context. Disabled topics are
+    # excluded whole-channel, like rows.
     context: list = []
-    if settings.digest.context_posts > 0:
+    if settings.digest.context_max > 0:
+        context_limit = max(settings.digest.context_min, min(len(rows_with_text), settings.digest.context_max))
         raw_context = store.posts_before(tg_id, period.start_utc.isoformat(),
-                                         settings.digest.context_posts, thread_id=thread_id)
+                                         context_limit, thread_id=thread_id)
         if thread_id is None:
             disabled = store.disabled_topic_ids(tg_id)
             if disabled:
@@ -894,13 +896,15 @@ def summarize_board(
         note(f"[{alias}] {len(rows)} post(s) in period, none with text — nothing to summarize")
         return None
 
-    # Pre-window context (v0.61): last [digest].context_posts stored text posts before the window,
-    # for understanding replies only — never summarized, cited or tailed. Filtered threads are
-    # excluded whole-series, like rows; watches have no thread-level gate, like rows.
+    # Pre-window context (v0.61): last clamp(in-range text posts, context_min, context_max)
+    # stored text posts before the window, for understanding replies only — never summarized,
+    # cited or tailed. Filtered threads are excluded whole-series, like rows; watches have no
+    # thread-level gate, like rows.
     context: list = []
-    if settings.digest.context_posts > 0:
+    if settings.digest.context_max > 0:
+        context_limit = max(settings.digest.context_min, min(len(kept), settings.digest.context_max))
         raw_context = store.board_posts_before(int(row["id"]), period.start_utc.isoformat(),
-                                               settings.digest.context_posts)
+                                               context_limit)
         if row["thread_num"] is None:
             filt = {int(t["thread_num"]) for t in store.list_board_threads(int(row["id"])) if int(t["disabled"])}
             if filt:

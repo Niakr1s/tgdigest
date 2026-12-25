@@ -473,16 +473,29 @@ except ConfigError as exc:
     assert "[digest].language: expected a string" in str(exc), exc
 else:
     raise AssertionError("non-string language must be a config error")
-# context_posts: default 30, 0 disables, negative/non-integer -> clean ConfigError
-assert settings.digest.context_posts == 30
-lang_p.write_text("[digest]\ncontext_posts = 0\n")
-assert load_settings(lang_p).digest.context_posts == 0
-lang_p.write_text("[digest]\ncontext_posts = -1\n")
+# context_min/context_max: defaults 5/30; max=0 disables; min>max and negative -> clean ConfigError;
+# the retired context_posts key is a migration error, never silently ignored
+assert (settings.digest.context_min, settings.digest.context_max) == (5, 30)
+lang_p.write_text("[digest]\ncontext_max = 0\n")
+assert load_settings(lang_p).digest.context_max == 0
+lang_p.write_text("[digest]\ncontext_min = 10\ncontext_max = 5\n")
 try:
     load_settings(lang_p)
-    raise AssertionError("negative context_posts must be a config error")
+    raise AssertionError("context_min > context_max must be a config error")
 except ConfigError as exc:
-    assert "context_posts" in str(exc), exc
+    assert "context_min" in str(exc) and "context_max" in str(exc), exc
+lang_p.write_text("[digest]\ncontext_min = -1\n")
+try:
+    load_settings(lang_p)
+    raise AssertionError("negative context_min must be a config error")
+except ConfigError as exc:
+    assert "context_min" in str(exc), exc
+lang_p.write_text("[digest]\ncontext_posts = 10\n")
+try:
+    load_settings(lang_p)
+    raise AssertionError("retired context_posts must be a migration error")
+except ConfigError as exc:
+    assert "context_posts" in str(exc) and "context_min" in str(exc), exc
 lang_p.unlink()
 
 TG_LANG = 1025
@@ -533,7 +546,7 @@ assert "# langchan" not in tts_text and "## Posts" not in tts_text, tts_text  # 
 assert "(#1)" in tts_text and "[#1](#1)" not in tts_text, tts_text  # un-linkified body
 
 # pre-window context (v0.61): post #4 (2026-12-14) reaches the prompt as Context, never the tail;
-# header annotates it. context_posts defaults to 30 in the harness config.
+# header annotates it. context_min/context_max default to 5/30 in the harness config.
 ctx_calls: list[tuple[str, str]] = []
 def ctx_stub(s_, sys_p, user_c):
     ctx_calls.append((sys_p, user_c))
@@ -548,6 +561,34 @@ ctx_content = ctx_path.read_text()
 assert ", 1 context post(s) before window" in ctx_content, ctx_content.splitlines()[:10]
 assert "## Posts (2)" in ctx_content and "before period — excluded" not in ctx_content, \
     "context posts must never appear in the ## Posts tail"
+
+# clamp: context depth = clamp(in-range text posts, context_min=5, context_max=30) — 2 in range
+# with 10 pre-window stored posts -> exactly 5 context lines in the prompt
+def _count_context_lines(user_c: str) -> int:
+    return user_c.split("Channel:")[0].count("[#")
+
+TG_CL_MIN = 1030
+store.add_channel(TG_CL_MIN, "clampmin", "Clamp Min")
+store.set_channel_alias(TG_CL_MIN, "clampmin")
+store.insert_posts(TG_CL_MIN, [(i, "2026-12-14T12:00:00+00:00", f"pre-window {i}") for i in range(1, 11)]
+                   + [(11, lo, "in range one"), (12, "2026-12-15T12:00:00+00:00", "in range two")])
+cl_calls: list[tuple[str, str]] = []
+def cl_stub(s_, sys_p, user_c):
+    cl_calls.append((sys_p, user_c))
+    return "Clamp digest body."
+dg._chat = cl_stub
+dg.summarize_channel(settings, store, TG_CL_MIN, "clampmin", "Clamp Min", period, write_file=False)
+assert _count_context_lines(cl_calls[-1][1]) == 5, \
+    f"2 in range must floor context at context_min=5: {cl_calls[-1][1][:400]!r}"
+# 40 in range with 40 pre-window stored -> exactly 30 (context_max ceiling)
+TG_CL_MAX = 1031
+store.add_channel(TG_CL_MAX, "clampmax", "Clamp Max")
+store.set_channel_alias(TG_CL_MAX, "clampmax")
+store.insert_posts(TG_CL_MAX, [(i, "2026-12-14T12:00:00+00:00", f"pre {i}") for i in range(1, 41)]
+                   + [(41 + i, "2026-12-15T12:00:00+00:00", f"in {i}") for i in range(40)])
+dg.summarize_channel(settings, store, TG_CL_MAX, "clampmax", "Clamp Max", period, write_file=False)
+assert _count_context_lines(cl_calls[-1][1]) == 30, \
+    f"40 in range must cap context at context_max=30: {cl_calls[-1][1][:400]!r}"
 
 TG_NF = 1026
 store.add_channel(TG_NF, "nofilechan", "No File Chan")
